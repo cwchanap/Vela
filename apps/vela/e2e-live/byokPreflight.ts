@@ -7,8 +7,9 @@
  * resource mismatches only — never values, credentials, or row content.
  */
 import { DynamoDBClient, DescribeTableCommand, GetItemCommand } from '@aws-sdk/client-dynamodb';
-import { S3Client, HeadBucketCommand } from '@aws-sdk/client-s3';
+import { S3Client, HeadBucketCommand, GetBucketLocationCommand } from '@aws-sdk/client-s3';
 import { STSClient, GetCallerIdentityCommand } from '@aws-sdk/client-sts';
+import { KMSClient, DescribeKeyCommand } from '@aws-sdk/client-kms';
 
 export const BYOK_AUTH_ENV = [
   'TEST_EMAIL',
@@ -32,7 +33,24 @@ export const BYOK_RESOURCE_ENV = [
   'CHAT_THREADS_TABLE_NAME',
 ] as const;
 
-export const BYOK_REQUIRED_ENV = [...BYOK_AUTH_ENV, ...BYOK_KEY_ENV, ...BYOK_RESOURCE_ENV] as const;
+/**
+ * Identity pins: the run must not proceed unless it can prove which AWS
+ * account and which Cognito subject it will write as, plus the explicit
+ * live-run gate. All three are mandatory — without them a clean preflight
+ * read could still precede a write in the wrong place.
+ */
+export const BYOK_PIN_ENV = [
+  'E2E_BYOK_LIVE',
+  'E2E_BYOK_EXPECTED_ACCOUNT',
+  'E2E_BYOK_EXPECTED_SUB',
+] as const;
+
+export const BYOK_REQUIRED_ENV = [
+  ...BYOK_AUTH_ENV,
+  ...BYOK_KEY_ENV,
+  ...BYOK_RESOURCE_ENV,
+  ...BYOK_PIN_ENV,
+] as const;
 
 export interface PreflightEnv {
   values: Record<string, string>;
@@ -117,6 +135,28 @@ export function checkRegionAgreement(values: Record<string, string>): string[] {
   return problems;
 }
 
+/**
+ * SDK-routing pins: Hono prefers DDB_REGION over AWS_REGION and honors
+ * DDB_ENDPOINT. If either variable is present in the runner environment the
+ * API server could write somewhere other than the resources preflight just
+ * verified. Fail closed — the live suite only runs against real AWS in the
+ * pinned region.
+ */
+export function checkSdkRoutingPins(
+  env: Record<string, string | undefined> = process.env,
+  awsRegion: string,
+): string[] {
+  const problems: string[] = [];
+  if (env.DDB_ENDPOINT && env.DDB_ENDPOINT.trim().length > 0) {
+    problems.push('DDB_ENDPOINT must not be set for live runs (it reroutes DynamoDB writes)');
+  }
+  const ddbRegion = env.DDB_REGION;
+  if (ddbRegion && ddbRegion.trim().length > 0 && ddbRegion !== awsRegion) {
+    problems.push('DDB_REGION must be unset or exactly match AWS_REGION for live runs');
+  }
+  return problems;
+}
+
 export interface ResourceCheckResult {
   ok: boolean;
   problems: string[];
@@ -148,8 +188,16 @@ export async function checkAwsResources(
   }
 
   const expectedAccount = process.env.E2E_BYOK_EXPECTED_ACCOUNT;
-  if (expectedAccount && account !== expectedAccount) {
+  if (!expectedAccount) {
+    problems.push('E2E_BYOK_EXPECTED_ACCOUNT is required to pin the target AWS account');
+  } else if (account !== expectedAccount) {
     problems.push('AWS account does not match E2E_BYOK_EXPECTED_ACCOUNT');
+  }
+  const kmsAccount = values.CREDENTIALS_KMS_KEY_ARN?.split(':')[4];
+  if (kmsAccount && account && kmsAccount !== account) {
+    problems.push(
+      'CREDENTIALS_KMS_KEY_ARN belongs to a different AWS account than the SDK identity',
+    );
   }
 
   const ddb = new DynamoDBClient({ region });
@@ -173,8 +221,31 @@ export async function checkAwsResources(
   }
 
   try {
+    const kms = new KMSClient({ region });
+    const keyDescription = await kms.send(
+      new DescribeKeyCommand({ KeyId: values.CREDENTIALS_KMS_KEY_ARN ?? '' }),
+    );
+    if (keyDescription.KeyMetadata?.KeyState !== 'Enabled') {
+      problems.push('KMS credential key is not in Enabled state');
+    }
+    if (keyDescription.KeyMetadata?.Enabled !== true) {
+      problems.push('KMS credential key is disabled');
+    }
+  } catch {
+    problems.push('KMS credential key missing or unreadable');
+  }
+
+  try {
     const s3 = new S3Client({ region });
     await s3.send(new HeadBucketCommand({ Bucket: values.TTS_AUDIO_BUCKET_NAME ?? '' }));
+    const location = await s3.send(
+      new GetBucketLocationCommand({ Bucket: values.TTS_AUDIO_BUCKET_NAME ?? '' }),
+    );
+    // GetBucketLocation returns null/None for us-east-1 legacy buckets.
+    const bucketRegion = location.LocationConstraint ?? 'us-east-1';
+    if (bucketRegion !== region) {
+      problems.push('S3 bucket region does not match AWS_REGION');
+    }
   } catch {
     problems.push(`S3 bucket missing or unreadable: ${values.TTS_AUDIO_BUCKET_NAME}`);
   }
@@ -203,6 +274,7 @@ export async function checkCleanSlots(
           provider: { S: provider },
         },
         ProjectionExpression: 'user_id',
+        ConsistentRead: true,
       }),
     );
     if (result.Item) {
@@ -214,10 +286,27 @@ export async function checkCleanSlots(
       TableName: values.TTS_SETTINGS_TABLE_NAME ?? '',
       Key: { user_id: { S: userSub } },
       ProjectionExpression: 'user_id',
+      ConsistentRead: true,
     }),
   );
   if (tts.Item) {
     problems.push('TTS settings row already exists for the test account');
   }
   return problems;
+}
+
+/**
+ * Cognito subject pin: the signed-in user's sub must exactly match the
+ * operator-supplied expectation, or cleanup and at-rest reads could target
+ * the wrong identity. Boolean comparison — the sub itself is only reported
+ * as matching or not.
+ */
+export function checkSubjectPin(actualSub: string, expectedSub: string | undefined): string[] {
+  if (!expectedSub) {
+    return ['E2E_BYOK_EXPECTED_SUB is required to pin the Cognito subject'];
+  }
+  if (actualSub !== expectedSub) {
+    return ['signed-in Cognito subject does not match E2E_BYOK_EXPECTED_SUB'];
+  }
+  return [];
 }
