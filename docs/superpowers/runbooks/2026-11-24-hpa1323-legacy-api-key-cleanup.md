@@ -15,7 +15,8 @@ The cleanup does **not** copy plaintext into the encrypted store, rewrite whole 
 - The script defaults to dry-run. Data is changed only with explicit `--apply`.
 - `--region`, `--profiles-table`, and `--tts-table` are required. There are no deployed-name defaults.
 - Production runs require an explicit 12-digit `--expected-account`. The script resolves one credential snapshot, checks it with STS, and uses that same snapshot for DynamoDB; a mismatch stops before any scan. Expired credentials fail the run rather than silently switching identities.
-- Use `bun --no-env-file` so Bun cannot silently load workspace `.env` credentials. STS and DynamoDB ignore configured endpoint overrides.
+- Use `bun --no-env-file` so Bun cannot silently load workspace `.env` credentials. Production cleanup sets `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` before credential resolution, for the lifetime of its process, so SDK-created nested clients as well as the final STS and DynamoDB clients ignore endpoint overrides from SDK environment/shared configuration.
+- This setting cannot control endpoints used by an external `credential_process`, arbitrary custom credential provider, or proxy. Treat these as trusted operator infrastructure and verify their configuration separately; do not assume the final account check makes an untrusted credential chain safe.
 - The script paginates a strongly consistent `Scan` of only the two named tables.
 - Writes are targeted conditional `REMOVE` updates for a retired field that is still present. There are no `PutItem`/whole-row writes and no non-secret attribute updates.
 - Normal output is one JSON line containing counts and categories only. Do not paste row values, user IDs, keys, ciphertext, access keys, or AWS session material into the ticket or chat.

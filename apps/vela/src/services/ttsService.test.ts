@@ -3,6 +3,7 @@ import {
   generatePronunciation,
   getAudioUrl,
   saveTTSSettings,
+  deleteTTSSettingsKey,
   getTTSSettings,
   playAudio,
   pronounceWord,
@@ -749,6 +750,21 @@ describe('ttsService', () => {
   });
 
   describe('saveTTSSettings', () => {
+    it('requires success true for both save and removal acknowledgements', async () => {
+      for (const body of [null, {}, { success: false }, { success: 'true' }]) {
+        mockFetch.mockResolvedValueOnce({ ok: true, json: async () => body });
+        await expect(
+          saveTTSSettings('elevenlabs', 'submitted-key-sentinel'),
+        ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+        mockFetch.mockResolvedValueOnce({ ok: true, json: async () => body });
+        await expect(deleteTTSSettingsKey()).rejects.toBeInstanceOf(
+          CredentialMutationOutcomeUnknown,
+        );
+      }
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true }) });
+      await expect(deleteTTSSettingsKey()).resolves.toBeUndefined();
+    });
+
     it('should save TTS settings successfully', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
@@ -851,7 +867,9 @@ describe('ttsService', () => {
         json: vi.fn().mockResolvedValue({ error: 'Invalid API key' }),
       });
 
-      await expect(saveTTSSettings('elevenlabs', 'invalid-key')).rejects.toThrow('Invalid API key');
+      await expect(saveTTSSettings('elevenlabs', 'invalid-key')).rejects.toThrow(
+        'Credential change rejected. Check your settings and try again.',
+      );
     });
 
     it('should throw generic error when API error message is missing or not a string', async () => {
@@ -902,7 +920,7 @@ describe('ttsService', () => {
       );
     });
 
-    it('should fall back to response.text() when response.json() throws', async () => {
+    it('uses a fixed rejection message for a non-JSON 400', async () => {
       mockFetch.mockResolvedValue(
         new Response('API key is invalid', {
           status: 400,
@@ -911,7 +929,9 @@ describe('ttsService', () => {
         }),
       );
 
-      await expect(saveTTSSettings('elevenlabs', 'bad-key')).rejects.toThrow('Bad Request');
+      await expect(saveTTSSettings('elevenlabs', 'bad-key')).rejects.toThrow(
+        'Credential change rejected. Check your settings and try again.',
+      );
     });
 
     it('treats an unexpected 422 response as an unknown mutation outcome', async () => {

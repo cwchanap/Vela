@@ -9,7 +9,7 @@ import TtsSection from './TtsSection.vue';
 import { useAuthStore } from '@/stores/auth';
 import { useTTSSettingsQuery } from '@/composables/queries/useTTSQueries';
 import { deleteTTSSettingsKey, saveTTSSettings } from '@/services/ttsService';
-import { CredentialMutationOutcomeUnknown } from '@/utils/httpClient';
+import { CredentialMutationOutcomeUnknown, CredentialMutationRejected } from '@/utils/httpClient';
 
 vi.mock('@/services/ttsService', () => ({
   saveTTSSettings: vi.fn(),
@@ -744,7 +744,7 @@ describe('TtsSection', () => {
 
       await wrapper.vm.saveSettingsHandler();
 
-      expect(consoleErrorSpy).toHaveBeenCalledWith('Error saving TTS settings:', 'boom');
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
       expect(Notify.create).toHaveBeenCalledWith({
         type: 'negative',
         message: 'Failed to save TTS settings',
@@ -753,10 +753,10 @@ describe('TtsSection', () => {
       expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
     });
 
-    it('shows the error message when the mutation fails with an Error instance', async () => {
+    it('does not log or display an untrusted error containing the submitted key', async () => {
       const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       try {
-        const saveError = new Error('Custom TTS error message');
+        const saveError = new Error('submitted-key-sentinel');
         const mutate = vi.fn().mockRejectedValue(saveError);
 
         wrapper.unmount();
@@ -773,10 +773,10 @@ describe('TtsSection', () => {
 
         await wrapper.vm.saveSettingsHandler();
 
-        expect(consoleErrorSpy).toHaveBeenCalledWith('Error saving TTS settings:', saveError);
+        expect(consoleErrorSpy).not.toHaveBeenCalled();
         expect(Notify.create).toHaveBeenCalledWith({
           type: 'negative',
-          message: 'Custom TTS error message',
+          message: 'Failed to save TTS settings',
           position: 'top',
         });
       } finally {
@@ -821,6 +821,32 @@ describe('TtsSection', () => {
     });
   });
   describe('credential operation state', () => {
+    it('allows TTS revocation after a proven pre-write 503', async () => {
+      authStore.user = {
+        id: 'tts-no-write-user',
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      settingsData.value = {
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: true,
+      };
+      vi.mocked(saveTTSSettings).mockRejectedValueOnce(new CredentialMutationRejected(503));
+      wrapper.vm.ttsApiKeyInput = 'synthetic-key';
+      await wrapper.vm.saveSettingsHandler();
+      await wrapper.vm.removeKeyHandler();
+      expect(deleteTTSSettingsKey).toHaveBeenCalledWith('tts-no-write-user');
+      expect(Notify.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'negative',
+          message: expect.stringContaining('no changes'),
+        }),
+      );
+    });
+
     it('keeps an unknown timed-out TTS replacement guarded after remount and a late server commit', async () => {
       authStore.user = {
         id: 'tts-timeout-user',

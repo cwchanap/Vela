@@ -10,6 +10,7 @@ vi.mock('../../config', () => ({
 
 import { fetchAuthSession } from 'aws-amplify/auth';
 import { llmClient, describeLlmError, type AnalysisFrame } from './index';
+import { CredentialMutationOutcomeUnknown } from '../../utils/httpClient';
 
 const mockFetchAuthSession = vi.mocked(fetchAuthSession);
 
@@ -238,6 +239,63 @@ describe('llmClient.credentialStatus', () => {
     expect(error).toBeInstanceOf(Error);
     expect(error.message).toBe('Unauthorized');
     expect(error.status).toBe(401);
+  });
+});
+
+describe('llm credential mutation acknowledgements', () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+  let originalFetch: typeof global.fetch;
+  beforeEach(() => {
+    originalFetch = global.fetch;
+    fetchMock = vi.fn();
+    global.fetch = fetchMock as unknown as typeof global.fetch;
+    mockFetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => 'mock-id-token' } },
+    } as Awaited<ReturnType<typeof fetchAuthSession>>);
+  });
+  afterEach(() => {
+    global.fetch = originalFetch;
+    vi.resetAllMocks();
+  });
+
+  it('accepts only the expected provider and configured state for save and remove', async () => {
+    for (const body of [
+      null,
+      {},
+      { provider: 'openai', configured: true },
+      { provider: 'google', configured: false },
+    ]) {
+      fetchMock.mockResolvedValueOnce({ ok: true, json: async () => body });
+      await expect(
+        llmClient.saveCredential('google', 'submitted-key-sentinel'),
+      ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+    }
+    for (const body of [
+      {},
+      { provider: 'google', configured: true },
+      { provider: 'openai', configured: false },
+    ]) {
+      fetchMock.mockResolvedValueOnce({ ok: true, json: async () => body });
+      await expect(llmClient.removeCredential('google')).rejects.toBeInstanceOf(
+        CredentialMutationOutcomeUnknown,
+      );
+    }
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ provider: 'google', configured: true }),
+    });
+    await expect(llmClient.saveCredential('google', 'synthetic')).resolves.toEqual({
+      provider: 'google',
+      configured: true,
+    });
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ provider: 'google', configured: false }),
+    });
+    await expect(llmClient.removeCredential('google')).resolves.toEqual({
+      provider: 'google',
+      configured: false,
+    });
   });
 });
 

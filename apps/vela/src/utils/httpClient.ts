@@ -15,6 +15,24 @@ export class CredentialMutationOutcomeUnknown extends Error {
   }
 }
 
+export class CredentialMutationRejected extends Error {
+  status: number;
+
+  constructor(status: number) {
+    const message =
+      status === 503
+        ? 'Credential service unavailable; no changes were made by this request. Please try again.'
+        : status === 401 || status === 403
+          ? 'Authentication required. Please sign in.'
+          : status === 409
+            ? 'Settings changed. Please refresh and try again.'
+            : 'Credential change rejected. Check your settings and try again.';
+    super(message);
+    this.name = 'CredentialMutationRejected';
+    this.status = status;
+  }
+}
+
 /**
  * Normalize headers to a plain object to handle both Headers instances and plain objects
  */
@@ -90,6 +108,7 @@ async function fetchJsonWithTimeout<T>(
   init: RequestInit | undefined,
   headers: Record<string, string>,
   timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+  credentialMutation = false,
 ): Promise<T> {
   const controller = new AbortController();
   // A Request input carries its own signal; an init signal overrides it per
@@ -135,6 +154,18 @@ async function fetchJsonWithTimeout<T>(
     ]);
 
     if (!res.ok) {
+      if (credentialMutation) {
+        if ([400, 401, 403, 409].includes(res.status)) {
+          throw new CredentialMutationRejected(res.status);
+        }
+        if (res.status === 503 && isJsonResponse(res)) {
+          const body = await Promise.race([res.json().catch(() => null), abortPromise]);
+          if (body && typeof body === 'object' && body.mutationOutcome === 'not_started') {
+            throw new CredentialMutationRejected(503);
+          }
+        }
+        throw new CredentialMutationOutcomeUnknown();
+      }
       const msg = await Promise.race([getErrorMessage(res), abortPromise]);
       throw createHttpError(msg, res.status);
     }
@@ -209,6 +240,20 @@ export function isAccountChangedError(error: unknown): boolean {
   return error instanceof Error && error.message === ACCOUNT_CHANGED_MESSAGE;
 }
 
+export function credentialMutationErrorMessage(error: unknown, fallback: string): string {
+  if (
+    error instanceof CredentialMutationOutcomeUnknown ||
+    error instanceof CredentialMutationRejected
+  ) {
+    return error.message;
+  }
+  if (isAccountChangedError(error)) return ACCOUNT_CHANGED_MESSAGE;
+  if (error instanceof Error && error.message === 'Authentication required. Please sign in.') {
+    return 'Authentication required. Please sign in.';
+  }
+  return fallback;
+}
+
 /**
  * Make an authenticated JSON request
  */
@@ -227,15 +272,19 @@ export async function httpJsonAuth<T = unknown>(
   const normalizedHeaders = normalizeHeaders(init?.headers);
 
   try {
-    return await fetchJsonWithTimeout<T>(input, init, {
-      ...authHeaders,
-      ...normalizedHeaders,
-    });
+    return await fetchJsonWithTimeout<T>(
+      input,
+      init,
+      { ...authHeaders, ...normalizedHeaders },
+      DEFAULT_HTTP_TIMEOUT_MS,
+      credentialMutation,
+    );
   } catch (error) {
-    // These route responses reject before writing. All other post-dispatch
-    // errors, including 5xx and malformed success responses, are ambiguous.
-    const status = error instanceof Error && 'status' in error ? error.status : undefined;
-    if (credentialMutation && ![400, 401, 403, 409].includes(Number(status))) {
+    if (
+      credentialMutation &&
+      !(error instanceof CredentialMutationRejected) &&
+      !(error instanceof CredentialMutationOutcomeUnknown)
+    ) {
       throw new CredentialMutationOutcomeUnknown();
     }
     throw error;

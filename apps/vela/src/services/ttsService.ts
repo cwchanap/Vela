@@ -1,6 +1,10 @@
 import type { Vocabulary } from '../types/database';
 import { getApiUrl } from '../utils/api';
-import { getAuthHeaders, httpJsonAuth } from '../utils/httpClient';
+import {
+  CredentialMutationOutcomeUnknown,
+  getAuthHeaders,
+  httpJsonAuth,
+} from '../utils/httpClient';
 import {
   effectiveSettingsMatch,
   parseGeneratePronunciationResponse,
@@ -260,7 +264,7 @@ export async function saveTTSSettings(
 ): Promise<void> {
   const key = apiKey?.trim();
 
-  await httpJsonAuth(
+  const response = await httpJsonAuth<unknown>(
     getApiUrl('tts/settings'),
     {
       method: 'POST',
@@ -274,6 +278,7 @@ export async function saveTTSSettings(
     expectedUserId,
     true,
   );
+  assertTtsMutationAcknowledged(response);
 
   // Clear audio URL cache when settings change to ensure new settings are applied
   clearAudioUrlCache();
@@ -281,7 +286,19 @@ export async function saveTTSSettings(
 
 /** Remove only the stored TTS credential; provider/model/voice metadata is retained. */
 export async function deleteTTSSettingsKey(expectedUserId?: string): Promise<void> {
-  await httpJsonAuth(getApiUrl('tts/settings/key'), { method: 'DELETE' }, expectedUserId, true);
+  const response = await httpJsonAuth<unknown>(
+    getApiUrl('tts/settings/key'),
+    { method: 'DELETE' },
+    expectedUserId,
+    true,
+  );
+  assertTtsMutationAcknowledged(response);
+}
+
+function assertTtsMutationAcknowledged(value: unknown): void {
+  if (!value || typeof value !== 'object' || !('success' in value) || value.success !== true) {
+    throw new CredentialMutationOutcomeUnknown();
+  }
 }
 
 /**

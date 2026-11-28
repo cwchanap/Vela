@@ -244,6 +244,64 @@ describe('httpJsonAuth', () => {
     ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
   });
 
+  it('releases a proven pre-write 503 without reflecting untrusted response content', async () => {
+    mockFetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },
+    } as any);
+    const sentinel = 'submitted-key-sentinel';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 503,
+        statusText: sentinel,
+        json: async () => ({ error: sentinel, mutationOutcome: 'not_started' }),
+      }),
+    );
+    const error = await httpJsonAuth(
+      '/api/credentials/llm/google',
+      { method: 'PUT' },
+      'user-a',
+      true,
+    ).catch((value) => value);
+    expect(error).not.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+    expect(error).toMatchObject({ status: 503 });
+    expect(error.message).toContain('no changes');
+    expect(error.message).not.toContain(sentinel);
+  });
+
+  it.each([400, 401, 403, 409, 418, 422])(
+    'never reflects a submitted-key sentinel from credential HTTP %i',
+    async (status) => {
+      mockFetchAuthSession.mockResolvedValue({
+        tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },
+      } as any);
+      const sentinel = 'submitted-key-sentinel';
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue({
+          ok: false,
+          status,
+          statusText: sentinel,
+          json: async () => ({ error: sentinel }),
+        }),
+      );
+      const error = await httpJsonAuth(
+        '/api/credentials/llm/google',
+        { method: 'PUT' },
+        'user-a',
+        true,
+      ).catch((value) => value);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).not.toContain(sentinel);
+      if (status === 418 || status === 422) {
+        expect(error).toBeInstanceOf(CredentialMutationOutcomeUnknown);
+      } else {
+        expect(error).not.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+      }
+    },
+  );
+
   it('includes Authorization Bearer token in request headers', async () => {
     mockFetchAuthSession.mockResolvedValue({
       tokens: { idToken: { toString: () => 'test-token-123' } },

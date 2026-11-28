@@ -1,5 +1,9 @@
 import { getApiUrl } from '../../utils/api';
-import { getAuthHeaders, httpJsonAuth } from '../../utils/httpClient';
+import {
+  CredentialMutationOutcomeUnknown,
+  getAuthHeaders,
+  httpJsonAuth,
+} from '../../utils/httpClient';
 import type {
   LlmCredentialMutationResult,
   LlmCredentialStatus,
@@ -52,7 +56,7 @@ export const llmClient = {
     apiKey: string,
     expectedUserId?: string,
   ): Promise<LlmCredentialMutationResult> {
-    return httpJsonAuth<LlmCredentialMutationResult>(
+    const result = await httpJsonAuth<unknown>(
       getApiUrl(`credentials/llm/${provider}`),
       {
         method: 'PUT',
@@ -61,18 +65,40 @@ export const llmClient = {
       expectedUserId,
       true,
     );
+    if (
+      !result ||
+      typeof result !== 'object' ||
+      !('provider' in result) ||
+      result.provider !== provider ||
+      !('configured' in result) ||
+      result.configured !== true
+    ) {
+      throw new CredentialMutationOutcomeUnknown();
+    }
+    return { provider, configured: true };
   },
 
   async removeCredential(
     provider: LlmProvider,
     expectedUserId?: string,
   ): Promise<LlmCredentialMutationResult> {
-    return httpJsonAuth<LlmCredentialMutationResult>(
+    const result = await httpJsonAuth<unknown>(
       getApiUrl(`credentials/llm/${provider}`),
       { method: 'DELETE' },
       expectedUserId,
       true,
     );
+    if (
+      !result ||
+      typeof result !== 'object' ||
+      !('provider' in result) ||
+      result.provider !== provider ||
+      !('configured' in result) ||
+      result.configured !== false
+    ) {
+      throw new CredentialMutationOutcomeUnknown();
+    }
+    return { provider, configured: false };
   },
 
   async generate(input: GenerateInput, expectedUserId?: string): Promise<LlmResponse> {
