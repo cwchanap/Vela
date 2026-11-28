@@ -329,5 +329,47 @@ export function trackScan(tracker: ScanTracker, text: string, keys: readonly str
 export function hasAudioMagicBytes(bytes: Uint8Array): boolean {
   if (bytes.byteLength < 3) return false;
   if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) return true; // 'ID3'
-  return bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0; // MPEG frame sync
+  if (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0) return true; // MPEG frame sync
+  // RIFF/WAVE — the production OpenAI format (pcm16ToWav output).
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 && // 'R'
+    bytes[1] === 0x49 && // 'I'
+    bytes[2] === 0x46 && // 'F'
+    bytes[3] === 0x46 && // 'F'
+    bytes[8] === 0x57 && // 'W'
+    bytes[9] === 0x41 && // 'A'
+    bytes[10] === 0x56 && // 'V'
+    bytes[11] === 0x45 // 'E'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Parse AWS shared-config ini content for endpoint overrides. The SDK honors
+ * `endpoint_url` in profiles and `services` sections — these reroute service
+ * calls in BOTH runner and server SDK clients and cannot be neutralized by
+ * blanking environment variables, so their presence must fail the run.
+ */
+export function sharedConfigEndpointEntries(iniContent: string): string[] {
+  const entries: string[] = [];
+  for (const rawLine of iniContent.split('\n')) {
+    const line = rawLine.trim();
+    if (line.startsWith('#') || line.startsWith(';') || line.length === 0) continue;
+    if (/^endpoint_url\s*=/i.test(line)) {
+      entries.push('endpoint_url');
+    }
+  }
+  return entries;
+}
+
+export function checkSharedConfigEndpoints(configContent: string | null): string[] {
+  if (configContent === null) return [];
+  const entries = sharedConfigEndpointEntries(configContent);
+  if (entries.length > 0) {
+    return ['AWS shared config contains endpoint_url overrides — they reroute SDK writes'];
+  }
+  return [];
 }

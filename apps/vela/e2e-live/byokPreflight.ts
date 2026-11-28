@@ -232,6 +232,13 @@ export async function checkAwsResources(
       if (expected.length > 0 && JSON.stringify(actualKeys) !== JSON.stringify(expected)) {
         problems.push(`DynamoDB table key schema mismatch: ${table}`);
       }
+      // Deployed-identity verification: the table ARN must carry the pinned
+      // account and region — a same-named table elsewhere is the wrong table.
+      const tableArn = description.Table?.TableArn ?? '';
+      const arnParts = tableArn.split(':');
+      if (arnParts.length < 6 || arnParts[3] !== region || (account && arnParts[4] !== account)) {
+        problems.push(`DynamoDB table ARN does not match the pinned account/region: ${table}`);
+      }
     } catch {
       problems.push(`DynamoDB table missing or unreadable: ${table}`);
     }

@@ -84,13 +84,15 @@ const childSafeEnv: Record<string, string> = {
   ...(stripKeysFromEnv({}) as Record<string, string>),
   DDB_ENDPOINT: '',
   DDB_REGION: '',
-  AWS_ENDPOINT_URL: '',
-  AWS_ENDPOINT_URL_DYNAMODB: '',
-  AWS_ENDPOINT_URL_S3: '',
-  AWS_ENDPOINT_URL_KMS: '',
-  AWS_ENDPOINT_URL_STS: '',
   AWS_REGION: process.env.AWS_REGION ?? '',
 };
+// Blank EVERY AWS endpoint-override variable by prefix — a partial denylist
+// misses service-specific overrides (including Cognito).
+for (const key of Object.keys(process.env)) {
+  if (/^AWS_ENDPOINT_URL/.test(key)) {
+    childSafeEnv[key] = '';
+  }
+}
 
 export default defineConfig({
   testDir: './e2e-live',
