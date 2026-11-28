@@ -127,6 +127,12 @@ import { useTTSSettingsQuery } from '../../../composables/queries/useTTSQueries'
 import { deleteTTSSettingsKey, saveTTSSettings } from '../../../services/ttsService';
 import { ttsKeys } from '@vela/common';
 import { useQueryClient } from '@tanstack/vue-query';
+import {
+  beginCredentialOperation,
+  credentialOperationInFlight,
+  endCredentialOperation,
+  ttsCredentialOperationKey,
+} from '@/utils/credentialOperations';
 
 const authStore = useAuthStore();
 
@@ -149,8 +155,20 @@ const {
   isError: ttsSettingsError,
 } = useTTSSettingsQuery();
 const queryClient = useQueryClient();
-const savingTts = ref(false);
-const removingTtsKey = ref(false);
+
+// In-flight state lives outside the component, keyed by subject and credential:
+// a remount while the request is still running must still observe and enforce it.
+const credentialOpKey = computed(() =>
+  currentUserId.value ? ttsCredentialOperationKey(currentUserId.value) : null,
+);
+const savingTts = computed(() => {
+  const key = credentialOpKey.value;
+  return key ? credentialOperationInFlight(key) === 'save' : false;
+});
+const removingTtsKey = computed(() => {
+  const key = credentialOpKey.value;
+  return key ? credentialOperationInFlight(key) === 'remove' : false;
+});
 
 // Computed from query data
 const selectedProviderInfo = computed(() => TTS_PROVIDER_REGISTRY[ttsProvider.value]);
@@ -295,7 +313,6 @@ watch(
 
 // Save TTS settings directly so no raw key is retained in mutation state.
 const saveSettingsHandler = async () => {
-  if (savingTts.value || removingTtsKey.value) return;
   const userId = currentUserId.value;
 
   if (!userId) {
@@ -313,6 +330,9 @@ const saveSettingsHandler = async () => {
     return;
   }
 
+  const opKey = ttsCredentialOperationKey(userId);
+  if (!beginCredentialOperation(opKey, 'save')) return;
+
   const generation = authStore.sessionGeneration;
   const submitted = {
     provider: ttsProvider.value,
@@ -321,7 +341,6 @@ const saveSettingsHandler = async () => {
     apiKey,
   };
 
-  savingTts.value = true;
   try {
     await saveTTSSettings(
       submitted.provider,
@@ -357,18 +376,16 @@ const saveSettingsHandler = async () => {
       position: 'top',
     });
   } finally {
-    if (authStore.sessionGeneration === generation && currentUserId.value === userId) {
-      savingTts.value = false;
-    }
+    endCredentialOperation(opKey);
   }
 };
 
 const removeKeyHandler = async () => {
-  if (savingTts.value || removingTtsKey.value) return;
   const userId = currentUserId.value;
   if (!userId) return;
+  const opKey = ttsCredentialOperationKey(userId);
+  if (!beginCredentialOperation(opKey, 'remove')) return;
   const generation = authStore.sessionGeneration;
-  removingTtsKey.value = true;
   try {
     await deleteTTSSettingsKey(userId);
     await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
@@ -382,9 +399,7 @@ const removeKeyHandler = async () => {
       position: 'top',
     });
   } finally {
-    if (authStore.sessionGeneration === generation && currentUserId.value === userId) {
-      removingTtsKey.value = false;
-    }
+    endCredentialOperation(opKey);
   }
 };
 </script>

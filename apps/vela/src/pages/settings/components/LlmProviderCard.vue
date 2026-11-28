@@ -111,6 +111,12 @@ import { effortOptions, registryModels } from '@/utils/llmModelOptions';
 import { useLLMSettingsStore, type LlmThinkingPatch } from '@/stores/llmSettings';
 import { useAuthStore } from '@/stores/auth';
 import { llmClient } from '@/services/llm';
+import {
+  beginCredentialOperation,
+  credentialOperationInFlight,
+  endCredentialOperation,
+  llmCredentialOperationKey,
+} from '@/utils/credentialOperations';
 
 const props = defineProps<{
   provider: LlmProvider;
@@ -132,8 +138,6 @@ const keyHint = computed(() =>
 
 const expanded = ref(false);
 const showKey = ref(false);
-const savingKey = ref(false);
-const removingKey = ref(false);
 const savingThinking = ref(false);
 
 type EffortDraft = LlmEffort | '';
@@ -171,8 +175,22 @@ const currentUserId = () => authStore.user?.id ?? authStore.session?.user?.id ??
 const sameSession = (generation: number, userId: string) =>
   authStore.sessionGeneration === generation && currentUserId() === userId;
 
+// In-flight state lives outside the component, keyed by subject and credential:
+// a remount while the request is still running must still observe and enforce it.
+const credentialOpKey = computed(() => {
+  const userId = currentUserId();
+  return userId ? llmCredentialOperationKey(userId, props.provider) : null;
+});
+const savingKey = computed(() => {
+  const key = credentialOpKey.value;
+  return key ? credentialOperationInFlight(key) === 'save' : false;
+});
+const removingKey = computed(() => {
+  const key = credentialOpKey.value;
+  return key ? credentialOperationInFlight(key) === 'remove' : false;
+});
+
 async function saveKey() {
-  if (savingKey.value || removingKey.value) return;
   const userId = currentUserId();
   if (!userId) {
     Notify.create({
@@ -187,8 +205,9 @@ async function saveKey() {
     Notify.create({ type: 'negative', message: 'Enter an API key before saving', position: 'top' });
     return;
   }
+  const opKey = llmCredentialOperationKey(userId, props.provider);
+  if (!beginCredentialOperation(opKey, 'save')) return;
   const generation = authStore.sessionGeneration;
-  savingKey.value = true;
   try {
     await llmClient.saveCredential(props.provider, key, userId);
     await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
@@ -203,16 +222,16 @@ async function saveKey() {
       position: 'top',
     });
   } finally {
-    if (sameSession(generation, userId)) savingKey.value = false;
+    endCredentialOperation(opKey);
   }
 }
 
 async function removeKey() {
-  if (savingKey.value || removingKey.value) return;
   const userId = currentUserId();
   if (!userId) return;
+  const opKey = llmCredentialOperationKey(userId, props.provider);
+  if (!beginCredentialOperation(opKey, 'remove')) return;
   const generation = authStore.sessionGeneration;
-  removingKey.value = true;
   try {
     await llmClient.removeCredential(props.provider, userId);
     await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
@@ -226,7 +245,7 @@ async function removeKey() {
       position: 'top',
     });
   } finally {
-    if (sameSession(generation, userId)) removingKey.value = false;
+    endCredentialOperation(opKey);
   }
 }
 

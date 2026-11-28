@@ -11,6 +11,21 @@ import TtsSection from './components/TtsSection.vue';
 import LlmProviderCard from './components/LlmProviderCard.vue';
 import { LLM_PROVIDERS } from '@vela/common';
 import { useAuthStore } from '@/stores/auth';
+import { llmClient } from '@/services/llm';
+import { saveTTSSettings } from '@/services/ttsService';
+
+vi.mock('@/services/llm', () => ({
+  llmClient: {
+    saveCredential: vi.fn(),
+    removeCredential: vi.fn(),
+  },
+}));
+
+vi.mock('@/services/ttsService', () => ({
+  saveTTSSettings: vi.fn(),
+  deleteTTSSettingsKey: vi.fn(),
+  clearAudioUrlCache: vi.fn(),
+}));
 
 // Mock TTS queries composable
 vi.mock('../../composables/queries/useTTSQueries', () => ({
@@ -96,6 +111,11 @@ describe('SettingsPage', () => {
     await router.push('/');
     vi.clearAllMocks();
     Notify.create = vi.fn() as any;
+    vi.mocked(llmClient.saveCredential).mockResolvedValue({
+      provider: 'google',
+      configured: true,
+    });
+    vi.mocked(saveTTSSettings).mockResolvedValue({ success: true } as never);
     wrapper = mountComponent();
   });
 
@@ -130,42 +150,117 @@ describe('SettingsPage', () => {
       expect(wrapper.text()).toContain('Text-to-Speech');
     });
 
-    it('keyed remounts discard pending credential component state on a session generation change', async () => {
+    const signInAs = (authStore: ReturnType<typeof useAuthStore>, id: string) => {
+      authStore.user = {
+        id,
+        email: `${id}@example.com`,
+        avatar_url: null,
+        preferences: {},
+        preferences_read_contract: 'complete-llm-v1',
+      } as never;
+      authStore.setSession({ user: { id, email: `${id}@example.com` }, provider: 'cognito' });
+    };
+
+    const googleCard = () =>
+      wrapper
+        .findAllComponents(LlmProviderCard)
+        .find((card) => card.props('provider') === 'google');
+
+    it('keeps a pending LLM credential save out of the remounted session forms and notifications', async () => {
       const authStore = useAuthStore();
-      authStore.user = {
-        id: 'user-a',
-        email: 'a@example.com',
-        avatar_url: null,
-        preferences: {},
-        preferences_read_contract: 'complete-llm-v1',
-      } as never;
-      authStore.setSession({ user: { id: 'user-a', email: 'a@example.com' }, provider: 'cognito' });
+      signInAs(authStore, 'user-a');
       await flushPromises();
 
-      const beforeLlm = wrapper.findComponent(LlmProviderCard);
+      let resolveOldSave!: (_value: { provider: 'google'; configured: true }) => void;
+      vi.mocked(llmClient.saveCredential).mockImplementationOnce(
+        () => new Promise((resolve) => (resolveOldSave = resolve)),
+      );
+
+      const beforeCard = googleCard();
+      expect(beforeCard).toBeDefined();
+      beforeCard!.vm.draftKey = 'user-a-key';
+      const pendingSave = beforeCard!.vm.saveKey();
+      await flushPromises();
+      expect(llmClient.saveCredential).toHaveBeenCalledWith('google', 'user-a-key', 'user-a');
+      expect(beforeCard!.vm.savingKey).toBe(true);
+
+      // Switch accounts while the replacement PUT is still in flight.
+      signInAs(authStore, 'user-b');
+      await flushPromises();
+
+      const afterCard = googleCard();
+      expect(afterCard).toBeDefined();
+      expect(afterCard!.vm).not.toBe(beforeCard!.vm);
+      expect(afterCard!.vm.savingKey).toBe(false);
+      expect(afterCard!.vm.draftKey).toBe('');
+      afterCard!.vm.draftKey = 'user-b-draft';
+
+      resolveOldSave({ provider: 'google', configured: true });
+      await pendingSave;
+      await flushPromises();
+
+      // The old session's completion neither notifies nor touches the new form.
+      expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
+      expect(afterCard!.vm.draftKey).toBe('user-b-draft');
+      expect(afterCard!.vm.savingKey).toBe(false);
+
+      // The in-flight guard is keyed by subject: user B saves immediately.
+      await afterCard!.vm.saveKey();
+      expect(llmClient.saveCredential).toHaveBeenCalledWith('google', 'user-b-draft', 'user-b');
+    });
+
+    it('keeps a pending TTS credential save out of the remounted session forms and notifications', async () => {
+      const authStore = useAuthStore();
+      signInAs(authStore, 'user-a');
+      await flushPromises();
+
+      let resolveOldSave!: (_value: { success: boolean }) => void;
+      vi.mocked(saveTTSSettings).mockImplementationOnce(
+        () => new Promise((resolve) => (resolveOldSave = resolve)),
+      );
+
       const beforeTts = wrapper.findComponent(TtsSection);
-      expect(beforeLlm.exists()).toBe(true);
       expect(beforeTts.exists()).toBe(true);
-      beforeLlm.vm.savingKey = true;
-      beforeTts.vm.savingTts = true;
+      beforeTts.vm.ttsApiKeyInput = 'user-a-tts-key';
+      const pendingSave = beforeTts.vm.saveSettingsHandler();
+      await flushPromises();
+      expect(saveTTSSettings).toHaveBeenCalledWith(
+        'elevenlabs',
+        'user-a-tts-key',
+        expect.anything(),
+        expect.anything(),
+        'user-a',
+      );
+      expect(beforeTts.vm.savingTts).toBe(true);
 
-      authStore.clearAuth();
-      authStore.user = {
-        id: 'user-b',
-        email: 'b@example.com',
-        avatar_url: null,
-        preferences: {},
-        preferences_read_contract: 'complete-llm-v1',
-      } as never;
-      authStore.setSession({ user: { id: 'user-b', email: 'b@example.com' }, provider: 'cognito' });
+      // Switch accounts while the replacement PUT is still in flight.
+      signInAs(authStore, 'user-b');
       await flushPromises();
 
-      const afterLlm = wrapper.findComponent(LlmProviderCard);
       const afterTts = wrapper.findComponent(TtsSection);
-      expect(afterLlm.vm).not.toBe(beforeLlm.vm);
       expect(afterTts.vm).not.toBe(beforeTts.vm);
-      expect(afterLlm.vm.savingKey).toBe(false);
       expect(afterTts.vm.savingTts).toBe(false);
+      expect(afterTts.vm.ttsApiKeyInput).toBe('');
+      afterTts.vm.ttsApiKeyInput = 'user-b-draft';
+
+      resolveOldSave({ success: true });
+      await pendingSave;
+      await flushPromises();
+
+      // The old session's completion neither notifies nor touches the new form.
+      expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
+      expect(afterTts.vm.ttsApiKeyInput).toBe('user-b-draft');
+      expect(afterTts.vm.savingTts).toBe(false);
+
+      // The in-flight guard is keyed by subject: user B saves immediately.
+      await afterTts.vm.saveSettingsHandler();
+      expect(saveTTSSettings).toHaveBeenCalledWith(
+        'elevenlabs',
+        'user-b-draft',
+        expect.anything(),
+        expect.anything(),
+        'user-b',
+      );
     });
   });
 });
