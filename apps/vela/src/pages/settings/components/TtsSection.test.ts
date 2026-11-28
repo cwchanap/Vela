@@ -848,5 +848,88 @@ describe('TtsSection', () => {
       await wrapper.vm.removeKeyHandler();
       expect(deleteTTSSettingsKey).toHaveBeenCalledTimes(1);
     });
+
+    it('keeps a remove blocked across a remount while the TTS save is still in flight', async () => {
+      authStore.user = {
+        id: 'user-1',
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      settingsData.value = {
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: true,
+      };
+      await flushPromises();
+      let resolveSave!: (_value: { success: boolean }) => void;
+      vi.mocked(saveTTSSettings).mockImplementation(
+        () => new Promise((resolve) => (resolveSave = resolve)),
+      );
+      wrapper.vm.ttsApiKeyInput = 'replacement-key';
+
+      const saving = wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+
+      // Leaving and reopening Settings remounts the section while the
+      // replacement PUT is still encrypting; the fresh instance must not
+      // release a remove that the pending PUT would then resurrect.
+      wrapper.unmount();
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper.vm.savingTts).toBe(true);
+
+      await wrapper.vm.removeKeyHandler();
+      expect(deleteTTSSettingsKey).not.toHaveBeenCalled();
+
+      resolveSave({ success: true });
+      await saving;
+      await flushPromises();
+      expect(wrapper.vm.savingTts).toBe(false);
+
+      await wrapper.vm.removeKeyHandler();
+      expect(deleteTTSSettingsKey).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a save blocked across a remount while the TTS key removal is still in flight', async () => {
+      authStore.user = {
+        id: 'user-1',
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      settingsData.value = {
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: true,
+      };
+      await flushPromises();
+      let resolveRemove!: (_value: { success: boolean }) => void;
+      vi.mocked(deleteTTSSettingsKey).mockImplementation(
+        () => new Promise((resolve) => (resolveRemove = resolve)),
+      );
+
+      const removing = wrapper.vm.removeKeyHandler();
+      await flushPromises();
+
+      wrapper.unmount();
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper.vm.removingTtsKey).toBe(true);
+
+      wrapper.vm.ttsApiKeyInput = 'replacement-key';
+      await wrapper.vm.saveSettingsHandler();
+      expect(saveTTSSettings).not.toHaveBeenCalled();
+
+      resolveRemove({ success: true });
+      await removing;
+      await flushPromises();
+      expect(wrapper.vm.removingTtsKey).toBe(false);
+
+      await wrapper.vm.saveSettingsHandler();
+      expect(saveTTSSettings).toHaveBeenCalledTimes(1);
+    });
   });
 });

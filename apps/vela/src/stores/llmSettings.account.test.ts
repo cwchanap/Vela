@@ -148,13 +148,15 @@ const resolveWrite = (index: number, response: AuthResponse) => {
   pendingWrites[index]!.resolve(response);
 };
 
-const _staleRead = (id: string): Profile => {
-  const user = makeUser(id, makeLlm());
+// The freshest possible stale read: the exact pre-save profile snapshot, still
+// carrying the pre-write thinking overrides but none of the in-flight patches.
+const staleRead = (id: string): Profile => {
+  const user = makeUser(id, makeLlm({ thinking: { 'gemini-3.8-flash': 'low' } }));
   (user.preferences as Record<string, unknown>).dailyGoal = 30;
   return { ...makeProfile(user), updated_at: '2024-01-01T00:00:00.000Z' };
 };
 
-const _drainWrites = async () => {
+const drainWrites = async () => {
   while (pendingWrites.length) {
     applyWrite(0);
     pendingWrites.splice(0, 1);
@@ -162,7 +164,7 @@ const _drainWrites = async () => {
   }
 };
 
-const _writeHas = (write: (typeof pendingWrites)[number], key: string) =>
+const writeHas = (write: (typeof pendingWrites)[number], key: string) =>
   Object.prototype.hasOwnProperty.call(
     (write.data.preferences as Record<string, unknown> | undefined) ?? {},
     key,
@@ -212,10 +214,81 @@ describe('llmSettings + auth account transitions (real stores)', () => {
     await signIn(authStore, 'user-a', makeLlm());
     const save = saveGoogleHigh(llmStore);
     await flushPromises();
-    await _drainWrites();
+    await drainWrites();
     expect(await save).toBe(true);
     await flushPromises();
     return { authStore, llmStore };
+  };
+
+  const signInWithBasePrefs = async (
+    authStore: ReturnType<(typeof import('./auth'))['useAuthStore']>,
+  ) => {
+    const user = makeUser('user-a', makeLlm({ thinking: { 'gemini-3.8-flash': 'low' } }));
+    (user.preferences as Record<string, unknown>).dailyGoal = 30;
+    serverProfiles.set('user-a', makeProfile(user));
+    authStore.setSession(makeSession('user-a'));
+    authStore.setUser(user);
+    await flushPromises();
+  };
+
+  const expectMergedPreferences = (
+    authStore: ReturnType<(typeof import('./auth'))['useAuthStore']>,
+    llmStore: ReturnType<(typeof import('./llmSettings'))['useLLMSettingsStore']>,
+  ) => {
+    const serverPrefs = serverProfiles.get('user-a')?.preferences as Record<string, unknown>;
+    expect(serverPrefs.darkMode).toBe(true);
+    expect((serverPrefs.llm as LlmPreferences).thinking).toEqual({ 'gemini-3.8-flash': 'high' });
+    expect(serverPrefs.dailyGoal).toBe(30);
+    const localPrefs = authStore.user?.preferences as Record<string, unknown>;
+    expect(localPrefs.darkMode).toBe(true);
+    expect((localPrefs.llm as LlmPreferences).thinking).toEqual({ 'gemini-3.8-flash': 'high' });
+    expect(localPrefs.dailyGoal).toBe(30);
+    expect(llmStore.llm.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
+  };
+
+  const llmThenTheme = async () => {
+    const { authStore, llmStore } = await stores();
+    const { useThemeStore } = await import('./theme');
+    const themeStore = useThemeStore();
+    await signInWithBasePrefs(authStore);
+
+    const llmSave = saveGoogleHigh(llmStore);
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+    expect(writeHas(pendingWrites[0]!, 'darkMode')).toBe(false);
+
+    themeStore.setDarkMode(true);
+    const themeSave = themeStore.saveToUserPreferences();
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+
+    return { authStore, llmStore, llmSave, themeSave };
+  };
+
+  const themeThenLlm = async () => {
+    const { authStore, llmStore } = await stores();
+    const { useThemeStore } = await import('./theme');
+    const themeStore = useThemeStore();
+    await signInWithBasePrefs(authStore);
+
+    themeStore.setDarkMode(true);
+    const themeSave = themeStore.saveToUserPreferences();
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+    expect(writeHas(pendingWrites[0]!, 'darkMode')).toBe(true);
+
+    const llmSave = saveGoogleHigh(llmStore);
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+
+    return { authStore, llmStore, llmSave, themeSave };
+  };
+
+  const freshThen = (impl: Profile | null) => {
+    mockAuthService.getUserProfile.mockImplementationOnce((userId: string) =>
+      Promise.resolve(serverProfiles.get(userId) ?? null),
+    );
+    mockAuthService.getUserProfile.mockResolvedValue(impl);
   };
 
   it('does not commit an in-flight thinking save to a different account after A→B', async () => {
@@ -444,28 +517,42 @@ describe('llmSettings + auth account transitions (real stores)', () => {
     expect(await third).toBe(true);
   });
 
-  it('does not commit a queued thinking save after sign-out and same-account re-authentication', async () => {
+  it('does not let a save queued under a previous session issue a write after same-account re-authentication', async () => {
     const { authStore, llmStore } = await stores();
     await signIn(authStore, 'user-a');
 
-    const pending = saveGoogleHigh(llmStore);
+    // The first save dispatches immediately; the second is queued behind it and
+    // must never reach the network once its capturing session is gone.
+    const first = saveGoogleHigh(llmStore);
+    const second = llmStore.saveDefault({ provider: 'openai', model: 'gpt-6.1-sol' });
     await flushPromises();
     expect(pendingWrites).toHaveLength(1);
     expect(pendingWrites[0]!.userId).toBe('user-a');
+    expect(JSON.stringify(pendingWrites[0]!.data)).not.toContain('apiKey');
 
     authStore.clearAuth();
     await flushPromises();
     await signIn(authStore, 'user-a', makeLlm({ thinking: { 'gemini-4-argon': 'low' } }));
 
     applyWrite(0);
-    expect(await pending).toBe(false);
     await flushPromises();
+    // Unblock the second save if the queue guard ever fails, so the assertion
+    // below records the leaked write instead of hanging the test.
+    if (pendingWrites[1]) {
+      applyWrite(1);
+      await flushPromises();
+    }
+
+    expect(await first).toBe(false);
+    expect(await second).toBe(false);
+    expect(pendingWrites).toHaveLength(1);
 
     expect(authStore.user?.id).toBe('user-a');
     expect((authStore.user?.preferences.llm as LlmPreferences).thinking).toEqual({
       'gemini-4-argon': 'low',
     });
     expect(llmStore.llm.thinking).toEqual({ 'gemini-4-argon': 'low' });
+    expect(llmStore.llm.defaultModel).toEqual({ provider: 'google', model: GOOGLE_DEFAULT });
   });
 
   it('serializes overlapping theme and non-secret LLM writes without losing either patch', async () => {
@@ -511,6 +598,72 @@ describe('llmSettings + auth account transitions (real stores)', () => {
     });
     expect(serverPrefs.dailyGoal).toBe(30);
   });
+
+  it.each([
+    ['llm -> theme', llmThenTheme],
+    ['theme -> llm', themeThenLlm],
+  ])('keeps both patches when the first follow-up read returns null (%s)', async (_name, start) => {
+    mockAuthService.getUserProfile.mockResolvedValue(null);
+    const { authStore, llmStore, llmSave, themeSave } = await start();
+
+    await drainWrites();
+    expect(await llmSave).toBe(true);
+    expect(await themeSave).toBe(true);
+    await flushPromises();
+
+    expectMergedPreferences(authStore, llmStore);
+  });
+
+  it.each([
+    ['llm -> theme', llmThenTheme],
+    ['theme -> llm', themeThenLlm],
+  ])(
+    'keeps both patches when the first follow-up read returns stale preferences (%s)',
+    async (_name, start) => {
+      mockAuthService.getUserProfile.mockResolvedValue(staleRead('user-a'));
+      const { authStore, llmStore, llmSave, themeSave } = await start();
+
+      await drainWrites();
+      expect(await llmSave).toBe(true);
+      expect(await themeSave).toBe(true);
+      await flushPromises();
+
+      expectMergedPreferences(authStore, llmStore);
+    },
+  );
+
+  it.each([
+    ['llm -> theme', llmThenTheme],
+    ['theme -> llm', themeThenLlm],
+  ])('keeps both patches when the last follow-up read returns null (%s)', async (_name, start) => {
+    freshThen(null);
+    const { authStore, llmStore, llmSave, themeSave } = await start();
+
+    await drainWrites();
+    expect(await llmSave).toBe(true);
+    expect(await themeSave).toBe(true);
+    await flushPromises();
+
+    expectMergedPreferences(authStore, llmStore);
+  });
+
+  it.each([
+    ['llm -> theme', llmThenTheme],
+    ['theme -> llm', themeThenLlm],
+  ])(
+    'keeps both patches when the last follow-up read returns stale preferences (%s)',
+    async (_name, start) => {
+      freshThen(staleRead('user-a'));
+      const { authStore, llmStore, llmSave, themeSave } = await start();
+
+      await drainWrites();
+      expect(await llmSave).toBe(true);
+      expect(await themeSave).toBe(true);
+      await flushPromises();
+
+      expectMergedPreferences(authStore, llmStore);
+    },
+  );
 
   it('does not let an omitted-preferences recovery on account A block or corrupt a generic save on account B', async () => {
     const { authStore } = await stores();

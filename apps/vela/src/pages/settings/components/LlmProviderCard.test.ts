@@ -242,4 +242,61 @@ describe('LlmProviderCard', () => {
     await wrapper.vm.removeKey();
     expect(llmClient.removeCredential).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps a remove blocked across a remount while the replacement save is still in flight', async () => {
+    let resolveSave!: (_value: { provider: 'google'; configured: true }) => void;
+    vi.mocked(llmClient.saveCredential).mockImplementation(
+      () => new Promise((resolve) => (resolveSave = resolve)),
+    );
+    wrapper = mountCard('google', 'saved');
+    wrapper.vm.draftKey = 'replacement-key';
+    const saving = wrapper.vm.saveKey();
+    await flushPromises();
+
+    // Leaving and reopening Settings remounts the card while the replacement
+    // PUT is still encrypting; the fresh instance must not release a remove
+    // that the pending PUT would then resurrect.
+    wrapper.unmount();
+    wrapper = mountCard('google', 'saved');
+    await flushPromises();
+    expect(wrapper.vm.savingKey).toBe(true);
+
+    await wrapper.vm.removeKey();
+    expect(llmClient.removeCredential).not.toHaveBeenCalled();
+
+    resolveSave({ provider: 'google', configured: true });
+    await saving;
+    await flushPromises();
+    expect(wrapper.vm.savingKey).toBe(false);
+
+    await wrapper.vm.removeKey();
+    expect(llmClient.removeCredential).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a replacement save blocked across a remount while a remove is still in flight', async () => {
+    let resolveRemove!: (_value: { provider: 'google'; configured: false }) => void;
+    vi.mocked(llmClient.removeCredential).mockImplementation(
+      () => new Promise((resolve) => (resolveRemove = resolve)),
+    );
+    wrapper = mountCard('google', 'saved');
+    const removing = wrapper.vm.removeKey();
+    await flushPromises();
+
+    wrapper.unmount();
+    wrapper = mountCard('google', 'saved');
+    await flushPromises();
+    expect(wrapper.vm.removingKey).toBe(true);
+
+    wrapper.vm.draftKey = 'replacement-key';
+    await wrapper.vm.saveKey();
+    expect(llmClient.saveCredential).not.toHaveBeenCalled();
+
+    resolveRemove({ provider: 'google', configured: false });
+    await removing;
+    await flushPromises();
+    expect(wrapper.vm.removingKey).toBe(false);
+
+    await wrapper.vm.saveKey();
+    expect(llmClient.saveCredential).toHaveBeenCalledTimes(1);
+  });
 });
