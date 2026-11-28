@@ -8,7 +8,7 @@ Retired fields:
 - `preferences.llm_keys` in profile rows
 - `api_key` in TTS settings rows
 
-The cleanup does **not** copy plaintext into the encrypted store, rewrite whole rows, overwrite `encrypted_api_key`, update timestamps, or bump `preferences_version`. Users must re-enter keys after cutover; recommend rotation because previously exposed keys can remain in old backups, client caches, or logs.
+The cleanup does **not** copy plaintext into the encrypted store, rewrite whole rows, overwrite `encrypted_api_key` or `revocation_generation`, delete tombstones, update timestamps, or bump `preferences_version`. Users must re-enter keys after cutover; recommend rotation because previously exposed keys can remain in old backups, client caches, or logs.
 
 ## Safety invariants
 
@@ -21,7 +21,10 @@ The cleanup does **not** copy plaintext into the encrypted store, rewrite whole 
 - Writes are targeted conditional `REMOVE` updates for a retired field that is still present. There are no `PutItem`/whole-row writes and no non-secret attribute updates.
 - Normal output is one JSON line containing counts and categories only. Do not paste row values, user IDs, keys, ciphertext, access keys, or AWS session material into the ticket or chat.
 - Before merge, run the full-table round trip only against fresh uniquely named DynamoDB Local fixture tables. Never scan or clean shared AWS tables before deployment, even in dry-run mode.
-- After deployment, run cleanup only through the serialized deployment flow and only after the strict secret-free backend is live and old plaintext writers are drained.
+- After deployment, run cleanup only through the serialized deployment flow, behind the closed mutation gate, after the strict secret-free backend is live and **all** old plaintext and unfenced ciphertext writers are retired and their already-dispatched writes are proven settled.
+- The gate must actually reject new LLM/TTS credential saves and removals (including TTS settings writes and legacy profile writes carrying plaintext credentials, or all profile writes) without a successful response or new KMS/storage dispatch across every serving route/version. Also block alternate, background and direct old-writer paths. Previously dispatched old writes may still complete while the gate is closed.
+- A proposed gate is to switch the existing API Gateway `ANY /api/{proxy+}` integration to a maintenance `503` that blocks **all** API requests, including reads, without adding a resource. Verify effective stages/direct URLs and block direct Lambda, alternate and background writer bypasses. This control is not implemented or verified by this runbook; if it cannot be enforced for all paths, stop.
+- A stopped Lambda, elapsed timeout, successful read/scan or lack of traffic is not proof that an ambiguous DynamoDB write has settled. If every potentially dispatched old write cannot be proven terminal by a validated procedure covering lost responses and late commits, keep the gate closed and do not perform cutover or claim the revocation guarantee.
 
 ## Pre-merge DynamoDB Local fixture verification
 
@@ -65,10 +68,10 @@ Use only fresh fixture names for manual local tables. Do not use `vela-profiles`
 
 ## Post-deployment cutover order
 
-1. Provision the HPA-1323 database resources and deploy the strict backend through the normal serialized deployment flow.
-2. Confirm the strict backend is serving secret-free profile/settings responses and ignoring legacy plaintext for generation.
-3. Retire or block the old plaintext writer and drain in-flight old-writer traffic. Wait at least 60 seconds after old-writer traffic has stopped (the configured Lambda timeout) before cleanup.
-4. Confirm the intended 12-digit AWS account, region, and exact table names using deployment outputs or the normal operator inventory. Set `EXPECTED_AWS_ACCOUNT` to that account. Record only non-secret resource names internally; do not paste row data.
+1. Close and verify an enforced, fail-closed mutation traffic gate **before** the fenced backend serves requests. Reject new LLM/TTS saves, removals, TTS settings writes and legacy credential-bearing profile writes across old/new routes and versions; block direct/background writers and retry sources too. A checklist or frontend disablement alone is not a gate. Confirm no fenced mutation is acknowledged as successful while the gate is closed.
+2. Retire all old plaintext and unfenced ciphertext writers, including their alternate versions and retry sources. Deploy the strict fenced backend behind the gate through the normal serialized deployment flow. Confirm through a controlled read-only check or independently validated deployment evidence that it serves secret-free profile/settings responses and ignores legacy plaintext for generation; old key-bearing clients have no unfenced fallback. Do not open a mutation-capable bypass for verification; if the strict boundary cannot be confirmed safely, keep the gate closed.
+3. Inventory all old writes that may have been dispatched, including requests with ambiguous or lost acknowledgements. Record proof from a validated procedure that every such write is definitively settled at DynamoDB and no old writer or retry can issue another. The configured 60-second Lambda timeout, a delay, a clean GET/scan or stopping ingress alone is **not** that proof. If proof is unavailable, leave the gate closed and stop; no successful fenced save/delete or cleanup cutover is allowed.
+4. With the gate still closed, confirm the intended 12-digit AWS account, region, and exact table names using deployment outputs or the normal operator inventory. Set `EXPECTED_AWS_ACCOUNT` to that account. Record only non-secret resource names internally; do not paste row data.
 5. Run the dry-run from the repository root with the operator's normal AWS credential chain. Do not place credential values in the command line:
 
    ```bash
@@ -92,7 +95,7 @@ Use only fresh fixture names for manual local tables. Do not use `vela-profiles`
    ```
 
 8. Run the dry-run command again against the same tables. The cleanup is complete only when both tables report zero rows with legacy fields and zero retired-field counts.
-9. Verify the new client with re-entered test credentials. Non-secret model/thinking/voice preferences, TTS ciphertext, `preferences_version`, timestamps, history, dictionaries, cached audio, and S3 objects must remain intact.
+9. Only after the writer retirement and settlement proof and zero-remaining-fields check are complete, open the gate and verify the new client with re-entered test credentials. Non-secret model/thinking/voice preferences, TTS ciphertext, `preferences_version`, timestamps, history, dictionaries, cached audio, S3 objects and revocation tombstones must remain intact.
 10. Record only safe counts, the deployment label, region, and completion status on the PR/ticket. Do not record table row values or key material.
 
 ## Interruption and rerun behavior
@@ -103,4 +106,4 @@ A nonzero exit means the round trip is not verified. Fix the access, endpoint, t
 
 ## Rollback boundary
 
-After cleanup, do not restore a plaintext-reading or plaintext-writing backend. Retain the KMS key and ciphertext records, keep the strict secret boundary, and fix forward or temporarily disable affected credential-dependent features. Historical backups retain their normal retention and are not modified by this cleanup.
+After cleanup, do not restore a plaintext-reading/writing or unfenced backend. Retain the KMS key, ciphertext and revocation tombstones, keep the strict secret boundary, and fix forward or temporarily disable affected credential-dependent features. Before a rollback could expose an unfenced writer, re-close the mutation gate and quiesce previously admitted fenced mutations; do not reopen unless all unfenced writers are retired and every potentially dispatched ambiguous write is proven settled again. Historical backups retain their normal retention and are not modified by this cleanup.
