@@ -1,0 +1,101 @@
+# HPA-1323 legacy API-key cleanup runbook
+
+**Scope:** remove only retired plaintext credential fields from the explicitly named DynamoDB profile and TTS settings tables during the HPA-1323 cutover.
+
+Retired fields:
+
+- `preferences.llm.keys` in profile rows
+- `preferences.llm_keys` in profile rows
+- `api_key` in TTS settings rows
+
+The cleanup does **not** copy plaintext into the encrypted store, rewrite whole rows, overwrite `encrypted_api_key`, update timestamps, or bump `preferences_version`. Users must re-enter keys after cutover; recommend rotation because previously exposed keys can remain in old backups, client caches, or logs.
+
+## Safety invariants
+
+- The script defaults to dry-run. Data is changed only with explicit `--apply`.
+- `--region`, `--profiles-table`, and `--tts-table` are required. There are no deployed-name defaults.
+- The script paginates a strongly consistent `Scan` of only the two named tables.
+- Writes are targeted conditional `REMOVE` updates for a retired field that is still present. There are no `PutItem`/whole-row writes and no non-secret attribute updates.
+- Normal output is one JSON line containing counts and categories only. Do not paste row values, user IDs, keys, ciphertext, access keys, or AWS session material into the ticket or chat.
+- Before merge, run the full-table round trip only against fresh uniquely named DynamoDB Local fixture tables. Never scan or clean shared AWS tables before deployment, even in dry-run mode.
+- After deployment, run cleanup only through the serialized deployment flow and only after the strict secret-free backend is live and old plaintext writers are drained.
+
+## Pre-merge DynamoDB Local fixture verification
+
+The fixture runner is deliberately narrow: it requires an explicit loopback HTTP endpoint, generates its own unique fixture table names, supplies dummy credentials to the cleanup child process, does not read deployed table names or a cloud endpoint from the environment, and deletes only the fixture tables it created.
+
+From the repository root:
+
+```bash
+# Start DynamoDB Local. This is a local container mutation; perform it only when approved.
+docker compose -f packages/cdk/docker-compose.yml up -d dynamodb
+
+# The runner creates, seeds, verifies, and deletes its own unique local tables.
+bun apps/vela-api/scripts/remove-legacy-api-keys.local-fixture.ts \
+  --region us-east-1 \
+  --endpoint http://127.0.0.1:8000
+```
+
+Expected result: the runner exits zero and prints JSON with `result: "ok"`. Its first dry-run finds the seeded legacy rows without changing them, the apply phase reports the seeded removals, the second dry-run reports zero rows with legacy fields, and `remainingLegacyRows` is zero for both tables. The output contains counts/categories only.
+
+The runner itself invokes the cleanup script with explicit generated table names, the loopback endpoint, and dummy credentials. A manual equivalent for already-created local fixture tables is:
+
+```bash
+AWS_ACCESS_KEY_ID=fixture AWS_SECRET_ACCESS_KEY=fixture \
+  bun apps/vela-api/scripts/remove-legacy-api-keys.ts \
+  --region us-east-1 \
+  --profiles-table "$LOCAL_PROFILES_TABLE" \
+  --tts-table "$LOCAL_TTS_TABLE" \
+  --endpoint http://127.0.0.1:8000
+
+# Only after inspecting the dry-run counts:
+AWS_ACCESS_KEY_ID=fixture AWS_SECRET_ACCESS_KEY=fixture \
+  bun apps/vela-api/scripts/remove-legacy-api-keys.ts \
+  --region us-east-1 \
+  --profiles-table "$LOCAL_PROFILES_TABLE" \
+  --tts-table "$LOCAL_TTS_TABLE" \
+  --endpoint http://127.0.0.1:8000 \
+  --apply
+```
+
+Use only fresh fixture names for manual local tables. Do not use `vela-profiles`, `vela-tts-settings`, or any deployed table name for the fixture round trip.
+
+## Post-deployment cutover order
+
+1. Provision the HPA-1323 database resources and deploy the strict backend through the normal serialized deployment flow.
+2. Confirm the strict backend is serving secret-free profile/settings responses and ignoring legacy plaintext for generation.
+3. Retire or block the old plaintext writer and drain in-flight old-writer traffic. Wait at least 60 seconds after old-writer traffic has stopped (the configured Lambda timeout) before cleanup.
+4. Confirm the intended AWS account, region, and exact table names using deployment outputs or the normal operator inventory. Record only non-secret resource names internally; do not paste row data.
+5. Run the dry-run from the repository root with the operator's normal AWS credential chain. Do not place credential values in the command line:
+
+   ```bash
+   bun apps/vela-api/scripts/remove-legacy-api-keys.ts \
+     --region "$AWS_REGION" \
+     --profiles-table "$PROFILES_TABLE" \
+     --tts-table "$TTS_TABLE"
+   ```
+
+6. Inspect the single JSON summary. It should contain only counts/categories. If it reports zero rows with legacy fields, skip apply and record the zero-remaining result.
+7. Obtain the required operator approval for mutation, then run apply explicitly:
+
+   ```bash
+   bun apps/vela-api/scripts/remove-legacy-api-keys.ts \
+     --region "$AWS_REGION" \
+     --profiles-table "$PROFILES_TABLE" \
+     --tts-table "$TTS_TABLE" \
+     --apply
+   ```
+
+8. Run the dry-run command again against the same tables. The cleanup is complete only when both tables report zero rows with legacy fields and zero retired-field counts.
+9. Verify the new client with re-entered test credentials. Non-secret model/thinking/voice preferences, TTS ciphertext, `preferences_version`, timestamps, history, dictionaries, cached audio, and S3 objects must remain intact.
+10. Record only safe counts, the deployment label, region, and completion status on the PR/ticket. Do not record table row values or key material.
+
+## Interruption and rerun behavior
+
+The apply mode is idempotent. If the process is interrupted or a conditional write loses a race because another writer already removed a field, rerun the dry-run to establish the current counts, then rerun apply if legacy rows remain. `alreadyAbsent` counts mean a field observed in the scan was already absent when its conditional removal reached DynamoDB; they are not plaintext restoration.
+
+A nonzero exit means the round trip is not verified. Fix the access, endpoint, table-name, or service problem and rerun the dry-run first. Do not compensate with handwritten whole-row updates, direct plaintext copies, timestamp edits, or preference-version edits.
+
+## Rollback boundary
+
+After cleanup, do not restore a plaintext-reading or plaintext-writing backend. Retain the KMS key and ciphertext records, keep the strict secret boundary, and fix forward or temporarily disable affected credential-dependent features. Historical backups retain their normal retention and are not modified by this cleanup.
