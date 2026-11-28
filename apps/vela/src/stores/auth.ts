@@ -940,7 +940,7 @@ export const useAuthStore = defineStore('auth', () => {
             // Unrelated preference saves delete llm from mergedProfileData before
             // sending; restore current.preferences.llm in the fallback profile so
             // a missing response.profile plus failed refresh cannot leave a
-            // marked profile without its stored llm keys and overrides.
+            // marked profile without its non-secret llm preferences.
             const fallbackProfileData: ProfileData =
               mergedProfileData.preferences &&
               !Object.hasOwn(mergedProfileData.preferences, 'llm') &&

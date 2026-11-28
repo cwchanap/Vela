@@ -8,6 +8,24 @@ and must not be merged, deployed, or treated as accepted. The PR title and body
 still describe the original design-only revision and must be updated before the
 implementation is published for review.
 
+## Whole-branch review fix wave
+
+The local review wave fixes cleanup identity verification, cache replay after
+TTS key removal, stale initial Settings metadata, the profile-recovery fence,
+and mocked purpose/subject and concurrent-session regressions. Production
+cleanup now requires `--expected-account` and `bun --no-env-file`; follow the
+updated runbook. No cleanup or cloud call was performed for this wave.
+
+**Mutation timeout remains a merge blocker.** An ambiguous credential write is
+guarded and visibly marked unknown while this page remains alive, even after
+Settings remounts. A fresh metadata read is informative, not proof that an
+earlier write cannot still commit. The in-memory guard does not survive a full
+page reload or coordinate other tabs/devices, and no fixed delay has been
+proven to bound every queued request and downstream DynamoDB commit. This
+partial mitigation is not an end-to-end serialization guarantee. Resolve the
+architecture and establish a provable safe recovery before merge; do not
+represent the Lambda timeout or an arbitrary waiting period as that proof.
+
 The authoritative requirements remain the
 [design](specs/2026-11-24-hpa1323-server-byok-credentials-design.md) and
 [implementation plan](plans/2026-11-24-hpa1323-server-byok-credentials.md).

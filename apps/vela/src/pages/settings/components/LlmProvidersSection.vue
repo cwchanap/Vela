@@ -48,46 +48,46 @@
           />
         </div>
       </div>
-
-      <div class="text-caption q-mt-sm" :class="selectionStatusClass">
-        Active: {{ selectionLabel }}
-        <template v-if="isAuthenticated && credentialStatusQuery.isPending.value">
-          — Checking saved API keys…</template
-        >
-        <template v-else-if="isAuthenticated && credentialStatusQuery.isError.value">
-          — API key status could not be checked</template
-        >
-        <template v-else-if="selectionIsRetired"> — Retired or unsupported model</template>
-        <template v-else-if="isAuthenticated && !selectionProviderConfigured">
-          — No API key saved for {{ selectionProviderLabel }}</template
-        >
-      </div>
-      <div
-        v-if="isAuthenticated && credentialStatusQuery.isError.value"
-        class="text-caption text-warning"
-        role="alert"
-      >
-        API key status could not be checked. Chat and dictionary sending are paused until this is
-        resolved.
-        <q-btn
-          flat
-          dense
-          label="Retry"
-          data-testid="retry-credential-status"
-          @click="credentialStatusQuery.refetch()"
-        />
-      </div>
-      <div v-if="!isAuthenticated" class="text-caption text-grey">Sign in to save LLM settings</div>
-
-      <q-separator class="q-my-md" />
-
-      <LlmProviderCard
-        v-for="provider in LLM_PROVIDERS"
-        :key="provider"
-        :provider="provider"
-        :credential-state="credentialStateFor(provider)"
-      />
     </template>
+    <div class="text-caption q-mt-sm" :class="selectionStatusClass">
+      Active: {{ selectionLabel }}
+      <template v-if="isAuthenticated && credentialStatusQuery.isPending.value">
+        — Checking saved API keys…</template
+      >
+      <template v-else-if="isAuthenticated && credentialStatusQuery.isError.value">
+        — API key status could not be checked</template
+      >
+      <template v-else-if="selectionIsRetired"> — Retired or unsupported model</template>
+      <template v-else-if="isAuthenticated && !selectionProviderConfigured">
+        — No API key saved for {{ selectionProviderLabel }}</template
+      >
+    </div>
+    <div
+      v-if="isAuthenticated && credentialStatusQuery.isError.value"
+      class="text-caption text-warning"
+      role="alert"
+    >
+      API key status could not be checked. Chat and dictionary sending are paused until this is
+      resolved.
+      <q-btn
+        flat
+        dense
+        label="Retry"
+        data-testid="retry-credential-status"
+        @click="credentialStatusQuery.refetch()"
+      />
+    </div>
+    <div v-if="!isAuthenticated" class="text-caption text-grey">Sign in to save LLM settings</div>
+
+    <q-separator class="q-my-md" />
+
+    <LlmProviderCard
+      v-for="provider in LLM_PROVIDERS"
+      :key="provider"
+      :provider="provider"
+      :credential-state="credentialStateFor(provider)"
+      :preference-editable="llmFormState !== 'blocked'"
+    />
   </q-card>
 </template>
 
@@ -117,11 +117,8 @@ const store = useLLMSettingsStore();
 const authStore = useAuthStore();
 const isAuthenticated = computed(() => authStore.isAuthenticated);
 
-// Editable forms mount only after a complete sanitized profile read. A missing
-// marker means this page code cannot safely describe or replace saved LLM
-// values, so it offers a reload instead of blank drafts. A null user with a
-// live session is handled by MainLayout's loading/retry page and never mounts
-// this section.
+// Only preference edits require a complete sanitized profile read; credential
+// controls use independent metadata and remain available during recovery.
 const llmFormState = computed<'signed-out' | 'blocked' | 'ready'>(() => {
   if (!authStore.session?.user || !authStore.user) return 'signed-out';
   return authStore.hasCompleteLlmSnapshot ? 'ready' : 'blocked';
@@ -211,6 +208,7 @@ const credentialStateFor = (provider: LlmProvider): 'unknown' | 'saved' | 'missi
 };
 
 const saveDefault = async () => {
+  if (llmFormState.value === 'blocked') return;
   let pair: LlmModelPair;
   if (draftPairValue.value === OPENROUTER_CUSTOM_VALUE) {
     const model = customModelId.value.trim();

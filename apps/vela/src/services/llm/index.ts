@@ -59,6 +59,7 @@ export const llmClient = {
         body: JSON.stringify({ apiKey }),
       },
       expectedUserId,
+      true,
     );
   },
 
@@ -70,6 +71,7 @@ export const llmClient = {
       getApiUrl(`credentials/llm/${provider}`),
       { method: 'DELETE' },
       expectedUserId,
+      true,
     );
   },
 

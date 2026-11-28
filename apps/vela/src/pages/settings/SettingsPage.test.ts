@@ -172,8 +172,12 @@ describe('SettingsPage', () => {
       await flushPromises();
 
       let resolveOldSave!: (_value: { provider: 'google'; configured: true }) => void;
+      let resolveNewSave!: (_value: { provider: 'google'; configured: true }) => void;
       vi.mocked(llmClient.saveCredential).mockImplementationOnce(
         () => new Promise((resolve) => (resolveOldSave = resolve)),
+      );
+      vi.mocked(llmClient.saveCredential).mockImplementationOnce(
+        () => new Promise((resolve) => (resolveNewSave = resolve)),
       );
 
       const beforeCard = googleCard();
@@ -194,6 +198,10 @@ describe('SettingsPage', () => {
       expect(afterCard!.vm.savingKey).toBe(false);
       expect(afterCard!.vm.draftKey).toBe('');
       afterCard!.vm.draftKey = 'user-b-draft';
+      const newSave = afterCard!.vm.saveKey();
+      await flushPromises();
+      expect(llmClient.saveCredential).toHaveBeenCalledWith('google', 'user-b-draft', 'user-b');
+      expect(afterCard!.vm.savingKey).toBe(true);
 
       resolveOldSave({ provider: 'google', configured: true });
       await pendingSave;
@@ -202,11 +210,9 @@ describe('SettingsPage', () => {
       // The old session's completion neither notifies nor touches the new form.
       expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
       expect(afterCard!.vm.draftKey).toBe('user-b-draft');
-      expect(afterCard!.vm.savingKey).toBe(false);
-
-      // The in-flight guard is keyed by subject: user B saves immediately.
-      await afterCard!.vm.saveKey();
-      expect(llmClient.saveCredential).toHaveBeenCalledWith('google', 'user-b-draft', 'user-b');
+      expect(afterCard!.vm.savingKey).toBe(true);
+      resolveNewSave({ provider: 'google', configured: true });
+      await newSave;
     });
 
     it('keeps a pending TTS credential save out of the remounted session forms and notifications', async () => {
@@ -215,8 +221,12 @@ describe('SettingsPage', () => {
       await flushPromises();
 
       let resolveOldSave!: (_value: { success: boolean }) => void;
+      let resolveNewSave!: (_value: { success: boolean }) => void;
       vi.mocked(saveTTSSettings).mockImplementationOnce(
         () => new Promise((resolve) => (resolveOldSave = resolve)),
+      );
+      vi.mocked(saveTTSSettings).mockImplementationOnce(
+        () => new Promise((resolve) => (resolveNewSave = resolve)),
       );
 
       const beforeTts = wrapper.findComponent(TtsSection);
@@ -242,6 +252,16 @@ describe('SettingsPage', () => {
       expect(afterTts.vm.savingTts).toBe(false);
       expect(afterTts.vm.ttsApiKeyInput).toBe('');
       afterTts.vm.ttsApiKeyInput = 'user-b-draft';
+      const newSave = afterTts.vm.saveSettingsHandler();
+      await flushPromises();
+      expect(saveTTSSettings).toHaveBeenCalledWith(
+        'elevenlabs',
+        'user-b-draft',
+        expect.anything(),
+        expect.anything(),
+        'user-b',
+      );
+      expect(afterTts.vm.savingTts).toBe(true);
 
       resolveOldSave({ success: true });
       await pendingSave;
@@ -250,17 +270,9 @@ describe('SettingsPage', () => {
       // The old session's completion neither notifies nor touches the new form.
       expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
       expect(afterTts.vm.ttsApiKeyInput).toBe('user-b-draft');
-      expect(afterTts.vm.savingTts).toBe(false);
-
-      // The in-flight guard is keyed by subject: user B saves immediately.
-      await afterTts.vm.saveSettingsHandler();
-      expect(saveTTSSettings).toHaveBeenCalledWith(
-        'elevenlabs',
-        'user-b-draft',
-        expect.anything(),
-        expect.anything(),
-        'user-b',
-      );
+      expect(afterTts.vm.savingTts).toBe(true);
+      resolveNewSave({ success: true });
+      await newSave;
     });
   });
 });

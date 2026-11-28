@@ -7,6 +7,8 @@ import { computed, ref } from 'vue';
 import LlmProvidersSection from './LlmProvidersSection.vue';
 import { useAuthStore } from '@/stores/auth';
 import { LLM_PROVIDERS, type LlmProvider } from '@vela/common';
+import { llmClient } from '@/services/llm';
+import LlmProviderCard from './LlmProviderCard.vue';
 
 const configured = ref<LlmProvider[]>(['google']);
 const pending = ref(false);
@@ -160,6 +162,27 @@ describe('LlmProvidersSection', () => {
     expect(cards.find((c) => c.props('provider') === 'openai')?.props('credentialState')).toBe(
       'missing',
     );
+  });
+
+  it('keeps credential removal available while incomplete profile preferences remain display-only', async () => {
+    authStore.user!.preferences_read_contract = undefined;
+    const remove = vi
+      .spyOn(llmClient, 'removeCredential')
+      .mockResolvedValue({ provider: 'google', configured: false });
+    const update = vi.spyOn(authStore, 'updatePreferences');
+    wrapper = mountSection();
+    await flushPromises();
+    expect(wrapper.find('[data-testid="llm-reload-required"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="llm-default-save"]').exists()).toBe(false);
+    const card = wrapper
+      .findAllComponents(LlmProviderCard)
+      .find((c) => c.props('provider') === 'google');
+    expect(card).toBeDefined();
+    expect(card!.text()).toContain('Key saved');
+    expect(card!.find('[data-testid="llm-save-google"]').exists()).toBe(false);
+    await card!.vm.removeKey();
+    expect(remove).toHaveBeenCalledWith('google', 'user-1');
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('saves a fixed default model without credential data', async () => {

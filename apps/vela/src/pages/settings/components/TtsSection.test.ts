@@ -2,12 +2,14 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mount, VueWrapper, flushPromises } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { Quasar, Notify } from 'quasar';
-import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
+import { QueryClient, QueryObserver, VueQueryPlugin } from '@tanstack/vue-query';
+import { ttsKeys } from '@vela/common';
 import { ref, type Ref } from 'vue';
 import TtsSection from './TtsSection.vue';
 import { useAuthStore } from '@/stores/auth';
 import { useTTSSettingsQuery } from '@/composables/queries/useTTSQueries';
 import { deleteTTSSettingsKey, saveTTSSettings } from '@/services/ttsService';
+import { CredentialMutationOutcomeUnknown } from '@/utils/httpClient';
 
 vi.mock('@/services/ttsService', () => ({
   saveTTSSettings: vi.fn(),
@@ -45,15 +47,17 @@ describe('TtsSection', () => {
   let wrapper: VueWrapper;
   let authStore: ReturnType<typeof useAuthStore>;
   let settingsData: Ref<unknown>;
+  let queryClient: QueryClient;
 
   const mountComponent = () =>
     mount(TtsSection, {
-      global: { plugins: [Quasar, [VueQueryPlugin, { queryClient: new QueryClient() }]], stubs },
+      global: { plugins: [Quasar, [VueQueryPlugin, { queryClient }]], stubs },
     });
 
   beforeEach(() => {
     setActivePinia(createPinia());
     authStore = useAuthStore();
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     vi.clearAllMocks();
     Notify.create = vi.fn() as never;
@@ -71,6 +75,40 @@ describe('TtsSection', () => {
 
   afterEach(() => {
     if (wrapper) wrapper.unmount();
+  });
+
+  it('cancels a pre-save settings GET before refetching a first save', async () => {
+    authStore.user = {
+      id: 'user-1',
+      email: 'test@example.com',
+      avatar_url: null,
+      preferences: null,
+    };
+    authStore.setSession({ user: authStore.user });
+    let resolveOld!: (_value: unknown) => void;
+    const old = new Promise((resolve) => (resolveOld = resolve));
+    const saved = {
+      provider: 'elevenlabs',
+      voiceId: 'ErXwobaYiN019PkySvjV',
+      model: 'eleven_v4',
+      hasApiKey: true,
+    };
+    const fetchSettings = vi.fn().mockReturnValueOnce(old).mockResolvedValue(saved);
+    const observer = new QueryObserver(queryClient, {
+      queryKey: ttsKeys.settings('user-1'),
+      queryFn: fetchSettings,
+      retry: false,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    wrapper.vm.ttsApiKeyInput = 'replacement';
+    const save = wrapper.vm.saveSettingsHandler();
+    await flushPromises();
+    resolveOld({ ...saved, hasApiKey: false });
+    await save;
+    await flushPromises();
+    expect(fetchSettings).toHaveBeenCalledTimes(2);
+    expect(queryClient.getQueryData(ttsKeys.settings('user-1'))).toEqual(saved);
+    unsubscribe();
   });
 
   describe('ttsApiKeyLabel computed', () => {
@@ -783,6 +821,44 @@ describe('TtsSection', () => {
     });
   });
   describe('credential operation state', () => {
+    it('keeps an unknown timed-out TTS replacement guarded after remount and a late server commit', async () => {
+      authStore.user = {
+        id: 'tts-timeout-user',
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      settingsData.value = {
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: true,
+      };
+      let serverKey = 'old';
+      let finishServerWrite!: () => void;
+      const serverWrite = new Promise<void>((resolve) => (finishServerWrite = resolve)).then(() => {
+        serverKey = 'replacement';
+      });
+      vi.mocked(saveTTSSettings).mockRejectedValueOnce(new CredentialMutationOutcomeUnknown());
+      wrapper.vm.ttsApiKeyInput = 'replacement';
+      await wrapper.vm.saveSettingsHandler();
+      wrapper.unmount();
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper.text()).toContain('outcome is unknown');
+      expect(serverKey).toBe('old');
+      await wrapper.vm.removeKeyHandler();
+      expect(deleteTTSSettingsKey).not.toHaveBeenCalled();
+      finishServerWrite();
+      await serverWrite;
+      vi.useFakeTimers();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      vi.useRealTimers();
+      await wrapper.vm.removeKeyHandler();
+      expect(deleteTTSSettingsKey).not.toHaveBeenCalled();
+      expect(serverKey).toBe('replacement');
+    });
+
     it('renders unknown status while the settings lookup is pending or failed', async () => {
       authStore.user = {
         id: 'user-1',
