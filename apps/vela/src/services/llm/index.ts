@@ -93,8 +93,9 @@ export const llmClient = {
   async analyzeSentenceStream(
     input: AnalyzeSentenceInput,
     onEvent: (_frame: AnalysisFrame) => void,
+    expectedUserId?: string,
   ): Promise<void> {
-    const headers = await getAuthHeaders();
+    const headers = await getAuthHeaders(expectedUserId);
     const { signal, ...body } = input;
     const response = await fetch(getApiUrl('my-dictionaries/analyze'), {
       method: 'POST',

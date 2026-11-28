@@ -7,7 +7,7 @@ import { ref, type Ref } from 'vue';
 import TtsSection from './TtsSection.vue';
 import { useAuthStore } from '@/stores/auth';
 import { useTTSSettingsQuery } from '@/composables/queries/useTTSQueries';
-import { saveTTSSettings } from '@/services/ttsService';
+import { deleteTTSSettingsKey, saveTTSSettings } from '@/services/ttsService';
 
 vi.mock('@/services/ttsService', () => ({
   saveTTSSettings: vi.fn(),
@@ -59,7 +59,12 @@ describe('TtsSection', () => {
     Notify.create = vi.fn() as never;
     settingsData = ref<unknown>(null);
     vi.mocked(saveTTSSettings).mockResolvedValue({ success: true } as never);
-    vi.mocked(useTTSSettingsQuery).mockReturnValue({ data: settingsData } as never);
+    vi.mocked(useTTSSettingsQuery).mockReturnValue({
+      data: settingsData,
+      isPending: ref(false),
+      isError: ref(false),
+      isSuccess: ref(true),
+    } as never);
 
     wrapper = mountComponent();
   });
@@ -775,6 +780,73 @@ describe('TtsSection', () => {
       authStore.user = null;
       authStore.setSession(null);
       expect(wrapper.vm.currentUserId).toBeNull();
+    });
+  });
+  describe('credential operation state', () => {
+    it('renders unknown status while the settings lookup is pending or failed', async () => {
+      authStore.user = {
+        id: 'user-1',
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      authStore.setSession({
+        user: { id: 'user-1', email: 'test@example.com' },
+        provider: 'cognito',
+      });
+      const pending = ref(true);
+      const error = ref(false);
+      wrapper.unmount();
+      vi.mocked(useTTSSettingsQuery).mockReturnValue({
+        data: ref(null),
+        isPending: pending,
+        isError: error,
+        isSuccess: ref(false),
+      } as never);
+      wrapper = mountComponent();
+      await flushPromises();
+
+      expect(wrapper.vm.ttsStatusLabel).toBe('Checking saved TTS settings');
+      expect(wrapper.text()).toContain('Status unknown');
+      expect(wrapper.text()).not.toContain('Not configured');
+
+      pending.value = false;
+      error.value = true;
+      await flushPromises();
+      expect(wrapper.vm.ttsStatusLabel).toBe('TTS key status could not be checked');
+      expect(wrapper.text()).toContain('Status unknown');
+      expect(wrapper.text()).not.toContain('Not configured');
+    });
+
+    it('makes save and remove mutually exclusive at handler entry', async () => {
+      authStore.user = {
+        id: 'user-1',
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      settingsData.value = {
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: true,
+      };
+      await flushPromises();
+      let resolveSave!: (_value: { success: boolean }) => void;
+      vi.mocked(saveTTSSettings).mockImplementation(
+        () => new Promise((resolve) => (resolveSave = resolve)),
+      );
+      wrapper.vm.ttsApiKeyInput = 'replacement-key';
+
+      const saving = wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+      await wrapper.vm.removeKeyHandler();
+      expect(deleteTTSSettingsKey).not.toHaveBeenCalled();
+
+      resolveSave({ success: true });
+      await saving;
+      await wrapper.vm.removeKeyHandler();
+      expect(deleteTTSSettingsKey).toHaveBeenCalledTimes(1);
     });
   });
 });

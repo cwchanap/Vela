@@ -565,7 +565,10 @@ export const useAuthStore = defineStore('auth', () => {
         fingerprint: mergeFingerprints(tracked.fingerprint, reconciled.fingerprint),
         generation,
         supersededPreferencesVersions,
-        preferencesOmitted,
+        // The tracked snapshot won reconciliation, so its completeness state
+        // wins with it. An older/equal omitted acknowledgement cannot turn an
+        // already accepted complete snapshot display-only.
+        preferencesOmitted: tracked.preferencesOmitted,
       };
       setUser(userFromProfile(reconciledProfile));
       return;
@@ -649,8 +652,14 @@ export const useAuthStore = defineStore('auth', () => {
       const dataAge = queryState?.dataUpdatedAt ? Date.now() - queryState.dataUpdatedAt : Infinity;
       const isStale = dataAge > QUERY_STALE_TIME;
 
-      // Only use cached data if it's fresh (not invalidated AND not stale)
-      const isFresh = !isInvalidated && !isStale && queryState?.data;
+      // A display-only acknowledgement is recovery state, not an authoritative
+      // profile snapshot. While it is pending, even a fresh-looking cache entry
+      // can be that same object; only a network GET can clear it.
+      const recoveryPending =
+        lastAcknowledgedProfile?.preferencesOmitted === true &&
+        lastAcknowledgedProfile.generation === generation &&
+        lastAcknowledgedProfile.profile.id === userId;
+      const isFresh = !recoveryPending && !isInvalidated && !isStale && queryState?.data;
       const cachedProfile = isFresh ? queryClient.getQueryData<Profile>(queryKey) : null;
 
       const profile = cachedProfile || (await authService.getUserProfile(userId));
@@ -659,6 +668,7 @@ export const useAuthStore = defineStore('auth', () => {
       if (profile && session.value?.user?.id === userId && sessionGeneration.value === generation) {
         const tracked = lastAcknowledgedProfile;
         let effectiveProfile = profile;
+        let rejectedRecoveryRead = false;
         if (
           tracked === null ||
           tracked.generation !== generation ||
@@ -676,9 +686,12 @@ export const useAuthStore = defineStore('auth', () => {
           profile.updated_at < tracked.profile.updated_at ||
           (profile.updated_at === tracked.profile.updated_at &&
             tracked.fingerprint !== null &&
-            !recordCoversFingerprint(profile, tracked.fingerprint))
+            !recordCoversFingerprint(profile, tracked.fingerprint)) ||
+          (tracked.preferencesOmitted &&
+            profile.preferences_read_contract !== PREFERENCES_READ_CONTRACT)
         ) {
           effectiveProfile = tracked.profile;
+          rejectedRecoveryRead = tracked.preferencesOmitted;
         } else {
           lastAcknowledgedProfile = {
             profile,
@@ -689,10 +702,16 @@ export const useAuthStore = defineStore('auth', () => {
           };
         }
 
-        // Update query cache with fresh data
-        queryClient.setQueryData(queryKey, effectiveProfile);
+        // Do not turn a rejected recovery read back into fresh cache data; the
+        // next retry must hit the network rather than accepting its own echo.
+        if (!rejectedRecoveryRead) {
+          queryClient.setQueryData(queryKey, effectiveProfile);
+        }
 
         setUser(userFromProfile(effectiveProfile));
+        if (rejectedRecoveryRead) {
+          setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
+        }
       }
     } catch (err) {
       console.error('Error loading user profile:', err);

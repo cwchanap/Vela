@@ -705,6 +705,10 @@ const onSend = async (draft: string) => {
     // awaited save above must not leak into this request.
     const requestSelection = llmSettings.selectionFor(activePair);
     await refetchCredentialStatus();
+    // The awaited refetch is another suspension point: A→B and even A→B→A
+    // must not start paid generation or surface guidance in the replacement
+    // session merely because the subject string matches again.
+    if (isStale()) return;
     if (!ensureSendable(activePair, requestSelection)) return;
     const thinking = thinkingOverride ?? requestSelection.thinking;
     // Snapshot immediately before generate: cache evidence is dated from

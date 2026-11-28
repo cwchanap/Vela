@@ -293,6 +293,28 @@ describe('llmClient.analyzeSentenceStream', () => {
     });
   });
 
+  it('binds deferred token acquisition to the initiating subject before any analysis request', async () => {
+    let resolveSession!: (_value: Awaited<ReturnType<typeof fetchAuthSession>>) => void;
+    mockFetchAuthSession.mockImplementation(
+      () => new Promise((resolve) => (resolveSession = resolve)),
+    );
+    fetchMock.mockResolvedValueOnce(sseResponse(['data: {"type":"done"}\n\n']));
+
+    const streamPromise = llmClient.analyzeSentenceStream(
+      { sentence: '日本語', provider: 'google' },
+      () => {},
+      'user-a',
+    );
+    resolveSession({
+      tokens: {
+        idToken: { toString: () => 'user-b-token', payload: { sub: 'user-b' } },
+      },
+    } as Awaited<ReturnType<typeof fetchAuthSession>>);
+
+    await expect(streamPromise).rejects.toThrow('Account changed during request');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('forwards an explicit thinking override in the request body', async () => {
     fetchMock.mockResolvedValueOnce(sseResponse(['data: {"type":"done"}\n\n']));
 

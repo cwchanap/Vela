@@ -659,6 +659,7 @@ describe('MyDictionariesPage', () => {
           signal: expect.any(AbortSignal),
         },
         expect.any(Function),
+        'user-1',
       );
       const analyzeInput = vi.mocked(llmClient.analyzeSentenceStream).mock.calls[0]![0];
       expect(analyzeInput.thinking).toBe('max');

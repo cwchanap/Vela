@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
 import { flushPromises } from '@vue/test-utils';
-import { LLM_PROVIDER_REGISTRY } from '@vela/common';
+import { LLM_PROVIDER_REGISTRY, authKeys } from '@vela/common';
 import type { LlmPreferences, Profile, UserPreferences } from '../types/shared';
 import type { User } from './auth';
 import type { AppSession, AuthResponse, ProfileData } from '../services/authService';
@@ -172,6 +172,9 @@ describe('llmSettings + auth account transitions (real stores)', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    mockAuthService.getUserProfile.mockImplementation((userId: string) =>
+      Promise.resolve(serverProfiles.get(userId) ?? null),
+    );
     pendingWrites.length = 0;
     serverProfiles.clear();
     queryCache.clear();
@@ -198,6 +201,22 @@ describe('llmSettings + auth account transitions (real stores)', () => {
   const saveGoogleHigh = (
     llmStore: ReturnType<(typeof import('./llmSettings'))['useLLMSettingsStore']>,
   ) => llmStore.saveThinking('google', { 'gemini-3.8-flash': 'high' });
+
+  const invalidateProfileCache = (userId = 'user-a') => {
+    const entry = queryCache.get(cacheKey(authKeys.profile(userId)));
+    if (entry) entry.isInvalidated = true;
+  };
+
+  const acknowledgeGoogleHighSave = async () => {
+    const { authStore, llmStore } = await stores();
+    await signIn(authStore, 'user-a', makeLlm());
+    const save = saveGoogleHigh(llmStore);
+    await flushPromises();
+    await _drainWrites();
+    expect(await save).toBe(true);
+    await flushPromises();
+    return { authStore, llmStore };
+  };
 
   it('does not commit an in-flight thinking save to a different account after A→B', async () => {
     const { authStore, llmStore } = await stores();
@@ -320,5 +339,302 @@ describe('llmSettings + auth account transitions (real stores)', () => {
     await flushPromises();
     applyWrite(0);
     expect(await recoveredSave).toBe(true);
+  });
+
+  it('stale GET → retry → non-LLM save writes nothing until a complete network GET succeeds', async () => {
+    const { authStore } = await stores();
+    await signIn(authStore, 'user-a', makeLlm({ thinking: { 'gemini-3.8-flash': 'low' } }));
+
+    const first = authStore.updatePreferences({ dailyGoal: 40 });
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+
+    const write = pendingWrites[0]!;
+    const existing = serverProfiles.get('user-a')!;
+    Object.assign(existing, write.data);
+    existing.updated_at = '2030-01-01T00:00:01.000Z';
+    existing.preferences_version = 'committed-v1';
+    const omittedProfile = { ...existing } as Partial<Profile>;
+    delete omittedProfile.preferences;
+    delete omittedProfile.preferences_read_contract;
+    const staleProfile: Profile = {
+      ...existing,
+      preferences: makeProfile(makeUser('user-a', makeLlm())).preferences,
+      preferences_version: null,
+    };
+    mockAuthService.getUserProfile.mockResolvedValueOnce(staleProfile);
+    mockAuthService.getUserProfile.mockResolvedValueOnce(staleProfile);
+    write.resolve({ success: true, profile: omittedProfile as Profile, preferencesOmitted: true });
+    pendingWrites.splice(0, 1);
+
+    expect(await first).toBe(true);
+    await flushPromises();
+    expect(authStore.user?.preferences_read_contract).toBeNull();
+
+    // The retry must bypass the display-only acknowledgement even when the
+    // query cache entry looks fresh; a second stale network read is not proof.
+    await authStore.loadUserProfile('user-a');
+    await flushPromises();
+    expect(mockAuthService.getUserProfile).toHaveBeenCalledTimes(2);
+    expect(authStore.user?.preferences_read_contract).toBeNull();
+    expect(authStore.error).toContain('Reload');
+
+    const blockedSave = authStore.updatePreferences({ dailyGoal: 45 });
+    expect(await blockedSave).toBe(false);
+    expect(pendingWrites).toHaveLength(0);
+
+    mockAuthService.getUserProfile.mockImplementation((userId: string) =>
+      Promise.resolve(serverProfiles.get(userId) ?? null),
+    );
+    await authStore.loadUserProfile('user-a');
+    await flushPromises();
+    expect(authStore.user?.preferences_read_contract).toBe('complete-llm-v1');
+
+    const recoveredSave = authStore.updatePreferences({ dailyGoal: 45 });
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+    applyWrite(0);
+    expect(await recoveredSave).toBe(true);
+  });
+
+  it('keeps a newer complete snapshot usable when an older omitted acknowledgement arrives', async () => {
+    const { authStore } = await stores();
+    await signIn(authStore, 'user-a', makeLlm());
+
+    const first = authStore.updatePreferences({ dailyGoal: 30 });
+    await flushPromises();
+    applyWrite(0);
+    pendingWrites.splice(0, 1);
+    serverProfiles.get('user-a')!.preferences_version = 'complete-v1';
+    expect(await first).toBe(true);
+    await flushPromises();
+    const completeSnapshot = serverProfiles.get('user-a')!;
+    expect(authStore.user?.preferences_read_contract).toBe('complete-llm-v1');
+
+    const second = authStore.updatePreferences({ darkMode: true });
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+    const omittedBase = {
+      ...completeSnapshot,
+      updated_at: '2029-01-01T00:00:00.000Z',
+    } as Partial<Profile>;
+    delete omittedBase.preferences;
+    delete omittedBase.preferences_read_contract;
+    // Keep the post-save refresh from immediately healing the state. The
+    // omitted acknowledgement is older than the complete snapshot that already
+    // won reconciliation, so it must not create recovery state at all.
+    mockAuthService.getUserProfile.mockResolvedValueOnce({
+      ...completeSnapshot,
+      preferences_version: null,
+    });
+    resolveWrite(0, {
+      success: true,
+      profile: omittedBase as Profile,
+      preferencesOmitted: true,
+    });
+    pendingWrites.splice(0, 1);
+    expect(await second).toBe(true);
+    await flushPromises();
+
+    expect(authStore.user?.preferences_read_contract).toBe('complete-llm-v1');
+    const third = authStore.updatePreferences({ dailyGoal: 50 });
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+    applyWrite(0);
+    expect(await third).toBe(true);
+  });
+
+  it('does not commit a queued thinking save after sign-out and same-account re-authentication', async () => {
+    const { authStore, llmStore } = await stores();
+    await signIn(authStore, 'user-a');
+
+    const pending = saveGoogleHigh(llmStore);
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+    expect(pendingWrites[0]!.userId).toBe('user-a');
+
+    authStore.clearAuth();
+    await flushPromises();
+    await signIn(authStore, 'user-a', makeLlm({ thinking: { 'gemini-4-argon': 'low' } }));
+
+    applyWrite(0);
+    expect(await pending).toBe(false);
+    await flushPromises();
+
+    expect(authStore.user?.id).toBe('user-a');
+    expect((authStore.user?.preferences.llm as LlmPreferences).thinking).toEqual({
+      'gemini-4-argon': 'low',
+    });
+    expect(llmStore.llm.thinking).toEqual({ 'gemini-4-argon': 'low' });
+  });
+
+  it('serializes overlapping theme and non-secret LLM writes without losing either patch', async () => {
+    const { authStore, llmStore } = await stores();
+    const { useThemeStore } = await import('./theme');
+    const themeStore = useThemeStore();
+    const user = makeUser('user-a', makeLlm({ thinking: { 'gemini-3.8-flash': 'low' } }));
+    (user.preferences as Record<string, unknown>).dailyGoal = 30;
+    serverProfiles.set('user-a', makeProfile(user));
+    authStore.setSession(makeSession('user-a'));
+    authStore.setUser(user);
+    await flushPromises();
+
+    const llmSave = saveGoogleHigh(llmStore);
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+    expect(
+      ((pendingWrites[0]!.data.preferences as Record<string, unknown>).llm as LlmPreferences)
+        .thinking,
+    ).toEqual({ 'gemini-3.8-flash': 'high' });
+
+    themeStore.setDarkMode(true);
+    const themeSave = themeStore.saveToUserPreferences();
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+
+    applyWrite(0);
+    pendingWrites.splice(0, 1);
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+    const themePrefs = pendingWrites[0]!.data.preferences as Record<string, unknown>;
+    expect(themePrefs.darkMode).toBe(true);
+    expect(themePrefs.llm).toBeUndefined();
+    applyWrite(0);
+    pendingWrites.splice(0, 1);
+
+    expect(await llmSave).toBe(true);
+    expect(await themeSave).toBe(true);
+    const serverPrefs = serverProfiles.get('user-a')!.preferences as Record<string, unknown>;
+    expect(serverPrefs.darkMode).toBe(true);
+    expect((serverPrefs.llm as LlmPreferences).thinking).toEqual({
+      'gemini-3.8-flash': 'high',
+    });
+    expect(serverPrefs.dailyGoal).toBe(30);
+  });
+
+  it('does not let an omitted-preferences recovery on account A block or corrupt a generic save on account B', async () => {
+    const { authStore } = await stores();
+    await signIn(authStore, 'user-a', makeLlm());
+
+    const first = authStore.updatePreferences({ dailyGoal: 40 });
+    await flushPromises();
+    const write = pendingWrites[0]!;
+    const existing = serverProfiles.get('user-a')!;
+    Object.assign(existing, write.data);
+    existing.updated_at = '2030-01-01T00:00:01.000Z';
+    existing.preferences_version = 'committed-a';
+    const omittedProfile = { ...existing } as Partial<Profile>;
+    delete omittedProfile.preferences;
+    delete omittedProfile.preferences_read_contract;
+    // Keep recovery pending instead of letting the post-write refresh heal it.
+    mockAuthService.getUserProfile.mockResolvedValue(null);
+    write.resolve({ success: true, profile: omittedProfile as Profile, preferencesOmitted: true });
+    pendingWrites.splice(0, 1);
+    expect(await first).toBe(true);
+    await flushPromises();
+    expect(authStore.user?.preferences_read_contract).toBeNull();
+
+    await signIn(authStore, 'user-b', makeLlm());
+    (serverProfiles.get('user-b')!.preferences as Record<string, unknown>).dailyGoal = 20;
+    const bSave = authStore.updatePreferences({ darkMode: true });
+    await flushPromises();
+
+    expect(pendingWrites).toHaveLength(1);
+    expect(pendingWrites[0]!.userId).toBe('user-b');
+    expect(pendingWrites[0]!.data.preferences).toEqual({ dailyGoal: 20, darkMode: true });
+    applyWrite(0);
+    expect(await bSave).toBe(true);
+    expect((serverProfiles.get('user-b')!.preferences as Record<string, unknown>).darkMode).toBe(
+      true,
+    );
+    expect((serverProfiles.get('user-b')!.preferences as Record<string, unknown>).dailyGoal).toBe(
+      20,
+    );
+  });
+
+  it('installs an equal-stamp profile change that keeps acknowledged non-secret preferences', async () => {
+    const { authStore, llmStore } = await acknowledgeGoogleHighSave();
+    const acknowledged = serverProfiles.get('user-a')!;
+    const progressed: Profile = {
+      ...acknowledged,
+      total_experience: 500,
+      last_activity: '2030-02-01T00:00:00.000Z',
+    };
+    serverProfiles.set('user-a', progressed);
+    invalidateProfileCache();
+
+    await authStore.loadUserProfile('user-a');
+    await flushPromises();
+
+    expect(authStore.user?.total_experience).toBe(500);
+    expect(authStore.user?.last_activity).toBe('2030-02-01T00:00:00.000Z');
+    expect((authStore.user?.preferences.llm as LlmPreferences).thinking).toEqual({
+      'gemini-3.8-flash': 'high',
+    });
+    expect(llmStore.llm.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
+  });
+
+  it('does not install an equal-stamp read that drops acknowledged thinking preferences', async () => {
+    const { authStore, llmStore } = await acknowledgeGoogleHighSave();
+    const acknowledged = serverProfiles.get('user-a')!;
+    const regressed: Profile = {
+      ...acknowledged,
+      preferences: {
+        ...(acknowledged.preferences as Record<string, unknown>),
+        llm: makeLlm(),
+      } as UserPreferences,
+    };
+    serverProfiles.set('user-a', regressed);
+    invalidateProfileCache();
+
+    await authStore.loadUserProfile('user-a');
+    await flushPromises();
+
+    expect((authStore.user?.preferences.llm as LlmPreferences).thinking).toEqual({
+      'gemini-3.8-flash': 'high',
+    });
+    expect(llmStore.llm.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
+  });
+
+  it('treats a default provider and model as one acknowledged selection during reconciliation', async () => {
+    const { authStore, llmStore } = await stores();
+    await signIn(authStore, 'user-a', makeLlm());
+    const save = llmStore.saveDefault({ provider: 'openrouter', model: GOOGLE_DEFAULT });
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+
+    const base = serverProfiles.get('user-a')!;
+    const stamp = '2030-01-01T00:00:00.000Z';
+    const read: Profile = {
+      ...base,
+      updated_at: stamp,
+      preferences: {
+        ...(base.preferences as Record<string, unknown>),
+        llm: makeLlm({ defaultModel: { provider: 'openrouter', model: 'different-model' } }),
+      } as UserPreferences,
+    };
+    mockAuthService.getUserProfile.mockResolvedValue(read);
+    await authStore.loadUserProfile('user-a');
+
+    resolveWrite(0, {
+      success: true,
+      profile: {
+        ...base,
+        updated_at: stamp,
+        preferences: {
+          ...(base.preferences as Record<string, unknown>),
+          llm: makeLlm({ defaultModel: { provider: 'openrouter', model: GOOGLE_DEFAULT } }),
+        } as UserPreferences,
+      } as Profile,
+    });
+    pendingWrites.splice(0, 1);
+
+    expect(await save).toBe(true);
+    await flushPromises();
+    expect(llmStore.llm.defaultModel).toEqual({ provider: 'openrouter', model: GOOGLE_DEFAULT });
+    expect((authStore.user?.preferences.llm as LlmPreferences).defaultModel).toEqual({
+      provider: 'openrouter',
+      model: GOOGLE_DEFAULT,
+    });
   });
 });

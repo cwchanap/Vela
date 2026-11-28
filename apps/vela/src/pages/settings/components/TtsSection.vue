@@ -76,7 +76,7 @@
           color="primary"
           label="Save TTS Settings"
           :loading="savingTts"
-          :disable="!canSaveTTS || !canSubmitTTS"
+          :disable="!canSaveTTS || !canSubmitTTS || removingTtsKey"
           @click="saveSettingsHandler"
           data-testid="tts-save"
         />
@@ -88,7 +88,7 @@
           outline
           label="Remove saved TTS key"
           :loading="removingTtsKey"
-          :disable="!canSaveTTS"
+          :disable="!canSaveTTS || savingTts"
           data-testid="tts-remove-key"
           @click="removeKeyHandler"
         />
@@ -102,7 +102,8 @@
         <div class="text-caption">{{ ttsStatusLabel }}</div>
       </div>
       <div class="col-auto">
-        <q-badge v-if="hasSavedKeyForSelectedProvider" color="positive" outline>
+        <q-badge v-if="ttsStatusUnknown" color="grey" outline>Status unknown</q-badge>
+        <q-badge v-else-if="hasSavedKeyForSelectedProvider" color="positive" outline>
           Configured
         </q-badge>
         <q-badge v-else color="grey" outline>Not configured</q-badge>
@@ -142,7 +143,11 @@ const ttsModel = ref(initialSelection.model);
 const showTtsApiKey = ref(false);
 
 // TanStack Query hooks for TTS
-const { data: ttsSettingsData } = useTTSSettingsQuery();
+const {
+  data: ttsSettingsData,
+  isPending: ttsSettingsPending,
+  isError: ttsSettingsError,
+} = useTTSSettingsQuery();
 const queryClient = useQueryClient();
 const savingTts = ref(false);
 const removingTtsKey = ref(false);
@@ -182,6 +187,11 @@ const canSubmitTTS = computed(
   () => Boolean(enteredApiKey.value) || hasSavedKeyForSelectedProvider.value,
 );
 
+const ttsStatusUnknown = computed(
+  () =>
+    isAuthenticated.value && (ttsSettingsPending.value === true || ttsSettingsError.value === true),
+);
+
 const ttsApiKeyLabel = computed(() => selectedProviderInfo.value.apiKeyLabel);
 
 const ttsApiKeyHint = computed(() => {
@@ -193,6 +203,8 @@ const ttsApiKeyHint = computed(() => {
 
 const ttsStatusLabel = computed(() => {
   if (!isAuthenticated.value) return 'Sign in to configure TTS settings';
+  if (ttsSettingsPending.value === true) return 'Checking saved TTS settings';
+  if (ttsSettingsError.value === true) return 'TTS key status could not be checked';
   return hasSavedKeyForSelectedProvider.value
     ? `TTS configured: ${selectedProviderInfo.value.label}`
     : `No TTS API key saved for ${selectedProviderInfo.value.label}`;
@@ -283,6 +295,7 @@ watch(
 
 // Save TTS settings directly so no raw key is retained in mutation state.
 const saveSettingsHandler = async () => {
+  if (savingTts.value || removingTtsKey.value) return;
   const userId = currentUserId.value;
 
   if (!userId) {
@@ -351,6 +364,7 @@ const saveSettingsHandler = async () => {
 };
 
 const removeKeyHandler = async () => {
+  if (savingTts.value || removingTtsKey.value) return;
   const userId = currentUserId.value;
   if (!userId) return;
   const generation = authStore.sessionGeneration;

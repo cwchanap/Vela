@@ -631,6 +631,20 @@ async function handleAskAI(entry: MyDictionaryEntry) {
   analysisAbort?.abort();
   const controller = new AbortController();
   analysisAbort = controller;
+  const initiatingUserId = user.value?.id ?? authStore.session?.user?.id ?? null;
+  const initiatingGeneration = authStore.sessionGeneration;
+  const isInitiatingSession = () =>
+    authStore.sessionGeneration === initiatingGeneration &&
+    (user.value?.id ?? authStore.session?.user?.id ?? null) === initiatingUserId;
+
+  if (!initiatingUserId) {
+    $q.notify({
+      type: 'warning',
+      message: 'Please sign in to use AI analysis',
+      position: 'top',
+    });
+    return;
+  }
 
   if (credentialsPending.value) {
     $q.notify({
@@ -687,8 +701,9 @@ async function handleAskAI(entry: MyDictionaryEntry) {
       },
       (frame) => {
         // Frames already buffered when a newer ask aborted this stream must
-        // not bleed into the new request's output.
-        if (controller.signal.aborted) return;
+        // not bleed into the new request's output. Frames from a prior account
+        // are likewise discarded even if the abort watcher has not run yet.
+        if (controller.signal.aborted || !isInitiatingSession()) return;
         if (frame.type === 'metadata') {
           analysisResult.value = {
             sentence: frame.sentence,
@@ -700,8 +715,9 @@ async function handleAskAI(entry: MyDictionaryEntry) {
           streamingText.value += frame.text;
         }
       },
+      initiatingUserId,
     );
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || !isInitiatingSession()) return;
     // The metadata frame assigned the ref inside the callback; the cast undoes
     // control-flow narrowing that cannot see the closure assignment.
     const result = analysisResult.value as SentenceAnalysis | null;
@@ -710,7 +726,7 @@ async function handleAskAI(entry: MyDictionaryEntry) {
       analysisResult.value = result;
     }
   } catch (err) {
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || !isInitiatingSession()) return;
     analysisError.value = describeLlmError(err, 'Failed to analyze sentence');
     $q.notify({
       type: 'negative',
@@ -731,6 +747,12 @@ async function handleAskAI(entry: MyDictionaryEntry) {
 watch(aiDialog, (open) => {
   if (!open) analysisAbort?.abort();
 });
+// Identity changes invalidate any in-flight analysis immediately; the stream
+// must not continue spending the replacement account's credential unseen.
+watch(
+  () => authStore.sessionGeneration,
+  () => analysisAbort?.abort(),
+);
 onUnmounted(() => analysisAbort?.abort());
 
 async function handlePronounce(entry: MyDictionaryEntry) {

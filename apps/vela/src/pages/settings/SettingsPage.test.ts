@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mount, VueWrapper } from '@vue/test-utils';
+import { mount, VueWrapper, flushPromises } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { Quasar, Notify } from 'quasar';
 import { createRouter, createMemoryHistory } from 'vue-router';
@@ -10,11 +10,15 @@ import LlmProvidersSection from './components/LlmProvidersSection.vue';
 import TtsSection from './components/TtsSection.vue';
 import LlmProviderCard from './components/LlmProviderCard.vue';
 import { LLM_PROVIDERS } from '@vela/common';
+import { useAuthStore } from '@/stores/auth';
 
 // Mock TTS queries composable
 vi.mock('../../composables/queries/useTTSQueries', () => ({
   useTTSSettingsQuery: vi.fn(() => ({
     data: { value: null },
+    isPending: { value: false },
+    isError: { value: false },
+    isSuccess: { value: true },
   })),
 }));
 
@@ -124,6 +128,44 @@ describe('SettingsPage', () => {
     it('renders the Text-to-Speech section', () => {
       expect(wrapper.findComponent(TtsSection).exists()).toBe(true);
       expect(wrapper.text()).toContain('Text-to-Speech');
+    });
+
+    it('keyed remounts discard pending credential component state on a session generation change', async () => {
+      const authStore = useAuthStore();
+      authStore.user = {
+        id: 'user-a',
+        email: 'a@example.com',
+        avatar_url: null,
+        preferences: {},
+        preferences_read_contract: 'complete-llm-v1',
+      } as never;
+      authStore.setSession({ user: { id: 'user-a', email: 'a@example.com' }, provider: 'cognito' });
+      await flushPromises();
+
+      const beforeLlm = wrapper.findComponent(LlmProviderCard);
+      const beforeTts = wrapper.findComponent(TtsSection);
+      expect(beforeLlm.exists()).toBe(true);
+      expect(beforeTts.exists()).toBe(true);
+      beforeLlm.vm.savingKey = true;
+      beforeTts.vm.savingTts = true;
+
+      authStore.clearAuth();
+      authStore.user = {
+        id: 'user-b',
+        email: 'b@example.com',
+        avatar_url: null,
+        preferences: {},
+        preferences_read_contract: 'complete-llm-v1',
+      } as never;
+      authStore.setSession({ user: { id: 'user-b', email: 'b@example.com' }, provider: 'cognito' });
+      await flushPromises();
+
+      const afterLlm = wrapper.findComponent(LlmProviderCard);
+      const afterTts = wrapper.findComponent(TtsSection);
+      expect(afterLlm.vm).not.toBe(beforeLlm.vm);
+      expect(afterTts.vm).not.toBe(beforeTts.vm);
+      expect(afterLlm.vm.savingKey).toBe(false);
+      expect(afterTts.vm.savingTts).toBe(false);
     });
   });
 });

@@ -165,7 +165,7 @@ describe('LlmProviderCard', () => {
     const llmStore = useLLMSettingsStore();
     const spy = vi.spyOn(authStore, 'updatePreferences').mockResolvedValue(true);
     wrapper = mountCard();
-    wrapper.vm.draftEfforts['gemini-3.8-flash'] = 'high';
+    await wrapper.find('[data-testid="llm-effort-gemini-3.8-flash"]').setValue('high');
     await wrapper.vm.saveThinking();
 
     expect(spy).toHaveBeenCalled();
@@ -183,5 +183,63 @@ describe('LlmProviderCard', () => {
     expect(
       wrapper.find('[data-testid="llm-save-key-google"]').attributes('disabled'),
     ).toBeDefined();
+  });
+  it('syncs pristine thinking fields after refresh and submits only the edited field', async () => {
+    authStore.user!.preferences = {
+      llm: {
+        thinking: { 'gemini-3.8-flash': 'low' },
+        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
+      },
+    } as never;
+    const spy = vi.spyOn(authStore, 'updatePreferences').mockResolvedValue(true);
+    wrapper = mountCard();
+    await flushPromises();
+
+    // A same-session profile refresh introduces another model's override.
+    authStore.user!.preferences = {
+      llm: {
+        thinking: { 'gemini-3.8-flash': 'low', 'gemini-4-argon': 'medium' },
+        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
+      },
+    } as never;
+    await flushPromises();
+    expect(useLLMSettingsStore().llm.thinking).toEqual({
+      'gemini-3.8-flash': 'low',
+      'gemini-4-argon': 'medium',
+    });
+    expect(
+      (wrapper.find('[data-testid="llm-effort-gemini-4-argon"]').element as HTMLSelectElement)
+        .value,
+    ).toBe('medium');
+
+    await wrapper.find('[data-testid="llm-effort-gemini-3.8-flash"]').setValue('high');
+    await wrapper.vm.saveThinking();
+
+    const patch = spy.mock.calls[0]![0];
+    const resolved =
+      typeof patch === 'function' ? patch(authStore.user!.preferences as never) : patch;
+    expect(resolved.llm?.thinking).toEqual({
+      'gemini-3.8-flash': 'high',
+      'gemini-4-argon': 'medium',
+    });
+  });
+
+  it('makes save and remove mutually exclusive at handler entry', async () => {
+    let resolveSave!: (_value: { provider: 'google'; configured: true }) => void;
+    vi.mocked(llmClient.saveCredential).mockImplementation(
+      () => new Promise((resolve) => (resolveSave = resolve)),
+    );
+    wrapper = mountCard('google', 'saved');
+    wrapper.vm.draftKey = 'replacement-key';
+    const saving = wrapper.vm.saveKey();
+    await flushPromises();
+
+    await wrapper.vm.removeKey();
+    expect(llmClient.removeCredential).not.toHaveBeenCalled();
+
+    resolveSave({ provider: 'google', configured: true });
+    await saving;
+    await wrapper.vm.removeKey();
+    expect(llmClient.removeCredential).toHaveBeenCalledTimes(1);
   });
 });

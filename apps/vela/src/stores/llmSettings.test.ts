@@ -179,4 +179,58 @@ describe('useLLMSettingsStore', () => {
     expect(selection).toEqual({ provider: 'openai', model: 'gpt-6.1-sol', thinking: 'low' });
     expect(selection).not.toHaveProperty('apiKey');
   });
+  it('preserves non-registry thinking overrides while under the cap', async () => {
+    mockAuthStore.user = makeUser(
+      'user-1',
+      makeLlm({ thinking: { 'removed-model': 'low' } as LlmPreferences['thinking'] }),
+    );
+    const { useLLMSettingsStore } = await import('./llmSettings');
+    expect(await useLLMSettingsStore().saveThinking('openai', { 'gpt-6.1-sol': 'high' })).toBe(
+      true,
+    );
+
+    expect(lastPatch().llm?.thinking).toEqual({
+      'removed-model': 'low',
+      'gpt-6.1-sol': 'high',
+    });
+  });
+
+  it('drops only enough non-registry overrides when a save would exceed the cap', async () => {
+    const thinking = Object.fromEntries(
+      Array.from({ length: 128 }, (_, i) => [`removed-model-${i}`, 'low' as const]),
+    );
+    mockAuthStore.user = makeUser(
+      'user-1',
+      makeLlm({ thinking: thinking as LlmPreferences['thinking'] }),
+    );
+    const { useLLMSettingsStore } = await import('./llmSettings');
+    expect(await useLLMSettingsStore().saveThinking('openai', { 'gpt-6.1-sol': 'high' })).toBe(
+      true,
+    );
+
+    const patched = lastPatch().llm!.thinking!;
+    expect(Object.keys(patched)).toHaveLength(128);
+    expect(patched['gpt-6.1-sol']).toBe('high');
+    expect(Object.keys(patched).filter((id) => id.startsWith('removed-model-'))).toHaveLength(127);
+  });
+
+  it('keeps every registry-known override when pruning non-registry entries for the cap', async () => {
+    const thinking = Object.fromEntries(
+      Array.from({ length: 127 }, (_, i) => [`removed-model-${i}`, 'low' as const]),
+    ) as Record<string, 'low' | 'max'>;
+    thinking['claude-opus-5-5'] = 'max';
+    mockAuthStore.user = makeUser(
+      'user-1',
+      makeLlm({ thinking: thinking as LlmPreferences['thinking'] }),
+    );
+    const { useLLMSettingsStore } = await import('./llmSettings');
+    expect(await useLLMSettingsStore().saveThinking('openai', { 'gpt-6.1-sol': 'high' })).toBe(
+      true,
+    );
+
+    const patched = lastPatch().llm!.thinking!;
+    expect(Object.keys(patched)).toHaveLength(128);
+    expect(patched['claude-opus-5-5']).toBe('max');
+    expect(patched['gpt-6.1-sol']).toBe('high');
+  });
 });
