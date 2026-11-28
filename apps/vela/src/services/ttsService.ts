@@ -272,6 +272,7 @@ export async function saveTTSSettings(
       }),
     },
     expectedUserId,
+    true,
   );
 
   // Clear audio URL cache when settings change to ensure new settings are applied
@@ -280,7 +281,7 @@ export async function saveTTSSettings(
 
 /** Remove only the stored TTS credential; provider/model/voice metadata is retained. */
 export async function deleteTTSSettingsKey(expectedUserId?: string): Promise<void> {
-  await httpJsonAuth(getApiUrl('tts/settings/key'), { method: 'DELETE' }, expectedUserId);
+  await httpJsonAuth(getApiUrl('tts/settings/key'), { method: 'DELETE' }, expectedUserId, true);
 }
 
 /**

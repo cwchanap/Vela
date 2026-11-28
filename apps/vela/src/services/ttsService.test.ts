@@ -10,6 +10,7 @@ import {
 } from './ttsService';
 import type { TTSResponse, TTSSettings } from './ttsService';
 import type { Vocabulary } from '../types/database';
+import { CredentialMutationOutcomeUnknown } from '../utils/httpClient';
 
 // Mock AWS Amplify auth
 vi.mock('aws-amplify/auth', () => ({
@@ -152,6 +153,25 @@ describe('ttsService', () => {
       audioUrl: 'https://example.com/audio/neko.mp3',
       cached: false,
     };
+
+    it('requests a cold server-cache replay after the key was removed', async () => {
+      mockFetch.mockImplementation((url: string) =>
+        Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve(
+              url === '/api/tts/settings'
+                ? { ...mockTTSSettings, hasApiKey: false }
+                : { audioUrl: HTTPS_AUDIO, cached: true },
+            ),
+        }),
+      );
+      await expect(generatePronunciation('vocab-1', '猫', 'user-123')).resolves.toEqual({
+        audioUrl: HTTPS_AUDIO,
+        cached: true,
+      });
+      expect(mockFetch).toHaveBeenCalledWith('/api/tts/generate', expect.any(Object));
+    });
 
     it('should generate pronunciation successfully', async () => {
       mockSuccessfulTtsResponse(mockTTSResponse);
@@ -827,6 +847,7 @@ describe('ttsService', () => {
     it('should throw error when API returns error status', async () => {
       mockFetch.mockResolvedValue({
         ok: false,
+        status: 400,
         json: vi.fn().mockResolvedValue({ error: 'Invalid API key' }),
       });
 
@@ -893,7 +914,7 @@ describe('ttsService', () => {
       await expect(saveTTSSettings('elevenlabs', 'bad-key')).rejects.toThrow('Bad Request');
     });
 
-    it('should fall back to statusText when json() throws and text() is empty', async () => {
+    it('treats an unexpected 422 response as an unknown mutation outcome', async () => {
       mockFetch.mockResolvedValue(
         new Response('', {
           status: 422,
@@ -902,8 +923,8 @@ describe('ttsService', () => {
         }),
       );
 
-      await expect(saveTTSSettings('elevenlabs', 'bad-key')).rejects.toThrow(
-        'Unprocessable Entity',
+      await expect(saveTTSSettings('elevenlabs', 'bad-key')).rejects.toBeInstanceOf(
+        CredentialMutationOutcomeUnknown,
       );
     });
   });

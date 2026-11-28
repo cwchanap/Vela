@@ -1,13 +1,14 @@
 import { reactive } from 'vue';
 
-export type CredentialOperation = 'save' | 'remove';
+export type CredentialOperation = 'save' | 'remove' | 'uncertain';
 
 // Module-level on purpose: a settings component's local loading flags die with
 // the component, but the underlying credential PUT/DELETE keeps running after
 // the user leaves Settings. Keying the in-flight operation by subject and
 // credential here lets a remounted form observe the still-running operation,
-// so a replacement save and a remove can never overlap for the same
-// credential — the pending PUT would otherwise resurrect a removed key.
+// to prevent overlapping actions within this running page. Other tabs, devices,
+// and a full page reload are not coordinated by this in-memory guard.
+// shortcut: this is not cross-device serialization; upgrade to a proven server-side protocol.
 const inFlightOperations = reactive(new Map<string, CredentialOperation>());
 
 export const llmCredentialOperationKey = (userId: string, provider: string): string =>
@@ -27,12 +28,14 @@ export const beginCredentialOperation = (key: string, operation: CredentialOpera
 };
 
 /**
- * Release the claim. Must run unconditionally when the request settles: the
- * operation is finished no matter which session observes the completion, and
- * a wedged key would block the same user after an A→B→A round trip.
+ * Release only after a known outcome; an ambiguous write may still commit.
  */
 export const endCredentialOperation = (key: string): void => {
   inFlightOperations.delete(key);
+};
+
+export const markCredentialOperationUncertain = (key: string): void => {
+  inFlightOperations.set(key, 'uncertain');
 };
 
 export const credentialOperationInFlight = (key: string): CredentialOperation | undefined =>

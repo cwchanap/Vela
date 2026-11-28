@@ -2,12 +2,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mount, VueWrapper, flushPromises } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { Quasar, Notify } from 'quasar';
-import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
+import { QueryClient, QueryObserver, VueQueryPlugin } from '@tanstack/vue-query';
 import LlmProviderCard from './LlmProviderCard.vue';
 import { useAuthStore } from '@/stores/auth';
 import { useLLMSettingsStore } from '@/stores/llmSettings';
 import { llmKeys, type LlmProvider } from '@vela/common';
 import { llmClient } from '@/services/llm';
+import { CredentialMutationOutcomeUnknown } from '@/utils/httpClient';
 
 vi.mock('@/services/llm', () => ({
   llmClient: {
@@ -117,6 +118,35 @@ describe('LlmProviderCard', () => {
     expect(Notify.create).toHaveBeenCalledWith(
       expect.objectContaining({ type: 'positive', message: 'Google API key saved' }),
     );
+  });
+
+  it('cancels a pre-save metadata GET before refetching a first save', async () => {
+    let resolveOld!: (_value: { configuredProviders: LlmProvider[] }) => void;
+    const old = new Promise<{ configuredProviders: LlmProvider[] }>(
+      (resolve) => (resolveOld = resolve),
+    );
+    const fetchStatus = vi
+      .fn()
+      .mockReturnValueOnce(old)
+      .mockResolvedValue({ configuredProviders: ['google'] });
+    const observer = new QueryObserver(queryClient, {
+      queryKey: llmKeys.credentials('user-1'),
+      queryFn: fetchStatus,
+      retry: false,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    wrapper = mountCard();
+    wrapper.vm.draftKey = 'replacement';
+    const save = wrapper.vm.saveKey();
+    await flushPromises();
+    resolveOld({ configuredProviders: [] });
+    await save;
+    await flushPromises();
+    expect(fetchStatus).toHaveBeenCalledTimes(2);
+    expect(queryClient.getQueryData(llmKeys.credentials('user-1'))).toEqual({
+      configuredProviders: ['google'],
+    });
+    unsubscribe();
   });
 
   it('keeps a newer draft typed while the credential save is in flight', async () => {
@@ -241,6 +271,36 @@ describe('LlmProviderCard', () => {
     await saving;
     await wrapper.vm.removeKey();
     expect(llmClient.removeCredential).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an unknown timed-out replacement guarded after remount and a late server commit', async () => {
+    signIn('llm-timeout-user');
+    let serverKey = 'old';
+    let finishServerWrite!: () => void;
+    const serverWrite = new Promise<void>((resolve) => (finishServerWrite = resolve)).then(() => {
+      serverKey = 'replacement';
+    });
+    vi.mocked(llmClient.saveCredential).mockRejectedValueOnce(
+      new CredentialMutationOutcomeUnknown(),
+    );
+    wrapper = mountCard('google', 'saved');
+    wrapper.vm.draftKey = 'replacement';
+    await wrapper.vm.saveKey();
+    wrapper.unmount();
+    wrapper = mountCard('google', 'saved');
+    await flushPromises();
+    expect(wrapper.text()).toContain('outcome is unknown');
+    expect(serverKey).toBe('old');
+    await wrapper.vm.removeKey();
+    expect(llmClient.removeCredential).not.toHaveBeenCalled();
+    finishServerWrite();
+    await serverWrite;
+    vi.useFakeTimers();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    vi.useRealTimers();
+    await wrapper.vm.removeKey();
+    expect(llmClient.removeCredential).not.toHaveBeenCalled();
+    expect(serverKey).toBe('replacement');
   });
 
   it('keeps a remove blocked across a remount while the replacement save is still in flight', async () => {

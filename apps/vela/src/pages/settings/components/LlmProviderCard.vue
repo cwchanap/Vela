@@ -29,11 +29,18 @@
       </q-input>
 
       <div class="row items-center q-gutter-sm">
-        <q-badge v-if="credentialState === 'saved'" color="positive" outline>Key saved</q-badge>
+        <q-badge v-if="uncertainKey" color="warning" outline>Key outcome unknown</q-badge>
+        <q-badge v-else-if="credentialState === 'saved'" color="positive" outline
+          >Key saved</q-badge
+        >
         <q-badge v-else-if="credentialState === 'missing'" color="grey" outline>
           No key saved
         </q-badge>
         <q-badge v-else color="grey" outline>Key status unknown</q-badge>
+      </div>
+      <div v-if="uncertainKey" role="alert" class="text-warning">
+        The last credential change outcome is unknown and may still complete. Do not make further
+        changes on any device or reload this page; contact support.
       </div>
 
       <div class="row q-gutter-sm">
@@ -41,7 +48,7 @@
           color="primary"
           label="Save key"
           :loading="savingKey"
-          :disable="!isAuthenticated || removingKey"
+          :disable="!isAuthenticated || removingKey || uncertainKey"
           :data-testid="`llm-save-key-${provider}`"
           @click="saveKey"
         />
@@ -51,47 +58,49 @@
           outline
           label="Remove key"
           :loading="removingKey"
-          :disable="!isAuthenticated || savingKey"
+          :disable="!isAuthenticated || savingKey || uncertainKey"
           :data-testid="`llm-remove-key-${provider}`"
           @click="removeKey"
         />
       </div>
 
-      <template v-if="providerModels.length">
-        <div
-          v-for="model in providerModels"
-          :key="model.id"
-          class="row items-center q-col-gutter-sm"
-        >
-          <div class="col text-body2">{{ model.id }}</div>
-          <div class="col-auto">
-            <q-select
-              v-model="draftEfforts[model.id]"
-              @update:model-value="markEffortEdited(model.id)"
-              :options="effortOptions(model)"
-              label="Thinking"
-              :aria-label="`Thinking for ${model.id}`"
-              dense
-              emit-value
-              map-options
-              :data-testid="`llm-effort-${model.id}`"
-            />
+      <template v-if="preferenceEditable">
+        <template v-if="providerModels.length">
+          <div
+            v-for="model in providerModels"
+            :key="model.id"
+            class="row items-center q-col-gutter-sm"
+          >
+            <div class="col text-body2">{{ model.id }}</div>
+            <div class="col-auto">
+              <q-select
+                v-model="draftEfforts[model.id]"
+                @update:model-value="markEffortEdited(model.id)"
+                :options="effortOptions(model)"
+                label="Thinking"
+                :aria-label="`Thinking for ${model.id}`"
+                dense
+                emit-value
+                map-options
+                :data-testid="`llm-effort-${model.id}`"
+              />
+            </div>
           </div>
-        </div>
-        <div class="text-caption text-grey">High and above may time out in My Dictionaries.</div>
-      </template>
-      <div v-else class="text-caption text-grey">Free-form model IDs; no thinking controls.</div>
+          <div class="text-caption text-grey">High and above may time out in My Dictionaries.</div>
+        </template>
+        <div v-else class="text-caption text-grey">Free-form model IDs; no thinking controls.</div>
 
-      <div>
-        <q-btn
-          color="primary"
-          label="Save thinking"
-          :loading="savingThinking"
-          :disable="!isAuthenticated"
-          :data-testid="`llm-save-${provider}`"
-          @click="saveThinking"
-        />
-      </div>
+        <div>
+          <q-btn
+            color="primary"
+            label="Save thinking"
+            :loading="savingThinking"
+            :disable="!isAuthenticated"
+            :data-testid="`llm-save-${provider}`"
+            @click="saveThinking"
+          />
+        </div>
+      </template>
     </div>
   </q-expansion-item>
 </template>
@@ -116,12 +125,18 @@ import {
   credentialOperationInFlight,
   endCredentialOperation,
   llmCredentialOperationKey,
+  markCredentialOperationUncertain,
 } from '@/utils/credentialOperations';
+import { CredentialMutationOutcomeUnknown } from '@/utils/httpClient';
 
-const props = defineProps<{
-  provider: LlmProvider;
-  credentialState: 'unknown' | 'saved' | 'missing';
-}>();
+const props = withDefaults(
+  defineProps<{
+    provider: LlmProvider;
+    credentialState: 'unknown' | 'saved' | 'missing';
+    preferenceEditable?: boolean;
+  }>(),
+  { preferenceEditable: true },
+);
 
 const store = useLLMSettingsStore();
 const authStore = useAuthStore();
@@ -189,6 +204,10 @@ const removingKey = computed(() => {
   const key = credentialOpKey.value;
   return key ? credentialOperationInFlight(key) === 'remove' : false;
 });
+const uncertainKey = computed(() => {
+  const key = credentialOpKey.value;
+  return key ? credentialOperationInFlight(key) === 'uncertain' : false;
+});
 
 async function saveKey() {
   const userId = currentUserId();
@@ -208,13 +227,21 @@ async function saveKey() {
   const opKey = llmCredentialOperationKey(userId, props.provider);
   if (!beginCredentialOperation(opKey, 'save')) return;
   const generation = authStore.sessionGeneration;
+  let outcomeUnknown = false;
   try {
     await llmClient.saveCredential(props.provider, key, userId);
+    await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
     await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
     if (!sameSession(generation, userId)) return;
     if ((draftKey.value ?? '').trim() === key) draftKey.value = '';
     Notify.create({ type: 'positive', message: `${label.value} API key saved`, position: 'top' });
   } catch (error) {
+    if (error instanceof CredentialMutationOutcomeUnknown) {
+      outcomeUnknown = true;
+      markCredentialOperationUncertain(opKey);
+      await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
+      await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
+    }
     if (!sameSession(generation, userId)) return;
     Notify.create({
       type: 'negative',
@@ -222,7 +249,7 @@ async function saveKey() {
       position: 'top',
     });
   } finally {
-    endCredentialOperation(opKey);
+    if (!outcomeUnknown) endCredentialOperation(opKey);
   }
 }
 
@@ -232,12 +259,20 @@ async function removeKey() {
   const opKey = llmCredentialOperationKey(userId, props.provider);
   if (!beginCredentialOperation(opKey, 'remove')) return;
   const generation = authStore.sessionGeneration;
+  let outcomeUnknown = false;
   try {
     await llmClient.removeCredential(props.provider, userId);
+    await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
     await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
     if (!sameSession(generation, userId)) return;
     Notify.create({ type: 'positive', message: `${label.value} API key removed`, position: 'top' });
   } catch (error) {
+    if (error instanceof CredentialMutationOutcomeUnknown) {
+      outcomeUnknown = true;
+      markCredentialOperationUncertain(opKey);
+      await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
+      await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
+    }
     if (!sameSession(generation, userId)) return;
     Notify.create({
       type: 'negative',
@@ -245,11 +280,12 @@ async function removeKey() {
       position: 'top',
     });
   } finally {
-    endCredentialOperation(opKey);
+    if (!outcomeUnknown) endCredentialOperation(opKey);
   }
 }
 
 async function saveThinking() {
+  if (!props.preferenceEditable) return;
   const patch: LlmThinkingPatch = {};
   for (const model of providerModels.value) {
     if (editedEffortModels.has(model.id)) {

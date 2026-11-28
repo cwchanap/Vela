@@ -5,7 +5,13 @@ vi.mock('aws-amplify/auth', () => ({
 }));
 
 import { fetchAuthSession } from 'aws-amplify/auth';
-import { DEFAULT_HTTP_TIMEOUT_MS, getAuthHeaders, httpJson, httpJsonAuth } from './httpClient';
+import {
+  CredentialMutationOutcomeUnknown,
+  DEFAULT_HTTP_TIMEOUT_MS,
+  getAuthHeaders,
+  httpJson,
+  httpJsonAuth,
+} from './httpClient';
 
 const mockFetchAuthSession = vi.mocked(fetchAuthSession);
 
@@ -188,7 +194,54 @@ describe('httpJsonAuth', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('distinguishes a timed-out dispatched credential mutation from a rejected validation and pre-dispatch auth failure', async () => {
+    mockFetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },
+    } as any);
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockImplementation(() => new Promise(() => {}));
+    vi.stubGlobal('fetch', fetchMock);
+    const pending = httpJsonAuth('/api/credentials/llm/google', { method: 'PUT' }, 'user-a', true);
+    const assertion = expect(pending).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+    await vi.advanceTimersByTimeAsync(DEFAULT_HTTP_TIMEOUT_MS);
+    await assertion;
+
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      statusText: 'Bad Request',
+      json: async () => ({ error: 'Invalid API key' }),
+    });
+    await expect(
+      httpJsonAuth('/api/credentials/llm/google', { method: 'PUT' }, 'user-a', true),
+    ).rejects.toMatchObject({ status: 400 });
+    const before = fetchMock.mock.calls.length;
+    await expect(
+      httpJsonAuth('/api/credentials/llm/google', { method: 'PUT' }, 'user-b', true),
+    ).rejects.toThrow(/account changed/i);
+    expect(fetchMock).toHaveBeenCalledTimes(before);
+  });
+
+  it('treats a credential 503 as an unknown commit outcome', async () => {
+    mockFetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },
+    } as any);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 503,
+        statusText: 'Unavailable',
+        json: async () => ({ error: 'Unavailable' }),
+      }),
+    );
+    await expect(
+      httpJsonAuth('/api/credentials/llm/google', { method: 'PUT' }, 'user-a', true),
+    ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
   });
 
   it('includes Authorization Bearer token in request headers', async () => {

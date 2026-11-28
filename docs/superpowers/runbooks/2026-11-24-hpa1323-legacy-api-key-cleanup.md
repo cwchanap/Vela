@@ -14,6 +14,8 @@ The cleanup does **not** copy plaintext into the encrypted store, rewrite whole 
 
 - The script defaults to dry-run. Data is changed only with explicit `--apply`.
 - `--region`, `--profiles-table`, and `--tts-table` are required. There are no deployed-name defaults.
+- Production runs require an explicit 12-digit `--expected-account`. The script resolves one credential snapshot, checks it with STS, and uses that same snapshot for DynamoDB; a mismatch stops before any scan. Expired credentials fail the run rather than silently switching identities.
+- Use `bun --no-env-file` so Bun cannot silently load workspace `.env` credentials. STS and DynamoDB ignore configured endpoint overrides.
 - The script paginates a strongly consistent `Scan` of only the two named tables.
 - Writes are targeted conditional `REMOVE` updates for a retired field that is still present. There are no `PutItem`/whole-row writes and no non-secret attribute updates.
 - Normal output is one JSON line containing counts and categories only. Do not paste row values, user IDs, keys, ciphertext, access keys, or AWS session material into the ticket or chat.
@@ -42,7 +44,7 @@ The runner itself invokes the cleanup script with explicit generated table names
 
 ```bash
 AWS_ACCESS_KEY_ID=fixture AWS_SECRET_ACCESS_KEY=fixture \
-  bun apps/vela-api/scripts/remove-legacy-api-keys.ts \
+  bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
   --region us-east-1 \
   --profiles-table "$LOCAL_PROFILES_TABLE" \
   --tts-table "$LOCAL_TTS_TABLE" \
@@ -50,7 +52,7 @@ AWS_ACCESS_KEY_ID=fixture AWS_SECRET_ACCESS_KEY=fixture \
 
 # Only after inspecting the dry-run counts:
 AWS_ACCESS_KEY_ID=fixture AWS_SECRET_ACCESS_KEY=fixture \
-  bun apps/vela-api/scripts/remove-legacy-api-keys.ts \
+  bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
   --region us-east-1 \
   --profiles-table "$LOCAL_PROFILES_TABLE" \
   --tts-table "$LOCAL_TTS_TABLE" \
@@ -65,24 +67,26 @@ Use only fresh fixture names for manual local tables. Do not use `vela-profiles`
 1. Provision the HPA-1323 database resources and deploy the strict backend through the normal serialized deployment flow.
 2. Confirm the strict backend is serving secret-free profile/settings responses and ignoring legacy plaintext for generation.
 3. Retire or block the old plaintext writer and drain in-flight old-writer traffic. Wait at least 60 seconds after old-writer traffic has stopped (the configured Lambda timeout) before cleanup.
-4. Confirm the intended AWS account, region, and exact table names using deployment outputs or the normal operator inventory. Record only non-secret resource names internally; do not paste row data.
+4. Confirm the intended 12-digit AWS account, region, and exact table names using deployment outputs or the normal operator inventory. Set `EXPECTED_AWS_ACCOUNT` to that account. Record only non-secret resource names internally; do not paste row data.
 5. Run the dry-run from the repository root with the operator's normal AWS credential chain. Do not place credential values in the command line:
 
    ```bash
-   bun apps/vela-api/scripts/remove-legacy-api-keys.ts \
+   bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
      --region "$AWS_REGION" \
      --profiles-table "$PROFILES_TABLE" \
-     --tts-table "$TTS_TABLE"
+     --tts-table "$TTS_TABLE" \
+     --expected-account "$EXPECTED_AWS_ACCOUNT"
    ```
 
 6. Inspect the single JSON summary. It should contain only counts/categories. If it reports zero rows with legacy fields, skip apply and record the zero-remaining result.
 7. Obtain the required operator approval for mutation, then run apply explicitly:
 
    ```bash
-   bun apps/vela-api/scripts/remove-legacy-api-keys.ts \
+   bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
      --region "$AWS_REGION" \
      --profiles-table "$PROFILES_TABLE" \
      --tts-table "$TTS_TABLE" \
+     --expected-account "$EXPECTED_AWS_ACCOUNT" \
      --apply
    ```
 

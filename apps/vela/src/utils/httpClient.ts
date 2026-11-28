@@ -6,6 +6,15 @@ export interface HttpError extends Error {
   status: number;
 }
 
+export class CredentialMutationOutcomeUnknown extends Error {
+  constructor() {
+    super(
+      'The credential change may still complete. Do not make further changes; contact support.',
+    );
+    this.name = 'CredentialMutationOutcomeUnknown';
+  }
+}
+
 /**
  * Normalize headers to a plain object to handle both Headers instances and plain objects
  */
@@ -207,6 +216,7 @@ export async function httpJsonAuth<T = unknown>(
   input: RequestInfo,
   init?: RequestInit,
   expectedUserId?: string,
+  credentialMutation = false,
 ): Promise<T> {
   const { headers: authHeaders, userId } = await getAuthSession();
 
@@ -216,8 +226,18 @@ export async function httpJsonAuth<T = unknown>(
 
   const normalizedHeaders = normalizeHeaders(init?.headers);
 
-  return fetchJsonWithTimeout<T>(input, init, {
-    ...authHeaders,
-    ...normalizedHeaders,
-  });
+  try {
+    return await fetchJsonWithTimeout<T>(input, init, {
+      ...authHeaders,
+      ...normalizedHeaders,
+    });
+  } catch (error) {
+    // These route responses reject before writing. All other post-dispatch
+    // errors, including 5xx and malformed success responses, are ambiguous.
+    const status = error instanceof Error && 'status' in error ? error.status : undefined;
+    if (credentialMutation && ![400, 401, 403, 409].includes(Number(status))) {
+      throw new CredentialMutationOutcomeUnknown();
+    }
+    throw error;
+  }
 }

@@ -390,8 +390,6 @@ export function createMobileTtsService(apiClient: MobileApiClient): MobileTtsSer
     } catch {
       throw new MobileTtsError('invalid_response');
     }
-    if (!settings.hasApiKey) throw new MobileTtsError('not_configured');
-
     const key = cacheKey(input, settings);
     const cached = getCached(key);
     if (cached) {
