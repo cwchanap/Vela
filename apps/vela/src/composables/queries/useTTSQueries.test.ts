@@ -27,12 +27,6 @@ vi.mock('pinia', async (importOriginal) => {
   };
 });
 
-vi.mock('@vela/common', () => ({
-  ttsKeys: {
-    settings: (userId: string | null) => ['tts', 'settings', userId],
-  },
-}));
-
 describe('useTTSQueries', () => {
   let cleanup: (() => void) | undefined;
 
@@ -75,6 +69,24 @@ describe('useTTSQueries', () => {
       cleanup = qcCleanup;
       await flushPromises();
       expect(mockGetTTSSettings).toHaveBeenCalled();
+    });
+
+    // Regression: the expected user id must come from the user-id segment of
+    // the real ttsKeys.settings key, never from a fixed position that drifts
+    // when the key shape changes. With the indexing bug this argument was the
+    // literal string 'settings', so getTTSSettings threw on the
+    // session-mismatch guard before any network request and TTS settings
+    // could never load.
+    it('passes the authenticated user id — not another key segment — as the expected user', async () => {
+      mockUser.value = { id: 'user-123' };
+      mockGetTTSSettings.mockResolvedValue({ provider: 'elevenlabs', apiKey: 'key' });
+      const { useTTSSettingsQuery } = await import('./useTTSQueries');
+      const { cleanup: qcCleanup } = withQueryClient(() => useTTSSettingsQuery());
+      cleanup = qcCleanup;
+      await flushPromises();
+      expect(mockGetTTSSettings).toHaveBeenCalledTimes(1);
+      expect(mockGetTTSSettings).toHaveBeenCalledWith('user-123');
+      expect(mockGetTTSSettings).not.toHaveBeenCalledWith('settings');
     });
   });
 

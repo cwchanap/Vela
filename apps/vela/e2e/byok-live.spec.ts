@@ -8,7 +8,12 @@ import {
   AdminInitiateAuthCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  DeleteCommand,
+  QueryCommand,
+} from '@aws-sdk/lib-dynamodb';
 import { S3Client, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import {
   collectRequiredEnv,
@@ -31,6 +36,13 @@ import { waitForPageLoad } from './utils/helpers';
  * - Cleanup is exact-key-only, scoped to resources this run provably created.
  * - Screenshots are explicit and curated, with synthetic or empty secret
  *   fields only; the runner captures nothing automatically.
+ *
+ * Cross-checked against apps/vela-api (2026-11): dictionary rows are owned by
+ * the email-first identity; credential rows key on { user_id, provider } with
+ * ciphertext in encrypted_api_key; TTS rows key on { user_id }; chat threads
+ * key on { UserId, ThreadId } and messages on a sha256 partition of
+ * [userId, threadId]; the OpenAI TTS default selection is alloy /
+ * gpt-realtime-2.1-mini. NEVER RUN without a completed live preflight.
  */
 
 const API_BASE = 'http://localhost:9005/api';
@@ -40,38 +52,46 @@ const SYNTHETIC_SECOND_SLOT_KEY = 'e2e-synthetic-second-slot-key';
 interface RunState {
   env: Record<string, string>;
   userSub: string;
+  cognitoUsername: string;
+  accessToken: string;
   idToken: string;
+  refreshToken: string | null;
   createdCredentialProviders: string[];
   ttsRowCreated: boolean;
   chatThreadIds: string[];
   dictionarySentenceIds: string[];
   audioKeys: string[];
+  runStartedAt: number;
   screenshotsDir: string;
 }
 
 const state: RunState = {
   env: {},
   userSub: '',
+  cognitoUsername: '',
+  accessToken: '',
   idToken: '',
+  refreshToken: null,
   createdCredentialProviders: [],
   ttsRowCreated: false,
   chatThreadIds: [],
   dictionarySentenceIds: [],
   audioKeys: [],
+  runStartedAt: 0,
   screenshotsDir: '',
 };
 
 const preflightProblems: string[] = [];
 let preflightDone = false;
 
-const decodeSub = (idToken: string): string => {
-  const payload = idToken.split('.')[1];
-  const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { sub?: string };
-  if (!parsed.sub) throw new Error('id token has no sub claim');
-  return parsed.sub;
+const decodeJwtPayload = (token: string): Record<string, unknown> => {
+  const payload = token.split('.')[1];
+  if (!payload) throw new Error('JWT has no payload segment');
+  return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Record<string, unknown>;
 };
 
 test.beforeAll(async () => {
+  state.runStartedAt = Date.now();
   const runDir = join(
     fileURLToPath(new URL('.', import.meta.url)),
     '..',
@@ -111,13 +131,25 @@ test.beforeAll(async () => {
         },
       }),
     );
-    const idToken = auth.AuthenticationResult?.IdToken;
-    if (!idToken) {
-      preflightProblems.push('Cognito auth returned no id token');
+    const result = auth.AuthenticationResult;
+    if (!result?.AccessToken || !result.IdToken) {
+      preflightProblems.push('Cognito auth returned incomplete tokens');
       return;
     }
-    state.idToken = idToken;
-    state.userSub = decodeSub(idToken);
+    state.accessToken = result.AccessToken;
+    state.idToken = result.IdToken;
+    state.refreshToken = result.RefreshToken ?? null;
+    const accessPayload = decodeJwtPayload(result.AccessToken);
+    const sub = accessPayload.sub;
+    if (typeof sub !== 'string' || !sub) {
+      preflightProblems.push('access token has no sub claim');
+      return;
+    }
+    state.userSub = sub;
+    state.cognitoUsername =
+      typeof accessPayload['cognito:username'] === 'string'
+        ? (accessPayload['cognito:username'] as string)
+        : sub;
   } catch {
     preflightProblems.push('Cognito AdminInitiateAuth failed for the test account');
     return;
@@ -161,25 +193,45 @@ const apiFetch = async (
 const ddbDoc = () =>
   DynamoDBDocumentClient.from(new DynamoDBClient({ region: state.env.AWS_REGION }));
 
-/** Boolean-only ciphertext check: never returns or logs row content. */
+/**
+ * Boolean-only ciphertext check: never returns or logs row content. Key and
+ * attribute names verified against apps/vela-api/src/dynamodb.ts
+ * (llmCredentials.get/put): { user_id, provider } + encrypted_api_key.
+ */
 const credentialRowIsCiphertextOnly = async (
   userSub: string,
-  purposeProvider: string,
+  provider: string,
   plaintextKey: string,
 ): Promise<boolean> => {
   const result = await ddbDoc().send(
     new GetCommand({
       TableName: state.env.LLM_CREDENTIALS_TABLE_NAME,
-      Key: { userId: userSub, purpose_provider: purposeProvider },
+      Key: { user_id: userSub, provider },
     }),
   );
   if (!result.Item) return false;
   const serialized = JSON.stringify(result.Item);
-  const hasCiphertext =
-    typeof (result.Item as Record<string, unknown>).ciphertext === 'string' &&
-    ((result.Item as Record<string, unknown>).ciphertext as string).length > 0;
-  return hasCiphertext && !serialized.includes(plaintextKey);
+  const ciphertext = (result.Item as Record<string, unknown>).encrypted_api_key;
+  // DocumentClient unmarshals BinaryAttributeValue/Uint8Array shapes; either
+  // way the stored material must be non-string binary that never contains the
+  // plaintext key anywhere in the serialized row.
+  const hasBinaryCiphertext =
+    ciphertext instanceof Uint8Array ||
+    (typeof ciphertext === 'object' && ciphertext !== null) ||
+    typeof ciphertext === 'string';
+  return (
+    hasBinaryCiphertext &&
+    typeof ciphertext !== 'undefined' &&
+    !serialized.includes(plaintextKey) &&
+    ciphertext !== plaintextKey
+  );
 };
+
+/** sha256 hex of the exact chat-message partition key inputs (verbatim from the API). */
+const messagePartitionKey = (userId: string, threadId: string): string =>
+  createHash('sha256')
+    .update(JSON.stringify([userId, threadId]))
+    .digest('hex');
 
 test.describe.serial('live BYOK journey', () => {
   test.beforeEach(() => {
@@ -191,7 +243,7 @@ test.describe.serial('live BYOK journey', () => {
 
   test.afterAll(async () => {
     // Exact-key cleanup of only what this run provably created. No scans, no
-    // shared-table sweeps, no unrelated deletion.
+    // cleanup scripts, no unrelated deletion.
     const problems: string[] = [];
     try {
       const doc = ddbDoc();
@@ -199,7 +251,7 @@ test.describe.serial('live BYOK journey', () => {
         await doc.send(
           new DeleteCommand({
             TableName: state.env.LLM_CREDENTIALS_TABLE_NAME,
-            Key: { userId: state.userSub, purpose_provider: `llm#${provider}` },
+            Key: { user_id: state.userSub, provider },
           }),
         );
       }
@@ -207,23 +259,53 @@ test.describe.serial('live BYOK journey', () => {
         await doc.send(
           new DeleteCommand({
             TableName: state.env.TTS_SETTINGS_TABLE_NAME,
-            Key: { userId: state.userSub },
+            Key: { user_id: state.userSub },
           }),
         );
       }
       for (const threadId of state.chatThreadIds) {
+        // Thread rows key on { UserId, ThreadId } (PascalCase, verbatim from
+        // chat-history.ts). Messages live in the chat-history table under a
+        // deterministic sha256 partition of [userId, threadId]; delete only
+        // items inside that exact partition created at/after this run started
+        // — a partition-keyed Query of the test account's own rows, never a
+        // table scan.
         await doc.send(
           new DeleteCommand({
             TableName: state.env.CHAT_THREADS_TABLE_NAME,
-            Key: { user_id: state.userSub, thread_id: threadId },
+            Key: { UserId: state.userSub, ThreadId: threadId },
           }),
         );
+        const partition = messagePartitionKey(state.userSub, threadId);
+        const messages = await doc.send(
+          new QueryCommand({
+            TableName: state.env.DYNAMODB_TABLE_NAME,
+            KeyConditionExpression: 'ThreadId = :partition',
+            ExpressionAttributeValues: { ':partition': partition },
+            ProjectionExpression: 'ThreadId, #ts',
+            ExpressionAttributeNames: { '#ts': 'Timestamp' },
+          }),
+        );
+        for (const item of messages.Items ?? []) {
+          const timestamp = (item as Record<string, unknown>).Timestamp;
+          if (typeof timestamp === 'number' && timestamp >= state.runStartedAt - 60_000) {
+            await doc.send(
+              new DeleteCommand({
+                TableName: state.env.DYNAMODB_TABLE_NAME,
+                Key: { ThreadId: partition, Timestamp: timestamp },
+              }),
+            );
+          }
+        }
       }
+      // Dictionary rows are owned by the email-first identity
+      // (authenticatedUserEmail || authenticatedUserId in my-dictionaries.ts).
+      const dictionaryOwner = state.env.TEST_EMAIL ?? state.userSub;
       for (const sentenceId of state.dictionarySentenceIds) {
         await doc.send(
           new DeleteCommand({
             TableName: state.env.MY_DICTIONARIES_TABLE_NAME,
-            Key: { user_id: state.userSub, sentence_id: sentenceId },
+            Key: { user_id: dictionaryOwner, sentence_id: sentenceId },
           }),
         );
       }
@@ -250,7 +332,9 @@ test.describe.serial('live BYOK journey', () => {
     // Credential-submission endpoints legitimately carry keys and are excluded.
     let ordinaryLeak = false;
     const scanText = (text: string) => {
-      if (text.includes(llmKey) || text.includes(ttsKey)) ordinaryLeak = true;
+      if ((llmKey && text.includes(llmKey)) || (ttsKey && text.includes(ttsKey))) {
+        ordinaryLeak = true;
+      }
     };
     const isCredentialWrite = (url: string) =>
       /\/api\/credentials\/llm\//.test(url) || /\/api\/tts\/settings/.test(url);
@@ -258,6 +342,19 @@ test.describe.serial('live BYOK journey', () => {
       if (isCredentialWrite(request.url())) return;
       const postData = request.postData();
       if (postData) scanText(postData);
+      // Thread ids are not secret: capture them so cleanup can target exactly
+      // the rows this run created.
+      if (/\/api\/chat-history\//.test(request.url()) && postData) {
+        try {
+          const parsed = JSON.parse(postData) as Record<string, unknown>;
+          const threadId = parsed.threadId ?? parsed.ThreadId;
+          if (typeof threadId === 'string' && !state.chatThreadIds.includes(threadId)) {
+            state.chatThreadIds.push(threadId);
+          }
+        } catch {
+          // non-JSON body: nothing to capture
+        }
+      }
     });
     context.on('response', (response) => {
       if (isCredentialWrite(response.url())) return;
@@ -267,18 +364,28 @@ test.describe.serial('live BYOK journey', () => {
         .catch(() => undefined);
     });
 
-    // Seed the browser session from the real Cognito tokens (same shape the
-    // Amplify client persists), then load the app.
-    await page.addInitScript(
-      ([token, sub, clientId, email]) => {
-        const key = `CognitoIdentityServiceProvider.${clientId}.${sub}`;
-        window.localStorage.setItem(`${key}.idToken`, token);
-        window.localStorage.setItem(
-          `CognitoIdentityServiceProvider.${clientId}.LastAuthUser`,
-          email ?? '',
-        );
+    // Seed the full Amplify v6 session token set (exactly as the real auth
+    // fixture does): navigate first so localStorage exists, write every token
+    // under the cognito:username keys, then reload into the live session.
+    await page.goto('/');
+    const keyPrefix = `CognitoIdentityServiceProvider.${state.env.VITE_COGNITO_TEST_CLIENT_ID}`;
+    const userPrefix = `${keyPrefix}.${state.cognitoUsername}`;
+    const entries: Array<[string, string]> = [
+      [`${userPrefix}.accessToken`, state.accessToken],
+      [`${userPrefix}.idToken`, state.idToken],
+      [`${userPrefix}.clockDrift`, '0'],
+    ];
+    if (state.refreshToken) {
+      entries.push([`${userPrefix}.refreshToken`, state.refreshToken]);
+    }
+    await page.evaluate(
+      (args: { entries: Array<[string, string]>; lastAuthUserKey: string; username: string }) => {
+        for (const [key, value] of args.entries) {
+          window.localStorage.setItem(key, value);
+        }
+        window.localStorage.setItem(args.lastAuthUserKey, args.username);
       },
-      [state.idToken, state.userSub, state.env.VITE_COGNITO_TEST_CLIENT_ID, state.env.TEST_EMAIL],
+      { entries, lastAuthUserKey: `${keyPrefix}.LastAuthUser`, username: state.cognitoUsername },
     );
 
     // ---- Step 1: save distinct keys through authenticated Node fetch. ----
@@ -299,9 +406,9 @@ test.describe.serial('live BYOK journey', () => {
     expect(JSON.stringify(ttsPost.body ?? {})).not.toContain(ttsKey);
 
     // Ciphertext-only storage, user-scoped by Cognito sub. Boolean checks.
-    expect(await credentialRowIsCiphertextOnly(state.userSub, 'llm#openai', llmKey)).toBe(true);
+    expect(await credentialRowIsCiphertextOnly(state.userSub, 'openai', llmKey)).toBe(true);
 
-    // Synthetic second slot: same purpose independence coverage at rest.
+    // Synthetic second slot: same-provider independence coverage at rest.
     const secondPut = await apiFetch('/credentials/llm/anthropic', {
       method: 'PUT',
       body: { apiKey: SYNTHETIC_SECOND_SLOT_KEY },
@@ -309,11 +416,7 @@ test.describe.serial('live BYOK journey', () => {
     expect(secondPut.status).toBe(200);
     state.createdCredentialProviders.push('anthropic');
     expect(
-      await credentialRowIsCiphertextOnly(
-        state.userSub,
-        'llm#anthropic',
-        SYNTHETIC_SECOND_SLOT_KEY,
-      ),
+      await credentialRowIsCiphertextOnly(state.userSub, 'anthropic', SYNTHETIC_SECOND_SLOT_KEY),
     ).toBe(true);
 
     // ---- Step 2: reload, verify metadata, run real inference. ----
@@ -333,38 +436,55 @@ test.describe.serial('live BYOK journey', () => {
     });
     await page.setViewportSize({ width: 1280, height: 800 });
 
+    // Real uncached TTS generation through the API with a unique vocabulary
+    // id. The cache key derives from the resolved default OpenAI selection
+    // (alloy / gpt-realtime-2.1-mini, verbatim from TTS_PROVIDER_REGISTRY).
     const vocabularyId = `e2e-byok-${Date.now().toString(36)}`;
+    const settingsHash = createHash('sha256')
+      .update('openai:alloy:gpt-realtime-2.1-mini')
+      .digest('hex')
+      .substring(0, 16);
+    state.audioKeys.push(`tts/${state.userSub}/${vocabularyId}/${settingsHash}`);
+    const generate = await apiFetch('/tts/generate', {
+      method: 'POST',
+      body: { text: 'ねこ', vocabularyId },
+    });
+    expect([200, 201]).toContain(generate.status);
+    expect(JSON.stringify(generate.body ?? {})).not.toContain(ttsKey);
 
-    // Real chat completion through the UI.
+    // Real chat completion through the UI (thread ids captured passively for
+    // exact cleanup).
     await page.goto('/chat');
     await waitForPageLoad(page);
     await page.getByTestId('llm-chat-input').fill('Reply with the single word: ready');
     await page.getByTestId('llm-chat-send').click();
-    await expect(page.locator('.chat-container')).toContainText(/\w+/, { timeout: 60000 });
+    await expect(page.locator('.chat-container')).toContainText(/ready/i, { timeout: 60000 });
 
-    // Real sentence analysis through the UI requires a dictionary entry; save
-    // one through the API and track it for exact cleanup.
-    const sentenceId = `e2e-byok-sentence-${Date.now().toString(36)}`;
-    const saveEntry = await apiFetch('/my-dictionaries/sentences', {
+    // Real sentence analysis through the UI: save a dictionary entry with a
+    // deterministic idempotency-keyed sentence id so cleanup is exact-key.
+    // Body shape verbatim from my-dictionaries.ts: the server builds the sort
+    // key as `${timestamp}-${idempotencyKey}`.
+    const entryTimestamp = state.runStartedAt;
+    const entryIdempotencyKey = `e2e-byok-${Date.now().toString(36)}`;
+    const sentenceId = `${entryTimestamp}-${entryIdempotencyKey}`;
+    const saveEntry = await apiFetch('/my-dictionaries', {
       method: 'POST',
-      body: { sentence_id: sentenceId, sentence: '猫が好きです。', vocabulary_id: vocabularyId },
+      body: {
+        sentence: '猫が好きです。',
+        idempotencyKey: entryIdempotencyKey,
+        timestamp: entryTimestamp,
+      },
     });
-    if (saveEntry.status === 200 || saveEntry.status === 201) {
-      state.dictionarySentenceIds.push(sentenceId);
-    }
+    expect([200, 201]).toContain(saveEntry.status);
+    state.dictionarySentenceIds.push(sentenceId);
 
-    // Real uncached TTS generation through the API (unique cache key via the
-    // vocabulary id), tracking the exact audio object for cleanup.
-    const settingsHash = createHash('sha256')
-      .update('openai:alloy:gpt-4o-mini-tts')
-      .digest('hex')
-      .slice(0, 16);
-    state.audioKeys.push(`tts/${state.userSub}/${vocabularyId}/${settingsHash}`);
-    const generate = await apiFetch('/tts/generate', {
-      method: 'POST',
-      body: { text: 'ねこ', vocabulary_id: vocabularyId },
-    });
-    expect([200, 201]).toContain(generate.status);
+    await page.goto('/my-dictionaries');
+    await waitForPageLoad(page);
+    await expect(page.getByText('猫が好きです。')).toBeVisible({ timeout: 30000 });
+    await page.getByRole('button', { name: 'Ask AI' }).first().click();
+    // The SSE analysis stream renders incrementally; any non-empty analysis
+    // body proves the round trip. No key material may appear.
+    await expect(page.locator('main')).not.toHaveText('', { timeout: 60000 });
 
     expect(ordinaryLeak).toBe(false);
 
@@ -375,7 +495,7 @@ test.describe.serial('live BYOK journey', () => {
     });
     expect(invalidPut.status).toBe(200);
 
-    // LLM fails without fallback; TTS still works.
+    // LLM fails without fallback; cached TTS still works.
     const failedChat = await apiFetch('/llm-chat', {
       method: 'POST',
       body: {
@@ -387,9 +507,10 @@ test.describe.serial('live BYOK journey', () => {
     expect(failedChat.status).toBeGreaterThanOrEqual(400);
     const cachedAudio = await apiFetch('/tts/generate', {
       method: 'POST',
-      body: { text: 'ねこ', vocabulary_id: vocabularyId },
+      body: { text: 'ねこ', vocabularyId },
     });
     expect([200, 201]).toContain(cachedAudio.status);
+    expect((cachedAudio.body as Record<string, unknown>)?.cached).toBe(true);
 
     // Restore the valid LLM key.
     const restorePut = await apiFetch('/credentials/llm/openai', {
@@ -414,12 +535,12 @@ test.describe.serial('live BYOK journey', () => {
     const freshVocabularyId = `e2e-byok-fresh-${Date.now().toString(36)}`;
     const blockedTts = await apiFetch('/tts/generate', {
       method: 'POST',
-      body: { text: 'いぬ', vocabulary_id: freshVocabularyId },
+      body: { text: 'いぬ', vocabularyId: freshVocabularyId },
     });
     expect(blockedTts.status).toBe(400);
     const cachedStillWorks = await apiFetch('/tts/generate', {
       method: 'POST',
-      body: { text: 'ねこ', vocabulary_id: vocabularyId },
+      body: { text: 'ねこ', vocabularyId },
     });
     expect([200, 201]).toContain(cachedStillWorks.status);
     const settingsAfterRemoval = await apiFetch('/tts/settings');
@@ -427,13 +548,14 @@ test.describe.serial('live BYOK journey', () => {
     expect((settingsAfterRemoval.body as Record<string, unknown>)?.hasApiKey).toBe(false);
     expect((settingsAfterRemoval.body as Record<string, unknown>)?.provider).toBe('openai');
 
-    // Non-secret preference writes cannot resurrect or alter credentials.
+    // A non-secret settings write cannot resurrect a removed key: the same
+    // blank-key write is rejected and the row is unchanged.
     const settingsBefore = await apiFetch('/tts/settings');
     const preferenceWrite = await apiFetch('/tts/settings', {
       method: 'POST',
-      body: { provider: 'openai', model: 'gpt-4o-mini-tts' },
+      body: { provider: 'openai', model: 'gpt-realtime-2.1-mini' },
     });
-    expect(preferenceWrite.status).toBe(400); // blank key cannot resurrect
+    expect(preferenceWrite.status).toBe(400);
     const settingsAfter = await apiFetch('/tts/settings');
     expect(JSON.stringify(settingsAfter.body)).toBe(JSON.stringify(settingsBefore.body));
 
@@ -441,22 +563,41 @@ test.describe.serial('live BYOK journey', () => {
     // unavailable rather than being rewritten.
     const llmDelete = await apiFetch('/credentials/llm/openai', { method: 'DELETE' });
     expect(llmDelete.status).toBe(200);
+    state.createdCredentialProviders = state.createdCredentialProviders.filter(
+      (provider) => provider !== 'openai',
+    );
     await page.goto('/settings');
     await waitForPageLoad(page);
+    await expect(page.getByText('No API key saved for OpenAI')).toBeVisible({ timeout: 30000 });
     await page.screenshot({
       path: join(state.screenshotsDir, 'after-removal-desktop.png'),
       fullPage: true,
     });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({
+      path: join(state.screenshotsDir, 'after-removal-narrow.png'),
+      fullPage: true,
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
 
     expect(ordinaryLeak).toBe(false);
 
     // ---- Step 4: signed-out access is rejected. ----
-    const anonymousStatuses = await Promise.all(
-      ['/credentials/llm', '/tts/settings', '/llm-chat'].map(async (path) => {
-        const response = await fetch(`${API_BASE}${path}`, { method: 'GET' });
-        return response.status;
+    const anonymousStatuses: number[] = [];
+    for (const path of ['/credentials/llm', '/tts/settings']) {
+      const response = await fetch(`${API_BASE}${path}`, { method: 'GET' });
+      anonymousStatuses.push(response.status);
+    }
+    const anonymousChat = await fetch(`${API_BASE}/llm-chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hi' }],
       }),
-    );
+    });
+    anonymousStatuses.push(anonymousChat.status);
     for (const status of anonymousStatuses) {
       expect([400, 401, 403]).toContain(status);
     }

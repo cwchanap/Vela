@@ -638,14 +638,13 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     );
     await gotoChat(page);
 
-    // A failed status lookup confirms nothing: no provider options and an
-    // explicit retry path, never a silent fallback.
-    await page.getByTestId('chat-model-select').click();
-    await expect(
-      page.getByRole('option', { name: 'Google — gemini-3.8-flash', exact: true }),
-    ).toHaveCount(0);
-    await page.keyboard.press('Escape');
-    await expect(page.getByTestId('chat-retry-credential-status')).toBeVisible();
+    // A failed status lookup confirms nothing: the picker stays disabled (no
+    // options can ever be offered from unverified state), with an explicit
+    // retry path and never a silent fallback. The picker is intentionally not
+    // clicked here — it is disabled by design while the status is unknown.
+    await expect(page.getByTestId('chat-retry-credential-status')).toBeVisible({ timeout: 20000 });
+    await expect(page.getByText('API key status could not be checked.')).toBeVisible();
+    await expect(page.locator('.chat-model-select')).toHaveClass(/q-field--disabled/);
 
     await page.getByTestId('llm-chat-input').fill('Hello during outage');
     await page.getByTestId('llm-chat-send').click();
@@ -654,10 +653,15 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     ).toBeVisible();
     expect(apiMock.chatBodies).toHaveLength(0);
 
-    // Recovery: the retry restores configured options and the send goes through.
+    // Recovery: the retry restores configured options and the send goes
+    // through. The refetch must settle before sending — until it does the
+    // send is still correctly blocked.
     apiMock.credentialStatusError = null;
     apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
     await page.getByTestId('chat-retry-credential-status').click();
+    await expect(page.getByTestId('chat-retry-credential-status')).toHaveCount(0, {
+      timeout: 20000,
+    });
     const chatRequest = page.waitForRequest(
       (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
     );
@@ -705,18 +709,22 @@ test.describe('Chat header responsive layout', () => {
       llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
     );
     seedChatCredentials(apiMock);
+    const credentialsResponse = page.waitForResponse(
+      (r) => r.url().includes('/api/credentials/llm') && r.request().method() === 'GET',
+    );
     await gotoChat(page);
-    // The pending credential check renders a transient status line in the
-    // header; wait for it to resolve before measuring geometry.
-    await expect(page.getByText('Checking saved API keys')).toHaveCount(0);
+    // The pending credential check renders a transient full-width status line
+    // inside the picker; wait for the status response before measuring.
+    await credentialsResponse;
+    await expect(page.getByTestId('chat-model-unavailable')).toHaveCount(0);
 
     // Desktop: the persistent sidebar replaces the conversation button and the
     // title shares one header row with the model/effort controls.
     await expect(page.getByTestId('chat-sidebar-pane')).toBeVisible();
     await expect(page.getByTestId('llm-chat-history')).toBeHidden();
     const desktopTitle = await page.locator('.chat-title').boundingBox();
-    const desktopModel = await page.getByTestId('chat-model-select').boundingBox();
-    const desktopEffort = await page.getByTestId('chat-thinking-select').boundingBox();
+    const desktopModel = await page.locator('.chat-model-select').boundingBox();
+    const desktopEffort = await page.locator('.chat-thinking-select').boundingBox();
     expect(desktopTitle).not.toBeNull();
     expect(desktopModel).not.toBeNull();
     expect(desktopEffort).not.toBeNull();
@@ -748,21 +756,35 @@ test.describe('Chat header responsive layout', () => {
     // Row 2: the model and effort selectors share a second band below row 1
     // (mutual overlap rules out a third selector row). Polled because the
     // global nav drawer is still sliding shut right after the viewport
-    // change; a mid-transition measurement catches a transient third row.
-    const rowOneBottom = Math.max(titleBox!.y + titleBox!.height, navBox!.y + navBox!.height);
+    // change; a mid-transition measurement catches a transient third row, and
+    // the title can transiently wrap to a second line while widths settle —
+    // so row-1 geometry is re-measured inside every iteration rather than
+    // frozen beforehand.
+    // NOTE: measure the visible control roots (.chat-model-select), never the
+    // data-testid elements — Quasar puts fallthrough attrs on the 1x1 visually
+    // hidden focus target, so testid bounding boxes are meaningless.
     await expect
       .poll(async () => {
-        const modelBox = await page.getByTestId('chat-model-select').boundingBox();
-        const effortBox = await page.getByTestId('chat-thinking-select').boundingBox();
-        if (!modelBox || !effortBox) return 'selectors not rendered';
+        const modelBox = await page.locator('.chat-model-select').boundingBox();
+        const effortBox = await page.locator('.chat-thinking-select').boundingBox();
+        const liveTitleBox = await page.locator('.chat-title').boundingBox();
+        const liveNavBox = await page.getByTestId('llm-chat-history').boundingBox();
+        if (!modelBox || !effortBox || !liveTitleBox || !liveNavBox) {
+          return 'selectors not rendered';
+        }
+        const rowOneBottom = Math.max(
+          liveTitleBox.y + liveTitleBox.height,
+          liveNavBox.y + liveNavBox.height,
+        );
+        const geometry = `model y${Math.round(modelBox.y)}+${Math.round(modelBox.height)} effort y${Math.round(effortBox.y)}+${Math.round(effortBox.height)} row1bottom ${Math.round(rowOneBottom)}`;
         if (modelBox.y < rowOneBottom || effortBox.y < rowOneBottom) {
-          return 'selector rendered above row 1';
+          return `selector rendered above row 1 (${geometry})`;
         }
         if (effortBox.y >= modelBox.y + modelBox.height) {
-          return 'effort select wrapped below the model select';
+          return `effort select wrapped below the model select (${geometry})`;
         }
         if (modelBox.y >= effortBox.y + effortBox.height) {
-          return 'model select wrapped below the effort select';
+          return `model select wrapped below the effort select (${geometry})`;
         }
         return 'ok';
       })
