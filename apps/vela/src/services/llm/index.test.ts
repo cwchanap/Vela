@@ -258,6 +258,26 @@ describe('llm credential mutation acknowledgements', () => {
     vi.resetAllMocks();
   });
 
+  it.each([
+    ['save', true],
+    ['remove', false],
+  ])(
+    'treats a matching 202 %s acknowledgement as an unknown outcome',
+    async (operation, configured) => {
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ provider: 'google', configured }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      const result =
+        operation === 'save'
+          ? llmClient.saveCredential('google', 'synthetic-key')
+          : llmClient.removeCredential('google');
+      await expect(result).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+    },
+  );
+
   it('accepts only the expected provider and configured state for save and remove', async () => {
     for (const body of [
       null,
@@ -265,7 +285,7 @@ describe('llm credential mutation acknowledgements', () => {
       { provider: 'openai', configured: true },
       { provider: 'google', configured: false },
     ]) {
-      fetchMock.mockResolvedValueOnce({ ok: true, json: async () => body });
+      fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => body });
       await expect(
         llmClient.saveCredential('google', 'submitted-key-sentinel'),
       ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
@@ -275,13 +295,14 @@ describe('llm credential mutation acknowledgements', () => {
       { provider: 'google', configured: true },
       { provider: 'openai', configured: false },
     ]) {
-      fetchMock.mockResolvedValueOnce({ ok: true, json: async () => body });
+      fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => body });
       await expect(llmClient.removeCredential('google')).rejects.toBeInstanceOf(
         CredentialMutationOutcomeUnknown,
       );
     }
     fetchMock.mockResolvedValueOnce({
       ok: true,
+      status: 200,
       json: async () => ({ provider: 'google', configured: true }),
     });
     await expect(llmClient.saveCredential('google', 'synthetic')).resolves.toEqual({
@@ -290,6 +311,7 @@ describe('llm credential mutation acknowledgements', () => {
     });
     fetchMock.mockResolvedValueOnce({
       ok: true,
+      status: 200,
       json: async () => ({ provider: 'google', configured: false }),
     });
     await expect(llmClient.removeCredential('google')).resolves.toEqual({

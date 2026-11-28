@@ -9,6 +9,12 @@ import { useLLMSettingsStore } from '@/stores/llmSettings';
 import { llmKeys, type LlmProvider } from '@vela/common';
 import { llmClient } from '@/services/llm';
 import { CredentialMutationOutcomeUnknown, CredentialMutationRejected } from '@/utils/httpClient';
+import { fetchAuthSession } from 'aws-amplify/auth';
+
+vi.mock('aws-amplify/auth', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('aws-amplify/auth')>()),
+  fetchAuthSession: vi.fn(),
+}));
 
 vi.mock('@/services/llm', () => ({
   llmClient: {
@@ -83,7 +89,10 @@ describe('LlmProviderCard', () => {
     wrapper = null;
   });
 
-  afterEach(() => wrapper?.unmount());
+  afterEach(() => {
+    wrapper?.unmount();
+    vi.unstubAllGlobals();
+  });
 
   it('renders saved, missing, and unknown credential states from metadata', async () => {
     wrapper = mountCard('google', 'saved');
@@ -288,6 +297,51 @@ describe('LlmProviderCard', () => {
       }),
     );
   });
+
+  it.each(['save', 'remove'])(
+    'keeps a matching 202 LLM %s fenced after remount',
+    async (operation) => {
+      const userId = `llm-accepted-${operation}-user`;
+      signIn(userId);
+      vi.mocked(fetchAuthSession).mockResolvedValue({
+        tokens: { idToken: { toString: () => 'synthetic-token', payload: { sub: userId } } },
+      } as never);
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ provider: 'google', configured: operation === 'save' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      const actual = await vi.importActual<typeof import('@/services/llm')>('@/services/llm');
+      wrapper = mountCard('google', 'saved');
+      if (operation === 'save') {
+        vi.mocked(llmClient.saveCredential).mockImplementationOnce(actual.llmClient.saveCredential);
+        wrapper.vm.draftKey = 'synthetic-key';
+        await wrapper.vm.saveKey();
+      } else {
+        vi.mocked(llmClient.removeCredential).mockImplementationOnce(
+          actual.llmClient.removeCredential,
+        );
+        await wrapper.vm.removeKey();
+      }
+      wrapper.unmount();
+      wrapper = mountCard('google', 'saved');
+      await flushPromises();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(wrapper.text()).toContain('outcome is unknown');
+      if (operation === 'save') {
+        await wrapper.vm.removeKey();
+        expect(llmClient.removeCredential).not.toHaveBeenCalled();
+      } else {
+        wrapper.vm.draftKey = 'synthetic-key';
+        await wrapper.vm.saveKey();
+        expect(llmClient.saveCredential).not.toHaveBeenCalled();
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
+    },
+  );
 
   it('keeps an unknown timed-out replacement guarded after remount and a late server commit', async () => {
     signIn('llm-timeout-user');

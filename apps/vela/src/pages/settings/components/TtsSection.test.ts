@@ -10,6 +10,12 @@ import { useAuthStore } from '@/stores/auth';
 import { useTTSSettingsQuery } from '@/composables/queries/useTTSQueries';
 import { deleteTTSSettingsKey, saveTTSSettings } from '@/services/ttsService';
 import { CredentialMutationOutcomeUnknown, CredentialMutationRejected } from '@/utils/httpClient';
+import { fetchAuthSession } from 'aws-amplify/auth';
+
+vi.mock('aws-amplify/auth', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('aws-amplify/auth')>()),
+  fetchAuthSession: vi.fn(),
+}));
 
 vi.mock('@/services/ttsService', () => ({
   saveTTSSettings: vi.fn(),
@@ -75,6 +81,7 @@ describe('TtsSection', () => {
 
   afterEach(() => {
     if (wrapper) wrapper.unmount();
+    vi.unstubAllGlobals();
   });
 
   it('cancels a pre-save settings GET before refetching a first save', async () => {
@@ -846,6 +853,63 @@ describe('TtsSection', () => {
         }),
       );
     });
+
+    it.each(['save', 'remove'])(
+      'keeps a matching 202 TTS %s fenced after remount',
+      async (operation) => {
+        const userId = `tts-accepted-${operation}-user`;
+        authStore.user = {
+          id: userId,
+          email: 'test@example.com',
+          avatar_url: null,
+          preferences: null,
+        };
+        authStore.setSession({ user: authStore.user });
+        settingsData.value = {
+          provider: 'elevenlabs',
+          voiceId: 'ErXwobaYiN019PkySvjV',
+          model: 'eleven_v4',
+          hasApiKey: true,
+        };
+        vi.mocked(fetchAuthSession).mockResolvedValue({
+          tokens: { idToken: { toString: () => 'synthetic-token', payload: { sub: userId } } },
+        } as never);
+        const fetchMock = vi.fn().mockResolvedValue(
+          new Response(JSON.stringify({ success: true }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+        const actual =
+          await vi.importActual<typeof import('@/services/ttsService')>('@/services/ttsService');
+        if (operation === 'save') {
+          vi.mocked(saveTTSSettings).mockImplementationOnce(actual.saveTTSSettings);
+          wrapper.vm.ttsApiKeyInput = 'synthetic-key';
+          await wrapper.vm.saveSettingsHandler();
+        } else {
+          vi.mocked(deleteTTSSettingsKey).mockImplementationOnce(actual.deleteTTSSettingsKey);
+          await wrapper.vm.removeKeyHandler();
+        }
+        wrapper.unmount();
+        wrapper = mountComponent();
+        await flushPromises();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(wrapper.text()).toContain('outcome is unknown');
+        if (operation === 'save') {
+          await wrapper.vm.removeKeyHandler();
+          expect(deleteTTSSettingsKey).not.toHaveBeenCalled();
+        } else {
+          wrapper.vm.ttsApiKeyInput = 'synthetic-key';
+          await wrapper.vm.saveSettingsHandler();
+          expect(saveTTSSettings).not.toHaveBeenCalled();
+        }
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(Notify.create).not.toHaveBeenCalledWith(
+          expect.objectContaining({ type: 'positive' }),
+        );
+      },
+    );
 
     it('keeps an unknown timed-out TTS replacement guarded after remount and a late server commit', async () => {
       authStore.user = {
