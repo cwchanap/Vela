@@ -445,15 +445,12 @@ describe('llmClient.analyzeSentenceStream', () => {
       ok: false,
       status: 400,
       headers: new Headers({ 'content-type': 'application/json' }),
-      json: async () => ({ error: 'Missing API key for Anthropic provider.' }),
+      json: async () => ({ error: 'LLM API key not configured. Add a key in Settings.' }),
     });
 
     await expect(
-      llmClient.analyzeSentenceStream(
-        { sentence: 's', provider: 'anthropic', apiKey: '' },
-        () => {},
-      ),
-    ).rejects.toThrow('Missing API key for Anthropic provider.');
+      llmClient.analyzeSentenceStream({ sentence: 's', provider: 'anthropic' }, () => {}),
+    ).rejects.toThrow('LLM API key not configured. Add a key in Settings.');
   });
 
   it('rejects when there is no response body', async () => {

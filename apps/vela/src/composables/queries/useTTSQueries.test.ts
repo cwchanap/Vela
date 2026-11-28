@@ -54,7 +54,12 @@ describe('useTTSQueries', () => {
 
     it('returns a query object', async () => {
       mockUser.value = { id: 'user-123' };
-      mockGetTTSSettings.mockResolvedValue({ provider: 'elevenlabs', apiKey: 'key' });
+      mockGetTTSSettings.mockResolvedValue({
+        provider: 'elevenlabs',
+        model: 'eleven_v4',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        hasApiKey: true,
+      });
       const { useTTSSettingsQuery } = await import('./useTTSQueries');
       const { result, cleanup: qcCleanup } = withQueryClient(() => useTTSSettingsQuery());
       cleanup = qcCleanup;
@@ -63,7 +68,12 @@ describe('useTTSQueries', () => {
 
     it('calls getTTSSettings when user is set', async () => {
       mockUser.value = { id: 'user-123' };
-      mockGetTTSSettings.mockResolvedValue({ provider: 'elevenlabs', apiKey: 'key' });
+      mockGetTTSSettings.mockResolvedValue({
+        provider: 'elevenlabs',
+        model: 'eleven_v4',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        hasApiKey: true,
+      });
       const { useTTSSettingsQuery } = await import('./useTTSQueries');
       const { cleanup: qcCleanup } = withQueryClient(() => useTTSSettingsQuery());
       cleanup = qcCleanup;
@@ -79,7 +89,12 @@ describe('useTTSQueries', () => {
     // could never load.
     it('passes the authenticated user id — not another key segment — as the expected user', async () => {
       mockUser.value = { id: 'user-123' };
-      mockGetTTSSettings.mockResolvedValue({ provider: 'elevenlabs', apiKey: 'key' });
+      mockGetTTSSettings.mockResolvedValue({
+        provider: 'elevenlabs',
+        model: 'eleven_v4',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        hasApiKey: true,
+      });
       const { useTTSSettingsQuery } = await import('./useTTSQueries');
       const { cleanup: qcCleanup } = withQueryClient(() => useTTSSettingsQuery());
       cleanup = qcCleanup;

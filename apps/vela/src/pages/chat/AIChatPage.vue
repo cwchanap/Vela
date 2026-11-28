@@ -605,8 +605,8 @@ const activeProviderConfigured = computed(() =>
 
 // Availability must hold on the current snapshot both before saving and
 // again immediately before generate: the awaited save gives Settings time to
-// change (e.g. a removed key), and there is no silent fallback to a server
-// key that capabilities have not confirmed.
+// change (e.g. a removed key), and there is no silent shared-server-key
+// fallback when the user's credential status is unconfirmed or missing.
 const ensureSendable = (pair: LlmModelPair, selection: LlmSelection): boolean => {
   if (credentialsPending.value) {
     $q.notify({

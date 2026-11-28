@@ -2,106 +2,163 @@
 
 ## Status
 
-Work is paused on the existing draft [PR #106](https://github.com/cwchanap/Vela/pull/106),
-branch `docs/hpa-1323-server-byok-credentials`. The implementation is incomplete
-and must not be merged or deployed as ready. The PR title and body still
-describe a design-only change and need updating when work resumes.
+Work remains on the existing draft [PR #106](https://github.com/cwchanap/Vela/pull/106),
+branch `docs/hpa-1323-server-byok-credentials`. The implementation is **not ready**
+and must not be merged, deployed, or treated as accepted. The PR title and body
+still describe the original design-only revision and must be updated before the
+implementation is published for review.
 
-The authoritative requirements are the
+The authoritative requirements remain the
 [design](specs/2026-11-24-hpa1323-server-byok-credentials-design.md) and
 [implementation plan](plans/2026-11-24-hpa1323-server-byok-credentials.md).
-Keep all work on this branch and PR. The local worktree used for this work is
+Those files were not rewritten during implementation. Keep all work on this
+branch and PR. The local worktree used for this work is
 `/Users/chanwaichan/orca/workspaces/Vela/docs-hpa-1323-server-byok-credentials`.
 
-At implementation commit `4410c57d`, the branch contains:
+At the start of Task 7, local implementation/review commits reached
+`4b64228ab328976924723d9fc7d91cbca608c431` (`4b64228a`). The remote PR head was
+still `3d4ec60ff6da2075caa1071998d4321ca64a281f` (`3d4ec60f`), so the remote
+branch and CI evidence were stale relative to local work. No push was performed
+in Task 7.
 
-- Additive credential contracts, the LLM DynamoDB table and retained KMS key,
-  Lambda configuration and scoped IAM permissions.
-- Authenticated LLM credential management and ciphertext-backed TTS settings,
-  removal and generation.
-- An initial coordinated LLM, profile and frontend cutover, followed by one
-  review-fix commit.
+## Implemented and reviewed local work
 
-Task 1's local implementation and Task 2 were reviewed. The Task 2 IAM
-permission was corrected to match the repository's `UpdateItem` operation.
-Tasks 3-4 remain in review: the most recent re-review found four important
-items still open.
+The branch now contains the server-side BYOK implementation across the shared
+contracts, API, web client, mobile error mapping and CDK infrastructure:
 
-## Resume Here
+- additive LLM credential contracts/table, retained KMS key, Lambda
+  configuration and scoped IAM permissions;
+- KMS-backed credential encryption/decryption, authenticated LLM credential
+  save/status/remove routes, ciphertext-backed TTS settings and backend
+  credential resolution for chat, dictionary analysis and TTS;
+- removal of saved keys from profile responses and ordinary inference request
+  contracts, while retaining non-secret model/thinking/voice preferences and
+  profile CAS behavior;
+- Settings, Chat and model-picker use of per-user credential metadata,
+  including signed-out/account-switch handling and independent LLM/TTS keys;
+- bounded legacy plaintext cleanup tooling and its post-deployment runbook;
+- migration of the mocked browser suite to the server-BYOK contract.
 
-Address and re-review these remaining Tasks 3-4 findings before proceeding:
+Scoped reviews approved the Task 1 and Task 2 implementations after fixes, the
+coordinated Tasks 3-4 implementation after two fix rounds, and the Task 5
+cleanup implementation after two fix rounds. Task 6's mocked migration was
+reviewed and completed. Task 6 round 4 approved only the containment decision
+that removed the unsafe live journey; it did **not** approve live acceptance.
 
-1. Credential save/remove guards currently live inside
-   `LlmProviderCard.vue` and `TtsSection.vue`. A pending save can outlive a
-   component remount, allowing a later remove to finish first and the old
-   save to restore the key. Keep the in-flight guard scoped to the subject
-   and credential across remounts; test a deferred save followed by a remount
-   and removal.
-2. Restore the lost non-secret reconciliation coverage in
-   `llmSettings.account.test.ts`: exercise a genuinely queued write during
-   same-subject reauthentication and inject stale or null reads while theme
-   and LLM writes overlap. In `profiles.test.ts`, the PUT-to-GET test must
-   have GET read the state actually persisted by PUT, not an independent
-   fixture.
-3. In `SettingsPage.test.ts`, start real deferred credential saves, switch
-   sessions or remount, then resolve the old requests and verify the new
-   forms and notifications remain isolated. Setting loading flags directly
-   does not exercise this scenario.
-4. In the inference and profile route tests, install and restore console
-   spies around the actual validation requests. Assert both responses and
-   logs exclude synthetic secret sentinels and raw `ZodError` details. Some
-   current spies are installed only after the requests.
+Task 7 also removed the now-unused `@aws-sdk/client-kms`,
+`@aws-sdk/client-s3` and `@aws-sdk/client-sts` web-workspace devDependencies.
+Those packages had no remaining web callers after the unsafe runner was
+removed. The API workspace retains its actual KMS/S3 dependencies.
 
-The re-review confirmed fixes for stale-profile recovery, subject-bound
-dictionary analysis, stale chat sends after status refetch, omitted-profile
-acknowledgment ordering, thinking draft reconciliation, TTS unknown status,
-retired LLM defaults and distinct credentials at the provider boundary.
+## Approved DynamoDB Local fixture result
 
-Additional deferred observations: share the expected-subject check between
-the HTTP helpers; correct stale comments referring to raw profile fallback
-or shared server keys; and add focused same-user/same-provider LLM/TTS
-independence coverage. Task 6 also owns migration of mocked browser fixtures
-that still use the retired capabilities endpoint.
+After explicit user approval, a new DynamoDB Local container was started with a
+loopback endpoint and dummy credentials. The Task 5 fixture runner created two
+fresh uniquely named fixture tables, seeded synthetic rows, and completed
+dry-run → apply → dry-run successfully:
+
+- first dry-run: 3 legacy profile fields and 2 legacy TTS fields detected, with
+  no writes;
+- apply: the same 3 profile fields and 2 TTS fields removed;
+- second dry-run: zero remaining legacy fields;
+- non-secret data, timestamps/`preferences_version`, clean rows and ciphertext
+  verified unchanged;
+- the runner deleted only the two fixture tables it had created.
+
+The fixture container's new volume initially required ownership correction to
+UID/GID 1000 before DynamoDB Local could open its SQLite database. No shared
+AWS table was scanned or mutated. This local fixture result does not perform or
+authorize production cleanup.
+
+## Disabled live BYOK suite — containment only
+
+The previously authored live BYOK journey was unsafe and has been removed. The
+repository-owned package preflight, `playwright.byok.config.ts`, and
+`e2e-live/byok-live.spec.ts` now all invoke one unconditional refusal before
+importing SDKs, reading live configuration, constructing servers,
+authenticating, or making requests. There is no environment override.
+
+Offline regression coverage verifies that those entry points fail closed with
+no environment, with a complete synthetic environment, and with endpoint/config
+overrides, without echoing synthetic key material. This proves only that the
+repository-owned unsafe paths are disabled. It is **not** live implementation,
+live test evidence, or acceptance.
+
+A separately authored arbitrary Playwright configuration can still start its
+own server before loading any spec; no repository spec can control unrelated
+external configuration. The removed journey and cleanup logic remain in git
+history only as unsafe reference material, not as a basis for re-enablement.
+
+## Verification already recorded
+
+The strongest current browser evidence is the local mocked suite: the focused
+`llm-settings` and `chat-sidebar` mocked Playwright run passed **45/45**. That
+run uses synthetic sessions/mocked APIs and a loopback server; it verifies UI
+contract behavior but not Cognito, AWS, KMS, S3, provider integration, or real
+playback. The focused web unit regression for the TTS settings query-key bug
+also passed.
+
+Task 7 final local gates were run after the dependency and reference-audit
+fixes. `bun install --frozen-lockfile`, common build, API compile, web lint,
+web build, root typecheck, CDK Lambda build/lint/synth and all canonical unit
+suites exited 0: common 300/300, API 935/935, web 2190/2190, mobile 1383/1383
+and CDK 94/94 tests passed. CDK synth emitted the existing Node.js 20 runtime
+deprecation and other non-failing warnings. Exact commands and output are in
+the ignored Task 7 report. These local gates do not supply live AWS/provider
+acceptance evidence.
+
+GitHub MCP inspection during Task 7 found only stale remote CI for PR #106 at
+`3d4ec60f`: Build & Lint and Unit Test were skipped because the PR is draft,
+and the mocked-settings E2E job was cancelled at its 15-minute timeout. An
+artifact was uploaded after cancellation, but a cancelled job is not passing
+E2E evidence. That stale evidence does not validate the current local
+implementation and cannot be counted as passing CI or E2E acceptance.
+
+## Remaining gates and blockers
+
+1. **Cloud bootstrap:** the additive DatabaseStack-only bootstrap remains an
+   external pending gate. It requires explicit confirmation of the intended
+   account, region, operator identity and additive-only diff. No AWS resources
+   were provisioned by this worktree, and no app/API/auth/storage deployment is
+   authorized by this handoff.
+2. **Live acceptance:** real one-user AWS/Cognito/DynamoDB/KMS/S3/provider E2E
+   remains **blocked**, not merely unrun. A future suite needs a separately
+   reviewed design that establishes actual resource/account isolation or
+   supported atomic ownership-safe operations for every write/delete/ambiguous
+   commit, trusted deployment/writer identity and SDK routing, secret-safe
+   diagnostics with mandatory scan coverage, guarded profile restoration,
+   correct persisted TTS assertions, precise visual states and real playback.
+   Attestation, clean initial reads, ciphertext readback, or best-effort
+   cleanup are insufficient.
+3. **Acceptance evidence still absent:** there is no live evidence for exact
+   KMS encryption context, ciphertext-only storage, independent purposes under
+   real services, two-subject backend isolation, TTS retention/rotation/cached
+   audio, real provider failures, playback, or safe visual/MCP evidence. Unit
+   and mocked coverage must not be represented as filling those gaps.
+4. **Post-deployment operations:** shared-table cleanup and deployed Lambda
+   smoke testing remain strictly after normal main deployment, strict-backend
+   verification, old-writer shutdown and the specified 60-second drain. They
+   require the runbook's explicit account/region/table verification and
+   dry-run → apply → dry-run order. No production cleanup is claimed.
+5. **Publication:** the local implementation commits need review, push, PR
+   body/title update and fresh CI. Draft-PR skipping means important CI jobs
+   may not run until the PR is marked ready or workflow policy changes.
+
+Deferred minor observations carried forward include the compose healthcheck
+wait, duplicate expected-subject checks, stale/null read-matrix style, and
+account-switch timing shape in Settings tests. Task 7 corrected the retired
+`apiKey` response fixture, stale server-key/capabilities wording and outdated
+API documentation found by the reference audit. They do not alter the blockers
+above.
 
 If resuming in the same worktree, the ignored
 `.superpowers/sdd/2026-11-24-hpa1323-server-byok-credentials/` directory
-contains the review findings, local task reports and progress ledger. Those
-files are not committed and may not exist in another checkout.
+contains review findings, local task reports, command logs and the progress
+ledger. Those files are not committed and may not exist in another checkout.
 
-## Remaining Plan
+## Handling credentials and evidence
 
-- Finish the Tasks 3-4 fixes and review, retaining the non-secret preference
-  CAS, session protections and existing functionality.
-- Implement Task 5's bounded legacy cleanup and verify it against uniquely
-  named DynamoDB Local fixtures. Do not run shared-table cleanup before the
-  normal deployment. Table deletion or other destructive actions require
-  explicit approval for the specific operation.
-- Complete Task 1's separate DatabaseStack-only bootstrap after confirming
-  the intended account, region, authorized identity and additive-only diff.
-  No AWS resources have been provisioned by this session. Do not deploy the
-  branch's running app, API, auth or storage stacks.
-- Complete Task 6's mocked browser migration, real authenticated
-  web/Hono/Cognito/DynamoDB/KMS/provider E2E, and MCP inspection of safe
-  reports and screenshots. Do not treat skipped live tests as acceptance.
-- Run Task 7's final checks and whole-branch review. Shared-table cleanup and
-  deployed Lambda smoke testing belong after the normal main deployment and
-  the specified old-writer drain.
-
-The live acceptance variables and local `.env` files were absent in this
-session. Docker Desktop was started and its daemon responded, but no
-DynamoDB Local container or fixture tables were created.
-
-## Verification Recorded
-
-At `4410c57d`, the implementer reported API unit tests passing (922), web
-unit tests passing (2161), CDK tests passing (94), web lint/build, API
-compile/build, root and mobile typechecks, extension build, and local CDK
-synthesis. A fresh `bun --cwd=packages/common run test:unit` passed 300
-tests. The implementer also reported two tokenizer failures under the
-different `bun test` invocation in `packages/common`; their cause was not
-established. A combined ad hoc API test invocation showed cross-file mock
-interference, although the reported full API suite passed.
-
-No live provider acceptance, deployed Lambda IAM smoke, real AWS bootstrap,
-or DynamoDB Local cleanup round trip has been performed. Do not include
-credentials, raw rows or request bodies in logs, screenshots or reports.
+Do not include credentials, raw rows, request bodies, auth state, ciphertext
+dumps or unreviewed screenshots in logs, reports, comments or PR evidence.
+Record counts, outcomes, commit SHAs and safe screenshots only after verifying
+they contain no secret material.
