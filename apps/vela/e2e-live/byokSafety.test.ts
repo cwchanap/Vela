@@ -187,3 +187,96 @@ describe('runSummaryIsSafe', () => {
     expect(runSummaryIsSafe(dirty, KEYS)).toBe(false);
   });
 });
+
+// Round-2 regression coverage.
+import {
+  teardownIsAllowed,
+  planProfileCleanup,
+  ciphertextMatchesRunWrite,
+  createScanTracker,
+  scanTrackerIsClean,
+  trackScan,
+  hasAudioMagicBytes,
+  checkNoRemoteBrowserOverrides,
+  checkNoEndpointOverrides,
+} from './byokSafety';
+
+describe('teardownIsAllowed — zero mutations on rejected pins', () => {
+  it('forbids all teardown unless preflight completed', () => {
+    expect(teardownIsAllowed(false)).toBe(false);
+    expect(teardownIsAllowed(true)).toBe(true);
+  });
+});
+
+describe('planProfileCleanup', () => {
+  it('never plans deletion — restore-only for provisioned fixtures, none otherwise', () => {
+    expect(planProfileCleanup(true, true)).toBe('restore-only');
+    expect(planProfileCleanup(false, true)).toBe('none');
+    // Rejected pins: absolutely nothing.
+    expect(planProfileCleanup(true, false)).toBe('none');
+    expect(planProfileCleanup(false, false)).toBe('none');
+  });
+});
+
+describe('ciphertextMatchesRunWrite', () => {
+  it('matches only exact nonempty fingerprints', () => {
+    expect(ciphertextMatchesRunWrite('aabbcc', 'aabbcc')).toBe(true);
+    expect(ciphertextMatchesRunWrite('aabbcc', 'aabbcd')).toBe(false);
+    expect(ciphertextMatchesRunWrite(null, 'aabbcc')).toBe(false);
+    expect(ciphertextMatchesRunWrite('aabbcc', null)).toBe(false);
+    expect(ciphertextMatchesRunWrite('', '')).toBe(false);
+  });
+});
+
+describe('scan tracker', () => {
+  it('a dropped scan is a failure even with no leak', () => {
+    const tracker = createScanTracker();
+    trackScan(tracker, 'clean text', KEYS);
+    expect(scanTrackerIsClean(tracker)).toBe(true);
+    tracker.failedCount += 1;
+    expect(scanTrackerIsClean(tracker)).toBe(false);
+  });
+
+  it('detects leaks in tracked text including the synthetic key', () => {
+    const tracker = createScanTracker();
+    trackScan(tracker, 'payload with sk-live-llm-secret inside', KEYS);
+    expect(scanTrackerIsClean(tracker)).toBe(false);
+  });
+});
+
+describe('hasAudioMagicBytes', () => {
+  it('accepts MPEG/ID3 and rejects error payloads', () => {
+    expect(hasAudioMagicBytes(new Uint8Array([0x49, 0x44, 0x33, 0x04]))).toBe(true); // ID3
+    expect(hasAudioMagicBytes(new Uint8Array([0xff, 0xfb, 0x90, 0x00]))).toBe(true); // MPEG sync
+    expect(hasAudioMagicBytes(new Uint8Array([0x7b, 0x22, 0x65]))).toBe(false); // '{"e' JSON error
+    expect(hasAudioMagicBytes(new Uint8Array([0x3c, 0x68, 0x74]))).toBe(false); // '<ht' HTML error
+    expect(hasAudioMagicBytes(new Uint8Array([]))).toBe(false);
+  });
+});
+
+describe('remote browser and endpoint override rejection', () => {
+  it('rejects remote-browser overrides', () => {
+    expect(checkNoRemoteBrowserOverrides({ PW_TEST_CONNECT_WS_ENDPOINT: 'ws://x' }).length).toBe(1);
+    expect(checkNoRemoteBrowserOverrides({}).length).toBe(0);
+    expect(checkNoRemoteBrowserOverrides({ PW_TEST_CONNECT_WS_ENDPOINT: '' }).length).toBe(0);
+  });
+
+  it('rejects AWS endpoint overrides', () => {
+    expect(checkNoEndpointOverrides({ AWS_ENDPOINT_URL: 'http://localhost:4566' }).length).toBe(1);
+    expect(checkNoEndpointOverrides({ AWS_ENDPOINT_URL_DYNAMODB: 'http://x' }).length).toBe(1);
+    expect(checkNoEndpointOverrides({}).length).toBe(0);
+  });
+});
+
+describe('credential-write classification of native key submissions', () => {
+  it('exempts both legitimate native key submissions and rejects ordinary key carriage', () => {
+    // The exact paths apiFetch constructs (with the /api prefix applied).
+    expect(isCredentialWriteExchange('PUT', '/api/credentials/llm/openai')).toBe(true);
+    expect(isCredentialWriteExchange('POST', '/api/tts/settings')).toBe(true);
+    // Ordinary requests carrying key material must never be exempt.
+    expect(isCredentialWriteExchange('POST', '/api/llm-chat')).toBe(false);
+    expect(isCredentialWriteExchange('PUT', '/api/profiles/update')).toBe(false);
+    expect(isCredentialWriteExchange('POST', '/api/tts/generate')).toBe(false);
+    expect(isCredentialWriteExchange('GET', '/api/tts/settings')).toBe(false);
+  });
+});

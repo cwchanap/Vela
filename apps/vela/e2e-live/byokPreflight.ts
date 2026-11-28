@@ -209,11 +209,28 @@ export async function checkAwsResources(
     values.MY_DICTIONARIES_TABLE_NAME ?? '',
     values.CHAT_THREADS_TABLE_NAME ?? '',
   ];
+  // Deployed-identity verification: each table must be ACTIVE AND carry the
+  // exact key schema the API code writes with. An ACTIVE table with the wrong
+  // schema is the wrong table, however it was named.
+  const expectedKeySchemas: Record<string, string[]> = {
+    [values.LLM_CREDENTIALS_TABLE_NAME ?? '']: ['user_id', 'provider'],
+    [values.PROFILES_TABLE_NAME ?? '']: ['user_id'],
+    [values.TTS_SETTINGS_TABLE_NAME ?? '']: ['user_id'],
+    [values.DYNAMODB_TABLE_NAME ?? '']: ['ThreadId', 'Timestamp'],
+    [values.MY_DICTIONARIES_TABLE_NAME ?? '']: ['user_id', 'sentence_id'],
+    [values.CHAT_THREADS_TABLE_NAME ?? '']: ['UserId', 'ThreadId'],
+  };
   for (const table of new Set(tables)) {
     try {
       const description = await ddb.send(new DescribeTableCommand({ TableName: table }));
       if (description.Table?.TableStatus !== 'ACTIVE') {
         problems.push(`DynamoDB table not ACTIVE: ${table}`);
+        continue;
+      }
+      const actualKeys = (description.Table?.KeySchema ?? []).map((k) => k.AttributeName ?? '');
+      const expected = expectedKeySchemas[table] ?? [];
+      if (expected.length > 0 && JSON.stringify(actualKeys) !== JSON.stringify(expected)) {
+        problems.push(`DynamoDB table key schema mismatch: ${table}`);
       }
     } catch {
       problems.push(`DynamoDB table missing or unreadable: ${table}`);
@@ -231,13 +248,21 @@ export async function checkAwsResources(
     if (keyDescription.KeyMetadata?.Enabled !== true) {
       problems.push('KMS credential key is disabled');
     }
+    if (keyDescription.KeyMetadata?.Arn !== values.CREDENTIALS_KMS_KEY_ARN) {
+      problems.push('KMS DescribeKey ARN does not match the deployment output exactly');
+    }
   } catch {
     problems.push('KMS credential key missing or unreadable');
   }
 
   try {
     const s3 = new S3Client({ region });
-    await s3.send(new HeadBucketCommand({ Bucket: values.TTS_AUDIO_BUCKET_NAME ?? '' }));
+    await s3.send(
+      new HeadBucketCommand({
+        Bucket: values.TTS_AUDIO_BUCKET_NAME ?? '',
+        ExpectedBucketOwner: account ?? undefined,
+      }),
+    );
     const location = await s3.send(
       new GetBucketLocationCommand({ Bucket: values.TTS_AUDIO_BUCKET_NAME ?? '' }),
     );
