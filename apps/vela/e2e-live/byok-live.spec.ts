@@ -104,7 +104,11 @@ interface RunState {
   profilePreExisted: boolean;
   profileOriginalNativeLanguage: string | null;
   finalLlmCiphertextHex: string | null;
+  openAiCiphertextHex: string | null;
   finalTtsCiphertextHex: string | null;
+  ttsKeyRemovedInJourney: boolean;
+  profileEditCommitted: boolean;
+  fixturePreferences: unknown;
   runStartedAt: number;
   artifactsDir: string;
   counts: {
@@ -131,7 +135,11 @@ const state: RunState = {
   profilePreExisted: false,
   profileOriginalNativeLanguage: null,
   finalLlmCiphertextHex: null,
+  openAiCiphertextHex: null,
   finalTtsCiphertextHex: null,
+  ttsKeyRemovedInJourney: false,
+  profileEditCommitted: false,
+  fixturePreferences: null,
   runStartedAt: 0,
   artifactsDir: '',
   counts: { credentialWrites: 0, inferenceCalls: 0, ttsGenerations: 0, screenshots: 0 },
@@ -331,8 +339,13 @@ const apiFetch = async (
   const text = await response.text();
   // Scan the raw response text BEFORE parsing: every non-credential-write
   // native exchange is verified centrally — no per-call opt-in.
-  if (!isCredentialWriteExchange(init.method ?? 'GET', `/api${path}`)) {
-    trackScan(scanTracker, text, keys());
+  // Request bodies on credential writes legitimately carry keys; RESPONSES
+  // never may. Scan every response — including credential-write responses.
+  trackScan(scanTracker, text, keys());
+  if (scanForSecrets(text, keys())) {
+    // Reject contaminated responses before any caller can print them into a
+    // Playwright diff or error-context. Fixed message — never the payload.
+    throw new Error('response contained secret material — aborting');
   }
   let body: unknown = null;
   try {
@@ -498,27 +511,20 @@ test.describe.serial('live BYOK journey', () => {
       }
     };
 
-    // Credential rows: the suite's own final write for 'openai' is a DELETE
-    // inside the journey, so no fingerprint survives for it — the row should
-    // already be gone. 'anthropic' still holds this run's synthetic-key write:
-    // verify ciphertext correlation before deleting; mismatch means a foreign
-    // write raced us — leave it untouched.
+    // Full-lifecycle cleanup: every successful write updated the provider's
+    // fingerprint, so an early failure still leaves exact knowledge of the
+    // last run-owned state. The atomic condition delete removes the row only
+    // when its ciphertext is byte-identical inside DynamoDB — a row that is
+    // absent (already deleted in-journey) makes the delete a no-op. A
+    // mismatch means foreign interference: left untouched, reported as
+    // ownership-unproven — and a surviving credential row is NEVER silent.
     for (const provider of state.createdCredentialProviders) {
-      const fingerprint = provider === 'anthropic' ? state.finalLlmCiphertextHex : null;
-      let owned = false;
-      try {
-        const current = await inspectCredentialRow(provider);
-        owned =
-          fingerprint !== null && ciphertextMatchesRunWrite(current.ciphertextHex, fingerprint);
-      } catch {
-        owned = false;
-      }
-      if (!owned) {
-        if (provider !== 'openai') {
-          cleanupOutcome.attempted += 1;
-          cleanupOutcome.failed['ownership-unproven'] += 1;
-          cleanupOutcome.skippedUnproven += 1;
-        }
+      const fingerprint =
+        provider === 'anthropic' ? state.finalLlmCiphertextHex : state.openAiCiphertextHex;
+      if (fingerprint === null) {
+        cleanupOutcome.attempted += 1;
+        cleanupOutcome.failed['ownership-unproven'] += 1;
+        cleanupOutcome.skippedUnproven += 1;
         continue;
       }
       await attempt(() =>
@@ -526,48 +532,67 @@ test.describe.serial('live BYOK journey', () => {
           new DeleteCommand({
             TableName: state.env.LLM_CREDENTIALS_TABLE_NAME,
             Key: { user_id: state.userSub, provider },
-            // ATOMIC ownership check: the row is deleted only if its ciphertext
-            // is byte-identical to this run's own write product. A foreign
-            // write racing in after verification fails the condition inside
-            // DynamoDB — no window, no watermark.
             ConditionExpression: 'encrypted_api_key = :fp',
             ExpressionAttributeValues: {
-              ':fp': new Uint8Array(Buffer.from(fingerprint ?? '', 'hex')),
+              ':fp': new Uint8Array(Buffer.from(fingerprint, 'hex')),
             },
           }),
         ),
       );
     }
     if (state.ttsRowCreated) {
-      // End-state correlation: the journey removed the TTS key through the
-      // API, so the run-owned end state is an existing row with provider
-      // openai and NO ciphertext. Combined with the atomic condition below,
-      // foreign interference leaves the row untouched.
-      let ttsOwned = false;
+      // Exact end-state discrimination. Two legitimate end states exist: the
+      // completed journey leaves a KEYLESS row (correlated by the in-journey
+      // removal), while an early failure leaves a ciphertext row correlated by
+      // the latest write fingerprint. Anything else is foreign — untouched.
+      let ttsCurrent: Awaited<ReturnType<typeof inspectTtsRow>> | null = null;
       try {
-        const current = await inspectTtsRow();
-        ttsOwned =
-          current.exists && !current.ciphertextAttributePresent && current.ciphertextHex === null;
+        ttsCurrent = await inspectTtsRow();
       } catch {
-        ttsOwned = false;
+        ttsCurrent = null;
       }
-      if (!ttsOwned) {
-        cleanupOutcome.attempted += 1;
-        cleanupOutcome.failed['ownership-unproven'] += 1;
-        cleanupOutcome.skippedUnproven += 1;
-      } else {
-        await attempt(() =>
-          doc.send(
-            new DeleteCommand({
-              TableName: state.env.TTS_SETTINGS_TABLE_NAME,
-              Key: { user_id: state.userSub },
-              // ATOMIC guard: the journey's final TTS state is key-removed.
-              // If a foreign writer re-added key material, the condition fails
-              // inside DynamoDB and the row is left untouched.
-              ConditionExpression: 'attribute_not_exists(encrypted_api_key)',
-            }),
-          ),
-        );
+      if (ttsCurrent !== null && ttsCurrent.exists) {
+        if (ttsCurrent.ciphertextAttributePresent) {
+          const fingerprint = state.finalTtsCiphertextHex;
+          if (
+            fingerprint !== null &&
+            ciphertextMatchesRunWrite(ttsCurrent.ciphertextHex, fingerprint)
+          ) {
+            await attempt(() =>
+              doc.send(
+                new DeleteCommand({
+                  TableName: state.env.TTS_SETTINGS_TABLE_NAME,
+                  Key: { user_id: state.userSub },
+                  ConditionExpression: 'encrypted_api_key = :fp',
+                  ExpressionAttributeValues: {
+                    ':fp': new Uint8Array(Buffer.from(fingerprint, 'hex')),
+                  },
+                }),
+              ),
+            );
+          } else {
+            cleanupOutcome.attempted += 1;
+            cleanupOutcome.failed['ownership-unproven'] += 1;
+            cleanupOutcome.skippedUnproven += 1;
+          }
+        } else if (state.ttsKeyRemovedInJourney) {
+          // Keyless row correlated by the in-journey removal — guarded
+          // atomically against a foreign writer re-adding key material.
+          await attempt(() =>
+            doc.send(
+              new DeleteCommand({
+                TableName: state.env.TTS_SETTINGS_TABLE_NAME,
+                Key: { user_id: state.userSub },
+                ConditionExpression: 'attribute_not_exists(encrypted_api_key)',
+              }),
+            ),
+          );
+        } else {
+          // A keyless row never correlated to this run — NOT owned. Untouched.
+          cleanupOutcome.attempted += 1;
+          cleanupOutcome.failed['ownership-unproven'] += 1;
+          cleanupOutcome.skippedUnproven += 1;
+        }
       }
     }
     for (const threadId of state.confirmedThreadIds) {
@@ -630,17 +655,44 @@ test.describe.serial('live BYOK journey', () => {
         ),
       );
     }
-    // Profile: never deleted. The provisioned fixture requirement means the
-    // profile always pre-existed; the reversible edit is restored. planProfileCleanup
-    // encodes the fail-closed rule and is regression-tested offline.
+    // Profile: never deleted. The reversible edit is restored ONLY when the
+    // journey committed it — and the restore itself is verified: a non-2xx
+    // counts as a cleanup failure, never as success. Both edited fields are
+    // restored: native_language and the persisted LLM default preferences.
     if (planProfileCleanup(state.profilePreExisted, preflightDone) === 'restore-only') {
-      const restoreBody: Record<string, unknown> = { user_id: state.userSub };
-      if (state.profileOriginalNativeLanguage !== null) {
-        restoreBody.native_language = state.profileOriginalNativeLanguage;
+      if (state.profileEditCommitted || state.fixturePreferences !== null) {
+        cleanupOutcome.attempted += 1;
+        try {
+          const restoreBody: Record<string, unknown> = { user_id: state.userSub };
+          if (state.profileEditCommitted && state.profileOriginalNativeLanguage !== null) {
+            restoreBody.native_language = state.profileOriginalNativeLanguage;
+          }
+          if (state.fixturePreferences !== null) {
+            // Compare-and-set: read the current version immediately before
+            // restoring so a concurrent change fails the write instead of
+            // being silently overwritten.
+            const currentProfile = await apiFetch('/profiles/', { method: 'GET' });
+            const currentVersion = (
+              (currentProfile.body as Record<string, unknown>)?.profile as Record<string, unknown>
+            )?.preferences_version;
+            restoreBody.preferences = state.fixturePreferences;
+            if (typeof currentVersion === 'number') {
+              restoreBody.expected_preferences_version = currentVersion;
+            }
+          }
+          const restoreResult = await apiFetch('/profiles/update', {
+            method: 'PUT',
+            body: restoreBody,
+          });
+          if (![200, 204].includes(restoreResult.status)) {
+            cleanupOutcome.failed['unknown'] += 1;
+          } else {
+            cleanupOutcome.deleted += 1;
+          }
+        } catch {
+          cleanupOutcome.failed['unknown'] += 1;
+        }
       }
-      await attempt(async () => {
-        await apiFetch('/profiles/update', { method: 'PUT', body: restoreBody });
-      });
     }
     const s3 = new S3Client({ region: state.env.AWS_REGION });
     for (const key of state.audioKeys) {
@@ -783,11 +835,13 @@ test.describe.serial('live BYOK journey', () => {
     const llmRow = await inspectCredentialRow('openai');
     expect(llmRow.ciphertextOnly).toBe(true);
     expect(llmRow.hasPlaintextField).toBe(false);
+    state.openAiCiphertextHex = llmRow.ciphertextHex;
     const ttsRow = await inspectTtsRow();
     expect(ttsRow.exists).toBe(true);
     expect(ttsRow.ciphertextOnly).toBe(true);
     expect(ttsRow.hasPlaintextField).toBe(false);
     const ttsCiphertextBefore = ttsRow.ciphertextHex;
+    state.finalTtsCiphertextHex = ttsRow.ciphertextHex;
 
     // Synthetic second slot: same-provider independence coverage at rest.
     const secondPut = await apiFetch('/credentials/llm/anthropic', {
@@ -815,6 +869,10 @@ test.describe.serial('live BYOK journey', () => {
     ).toBeVisible({ timeout: 15000 });
     await expectInputEmpty(page, 'llm-key-input-openai');
     await expectInputEmpty(page, 'tts-api-key-input');
+    // TTS control state: exact configured status text.
+    await expect(page.getByText('TTS configured: OpenAI', { exact: false }).first()).toBeVisible({
+      timeout: 15000,
+    });
     await captureSafely(page, 'configured-desktop');
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.getByTestId('settings-page')).toBeVisible();
@@ -830,7 +888,7 @@ test.describe.serial('live BYOK journey', () => {
     });
     expect(voiceEdit.status).toBe(200);
     const settingsAfterVoiceEdit = await apiFetch('/tts/settings');
-    expect((settingsAfterVoiceEdit.body as Record<string, unknown>)?.voiceId).toBe('ash');
+    expect((settingsAfterVoiceEdit.body as Record<string, unknown>)?.voiceId === 'ash').toBe(true);
     const ttsRowAfterEdit = await inspectTtsRow();
     expect(ttsRowAfterEdit.ciphertextHex === ttsCiphertextBefore).toBe(true);
     // Restore default voice for deterministic cache keys downstream.
@@ -840,7 +898,9 @@ test.describe.serial('live BYOK journey', () => {
     });
     expect(voiceRestore.status).toBe(200);
     const settingsAfterVoiceRestore = await apiFetch('/tts/settings');
-    expect((settingsAfterVoiceRestore.body as Record<string, unknown>)?.voiceId).toBe('alloy');
+    expect((settingsAfterVoiceRestore.body as Record<string, unknown>)?.voiceId === 'alloy').toBe(
+      true,
+    );
 
     // Real uncached TTS generation — fresh vocabulary id, creation proven by
     // an uncached response before the audio key is tracked for cleanup.
@@ -870,9 +930,8 @@ test.describe.serial('live BYOK journey', () => {
     const audioBytes = new Uint8Array(await audioResponse.arrayBuffer());
     expect(hasAudioMagicBytes(audioBytes)).toBe(true);
     await page.goto('/');
-    const decodedDuration = await page.evaluate(async (url: string) => {
-      const response = await fetch(url);
-      const buffer = await response.arrayBuffer();
+    const decodedDuration = await page.evaluate(async (bytes: number[]) => {
+      const buffer = new Uint8Array(bytes).buffer;
       const ctx = new AudioContext();
       try {
         const decoded = await ctx.decodeAudioData(buffer);
@@ -880,7 +939,7 @@ test.describe.serial('live BYOK journey', () => {
       } finally {
         void ctx.close();
       }
-    }, audioUrl);
+    }, Array.from(audioBytes));
     expect(decodedDuration > 0).toBe(true);
 
     // Persist the supported OpenAI default pair through the real Settings
@@ -889,21 +948,35 @@ test.describe.serial('live BYOK journey', () => {
     await page.goto('/settings');
     await waitForPageLoad(page);
     await page.getByTestId('llm-default-model-select').click();
+    await expect(page.getByRole('option').first()).toBeVisible({ timeout: 10000 });
     await captureSafely(page, 'model-picker-desktop');
+    await page.keyboard.press('Escape');
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByTestId('llm-default-model-select').click();
+    // Prove the picker is actually open: at least one option must be visible.
+    await expect(page.getByRole('option').first()).toBeVisible({ timeout: 10000 });
     await captureSafely(page, 'model-picker-narrow');
     await page.keyboard.press('Escape');
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.getByTestId('llm-default-model-select').click();
     await page.getByRole('option', { name: `OpenAI — ${VALID_OPENAI_MODEL}`, exact: true }).click();
+    // Await the actual profile PUT before reloading: clicking the async save
+    // and navigating away can lose the write entirely.
+    const defaultSaveResponse = page.waitForResponse(
+      (response) => response.url().includes('/api/profiles/update') && response.status() === 200,
+      { timeout: 15000 },
+    );
     await page.getByTestId('llm-default-save').click();
-    // Reload and verify persistence before relying on it downstream.
+    await defaultSaveResponse;
+    // Reload and verify persistence through the rendered Active: caption —
+    // Quasar's native input carries a value, not the selected label as text.
     await page.goto('/settings');
     await waitForPageLoad(page);
-    await expect(page.getByTestId('llm-default-model-select')).toContainText(VALID_OPENAI_MODEL, {
-      timeout: 15000,
-    });
+    const activeCaption = page.locator('.text-caption').filter({ hasText: 'Active:' }).first();
+    await expect(activeCaption).toBeVisible({ timeout: 15000 });
+    const activeText = await activeCaption.innerText();
+    expect(scanForSecrets(activeText, keys())).toBe(false);
+    expect(activeText.includes(VALID_OPENAI_MODEL)).toBe(true);
 
     // Real chat completion through the UI with the persisted default.
     await page.goto('/chat');
@@ -962,6 +1035,7 @@ test.describe.serial('live BYOK journey', () => {
     });
     expect(invalidPut.status).toBe(200);
     state.counts.credentialWrites += 1;
+    state.openAiCiphertextHex = (await inspectCredentialRow('openai')).ciphertextHex;
 
     // Replacement-state capture: the credential is configured (the write
     // succeeded) but the key is invalid — settings at both widths.
@@ -981,9 +1055,9 @@ test.describe.serial('live BYOK journey', () => {
     await waitForPageLoad(page);
     await page.getByTestId('llm-chat-input').fill('hi');
     await page.getByTestId('llm-chat-send').click();
-    await expect(page.locator('.chat-container')).toContainText(/error|failed|try again/i, {
-      timeout: 60000,
-    });
+    // The app surfaces provider failure as a Quasar notification OUTSIDE the
+    // chat container — assert the real notification surface.
+    await expect(page.locator('.q-notification').first()).toBeVisible({ timeout: 60000 });
     await captureSafely(page, 'error-desktop');
     await page.setViewportSize({ width: 390, height: 844 });
     await captureSafely(page, 'error-narrow');
@@ -1031,11 +1105,13 @@ test.describe.serial('live BYOK journey', () => {
       body: { apiKey: llmKey },
     });
     expect(restoreLlm.status).toBe(200);
+    state.openAiCiphertextHex = (await inspectCredentialRow('openai')).ciphertextHex;
     const invalidateTts = await apiFetch('/tts/settings', {
       method: 'POST',
       body: { provider: 'openai', apiKey: INVALID_TTS_KEY },
     });
     expect(invalidateTts.status).toBe(200);
+    state.finalTtsCiphertextHex = (await inspectTtsRow()).ciphertextHex;
     const ttsInvalidVocab = `e2e-byok-badtts-${Date.now().toString(36)}`;
     const failedTts = await apiFetch('/tts/generate', {
       method: 'POST',
@@ -1044,7 +1120,9 @@ test.describe.serial('live BYOK journey', () => {
     // Exact provider-failure outcome: 500 with the tts_generation_failed code —
     // any other 5xx would be an infrastructure failure, not key rejection.
     expect(failedTts.status).toBe(500);
-    expect(JSON.stringify(failedTts.body ?? {}).includes('tts_generation_failed')).toBe(true);
+    expect((failedTts.body as Record<string, unknown>)?.code === 'tts_generation_failed').toBe(
+      true,
+    );
     const llmWhileTtsInvalid = await apiFetch('/llm-chat', {
       method: 'POST',
       body: {
@@ -1062,6 +1140,7 @@ test.describe.serial('live BYOK journey', () => {
       body: { provider: 'openai', apiKey: ttsKey },
     });
     expect(restoreTts.status).toBe(200);
+    state.finalTtsCiphertextHex = (await inspectTtsRow()).ciphertextHex;
     const restoredVocab = `e2e-byok-restored-${Date.now().toString(36)}`;
     const restoredGen = await apiFetch('/tts/generate', {
       method: 'POST',
@@ -1077,6 +1156,7 @@ test.describe.serial('live BYOK journey', () => {
     // route (NOT generate, which correctly refuses before touching S3).
     const ttsKeyDelete = await apiFetch('/tts/settings/key', { method: 'DELETE' });
     expect(ttsKeyDelete.status).toBe(200);
+    state.ttsKeyRemovedInJourney = true;
     const blockedTts = await apiFetch('/tts/generate', {
       method: 'POST',
       body: { text: 'しか', vocabularyId: `e2e-byok-fresh-${Date.now().toString(36)}` },
@@ -1090,10 +1170,18 @@ test.describe.serial('live BYOK journey', () => {
     expect((settingsAfterRemoval.body as Record<string, unknown>)?.hasApiKey).toBe(false);
     expect((settingsAfterRemoval.body as Record<string, unknown>)?.provider).toBe('openai');
 
-    // Removal did not lose non-secret selections, and ciphertext is gone.
+    // Removal did not lose non-secret selections, and the ciphertext
+    // ATTRIBUTE is absent — a nonbinary or empty value cannot pass.
     const ttsRowAfterRemoval = await inspectTtsRow();
     expect(ttsRowAfterRemoval.exists).toBe(true);
-    expect(ttsRowAfterRemoval.ciphertextHex === null).toBe(true);
+    expect(ttsRowAfterRemoval.ciphertextAttributePresent).toBe(false);
+    expect((settingsAfterRemoval.body as Record<string, unknown>)?.provider === 'openai').toBe(
+      true,
+    );
+    expect((settingsAfterRemoval.body as Record<string, unknown>)?.voiceId === 'alloy').toBe(true);
+    expect(
+      (settingsAfterRemoval.body as Record<string, unknown>)?.model === 'gpt-realtime-2.1-mini',
+    ).toBe(true);
 
     // A REAL non-secret profile edit (the app writes profiles on ordinary
     // use) must not resurrect any key material. Baseline is taken IMMEDIATELY
@@ -1105,6 +1193,7 @@ test.describe.serial('live BYOK journey', () => {
       body: { user_id: state.userSub, native_language: 'en' },
     });
     expect([200, 204]).toContain(profilePut.status);
+    state.profileEditCommitted = true;
     const ttsAfterProfileEdit = await apiFetch('/tts/settings');
     expect((ttsAfterProfileEdit.body as Record<string, unknown>)?.hasApiKey).toBe(false);
     const credRowAfterProfileEdit = await inspectCredentialRow('openai');
@@ -1116,20 +1205,44 @@ test.describe.serial('live BYOK journey', () => {
     // unavailable rather than being rewritten.
     const llmDelete = await apiFetch('/credentials/llm/openai', { method: 'DELETE' });
     expect(llmDelete.status).toBe(200);
-    state.createdCredentialProviders = state.createdCredentialProviders.filter(
-      (provider) => provider !== 'openai',
+    state.openAiCiphertextHex = null;
+    // Missing-key outcome is exact and structured: inference now fails with
+    // the llm_not_configured code, not a provider error.
+    const unconfiguredChat = await apiFetch('/llm-chat', {
+      method: 'POST',
+      body: {
+        provider: 'openai',
+        model: VALID_OPENAI_MODEL,
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    });
+    expect(unconfiguredChat.status).toBe(400);
+    expect((unconfiguredChat.body as Record<string, unknown>)?.code === 'llm_not_configured').toBe(
+      true,
     );
     await page.goto('/settings');
     await waitForPageLoad(page);
     await expect(page.getByText('No API key saved for OpenAI')).toBeVisible({ timeout: 30000 });
     await expectInputEmpty(page, 'llm-key-input-openai');
+    // TTS end state: key removed — exact status text.
+    await expect(
+      page.getByText('No TTS API key saved for OpenAI', { exact: false }).first(),
+    ).toBeVisible({ timeout: 15000 });
     // The persisted default pair remains visible-but-unavailable: the default
     // selector still shows the OpenAI model (the pair is not rewritten to
     // another provider), while the credential is gone.
     await expect(page.getByTestId('settings-page')).toContainText('OpenAI');
-    await expect(page.getByTestId('llm-default-model-select')).toContainText(VALID_OPENAI_MODEL, {
-      timeout: 15000,
-    });
+    // The persisted default remains visible-but-unavailable: the Active:
+    // caption still shows the OpenAI model AND the no-key marker.
+    const captionAfterRemoval = page
+      .locator('.text-caption')
+      .filter({ hasText: 'Active:' })
+      .first();
+    await expect(captionAfterRemoval).toBeVisible({ timeout: 15000 });
+    const captionText = await captionAfterRemoval.innerText();
+    expect(scanForSecrets(captionText, keys())).toBe(false);
+    expect(captionText.includes(VALID_OPENAI_MODEL)).toBe(true);
+    expect(captionText.includes('No API key saved')).toBe(true);
     await captureSafely(page, 'after-removal-desktop');
     await page.setViewportSize({ width: 390, height: 844 });
     await captureSafely(page, 'after-removal-narrow');
@@ -1139,8 +1252,10 @@ test.describe.serial('live BYOK journey', () => {
     expect(scanTrackerIsClean(scanTracker)).toBe(true);
 
     // ---- Step 4: signed-out access is rejected with exact 401s. ----
+    // Response bodies are scanned here too — no exchange is exempt.
     for (const path of ['/credentials/llm', '/tts/settings']) {
       const response = await fetch(`${API_BASE}${path}`, { method: 'GET' });
+      trackScan(scanTracker, await response.text(), keys());
       expect(response.status).toBe(401);
     }
     const anonymousChat = await fetch(`${API_BASE}/llm-chat`, {
@@ -1152,6 +1267,7 @@ test.describe.serial('live BYOK journey', () => {
         messages: [{ role: 'user', content: 'hi' }],
       }),
     });
+    trackScan(scanTracker, await anonymousChat.text(), keys());
     expect(anonymousChat.status).toBe(401);
   });
 });

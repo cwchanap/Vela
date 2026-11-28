@@ -24,7 +24,7 @@
     "dev:extension-test": "bun run dev",
     "build": "quasar build",
     "postinstall": "quasar prepare",
-    "test:e2e:byok": "playwright test --config playwright.byok.config.ts"
+    "test:e2e:byok": "bun e2e-live/preflight-gate.ts && playwright test --config playwright.byok.config.ts"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.1178.0",
