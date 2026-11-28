@@ -52,6 +52,7 @@ const sendAndWaitForThread = async (page: Page, text: string) => {
 
 const runConversationLifecycle = async (page: Page, apiMock: MockApi, mobile: boolean) => {
   apiMock.seedProfile(SYNTHETIC_USER_A);
+  apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
   await gotoChat(page);
 
   await expectGlobalNav(page, mobile);
@@ -256,10 +257,6 @@ test.describe('Chat sidebar - desktop (1280px)', () => {
   });
 });
 
-const GOOGLE_KEY = 'e2e-google-key-0001';
-const ANTHROPIC_KEY = 'e2e-anthropic-key-0001';
-const OPENROUTER_KEY = 'e2e-openrouter-key-0001';
-
 const chooseModel = async (page: Page, label: string) => {
   await page.getByTestId('chat-model-select').click();
   await page.getByRole('option', { name: label, exact: true }).click();
@@ -275,11 +272,15 @@ const transcriptTexts = (page: Page) =>
 
 const llmPreferences = (defaultModel: { provider: string; model: string }) => ({
   llm: {
-    keys: { google: GOOGLE_KEY, anthropic: ANTHROPIC_KEY, openrouter: OPENROUTER_KEY },
     thinking: {},
     defaultModel,
   },
 });
+
+// Chat sends are gated client-side by configured credential metadata: seed the
+// same providers the removed key-based fixture implied.
+const seedChatCredentials = (apiMock: MockApi) =>
+  apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google', 'anthropic', 'openrouter']);
 
 test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
   test.use({ viewport: DESKTOP });
@@ -292,6 +293,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
     );
+    seedChatCredentials(apiMock);
     await gotoChat(page);
 
     await expect(page.getByTestId('chat-model-select')).toHaveValue('Google — gemini-3.8-flash');
@@ -306,7 +308,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
     expect(chatBody.provider).toBe('anthropic');
     expect(chatBody.model).toBe('claude-opus-5-5');
-    expect(chatBody.apiKey).toBe(ANTHROPIC_KEY);
+    expect(chatBody).not.toHaveProperty('apiKey');
 
     await expect(page.locator('.chat-container')).toContainText('Mock AI reply');
     // A fresh chat has no thread row yet: the first user save pins the model.
@@ -323,6 +325,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
     );
+    seedChatCredentials(apiMock);
     const now = Date.now();
     apiMock.seedThread(SYNTHETIC_USER_A, {
       ThreadId: 'legacy-thread',
@@ -374,7 +377,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
     expect(chatBody.provider).toBe('anthropic');
     expect(chatBody.model).toBe('claude-opus-5-5');
-    expect(chatBody.apiKey).toBe(ANTHROPIC_KEY);
+    expect(chatBody).not.toHaveProperty('apiKey');
     // The request carries the full ordered history, not just the latest turn.
     expect(chatBody.messages).toEqual([
       { role: 'assistant', content: GREETING_MESSAGE },
@@ -425,6 +428,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'anthropic', model: 'claude-opus-5-5' }),
     );
+    seedChatCredentials(apiMock);
     const now = Date.now();
     const seedCacheThread = (
       threadId: string,
@@ -500,6 +504,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'anthropic', model: 'claude-opus-5-5' }),
     );
+    seedChatCredentials(apiMock);
     apiMock.chatUsage = {
       inputTokens: 10,
       outputTokens: 6,
@@ -594,6 +599,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
     );
+    seedChatCredentials(apiMock);
     await gotoChat(page);
 
     await chooseModel(page, 'OpenRouter (custom ID)');
@@ -612,7 +618,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
     expect(chatBody.provider).toBe('openrouter');
     expect(chatBody.model).toBe('vendor-x/custom-y');
-    expect(chatBody.apiKey).toBe(OPENROUTER_KEY);
+    expect(chatBody).not.toHaveProperty('apiKey');
     expect(chatBody).not.toHaveProperty('thinking');
 
     await expect(page.locator('.chat-container')).toContainText('Mock AI reply');
@@ -620,28 +626,70 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     expect(userSave?.model).toEqual({ provider: 'openrouter', model: 'vendor-x/custom-y' });
   });
 
-  test('keeps only user-key options when the capability lookup fails', async ({
+  test('blocks sending with retry feedback when the credential status lookup fails', async ({
     authedPage: page,
     apiMock,
   }) => {
-    apiMock.serverKeyProviders = null;
-    // Google and Anthropic have user keys; OpenRouter is server-key-only here.
-    apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY, anthropic: ANTHROPIC_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
-    });
+    test.setTimeout(60000);
+    apiMock.credentialStatusError = 503;
+    apiMock.seedProfile(
+      SYNTHETIC_USER_A,
+      llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
+    );
+    await gotoChat(page);
+
+    // A failed status lookup confirms nothing: no provider options and an
+    // explicit retry path, never a silent fallback.
+    await page.getByTestId('chat-model-select').click();
+    await expect(
+      page.getByRole('option', { name: 'Google — gemini-3.8-flash', exact: true }),
+    ).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('chat-retry-credential-status')).toBeVisible();
+
+    await page.getByTestId('llm-chat-input').fill('Hello during outage');
+    await page.getByTestId('llm-chat-send').click();
+    await expect(
+      page.getByText('API key status could not be checked. Retry the check before sending.'),
+    ).toBeVisible();
+    expect(apiMock.chatBodies).toHaveLength(0);
+
+    // Recovery: the retry restores configured options and the send goes through.
+    apiMock.credentialStatusError = null;
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
+    await page.getByTestId('chat-retry-credential-status').click();
+    const chatRequest = page.waitForRequest(
+      (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
+    );
+    await page.getByTestId('llm-chat-input').fill('Hello after recovery');
+    await page.getByTestId('llm-chat-send').click();
+    const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
+    expect(chatBody.provider).toBe('google');
+    expect(chatBody).not.toHaveProperty('apiKey');
+  });
+
+  test('offers only configured providers in the model picker', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(
+      SYNTHETIC_USER_A,
+      llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
+    );
+    // Google and Anthropic are configured; OpenRouter is not, so its custom
+    // entry must not appear at all.
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google', 'anthropic']);
     await gotoChat(page);
 
     await page.getByTestId('chat-model-select').click();
-    await expect(page.getByRole('option', { name: /\(server key\)/ })).toHaveCount(0);
     await expect(
       page.getByRole('option', { name: 'OpenRouter (custom ID)', exact: true }),
     ).toHaveCount(0);
     await expect(
       page.getByRole('option', { name: 'Google — gemini-3.8-flash', exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('option', { name: 'Anthropic — claude-opus-5-5', exact: true }),
     ).toBeVisible();
     await page.keyboard.press('Escape');
   });
@@ -656,7 +704,11 @@ test.describe('Chat header responsive layout', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
     );
+    seedChatCredentials(apiMock);
     await gotoChat(page);
+    // The pending credential check renders a transient status line in the
+    // header; wait for it to resolve before measuring geometry.
+    await expect(page.getByText('Checking saved API keys')).toHaveCount(0);
 
     // Desktop: the persistent sidebar replaces the conversation button and the
     // title shares one header row with the model/effort controls.

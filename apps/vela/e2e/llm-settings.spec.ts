@@ -10,14 +10,15 @@ import { SYNTHETIC_USER_A, SYNTHETIC_USER_B } from './fixtures/syntheticEnv';
 import { waitForPageLoad } from './utils/helpers';
 
 /**
- * E2E tests for registry-backed provider selection, per-provider API keys,
- * and the explicit provider/model/key snapshot sent on every chat request.
+ * E2E tests for server-managed BYOK credentials: key drafts are submitted to
+ * the credential endpoints and never stored in profile preferences or echoed
+ * back, non-secret model/thinking/voice preferences still travel through the
+ * profile write contract, and inference requests carry no key material.
  */
 
 const GOOGLE_KEY = 'e2e-google-key-0001';
 const OPENAI_KEY = 'e2e-openai-key-0001';
-const ANTHROPIC_KEY = 'e2e-anthropic-key-0001';
-const OPENROUTER_KEY = 'e2e-openrouter-key-0001';
+const TTS_OPENAI_KEY = 'e2e-tts-openai-key-0001';
 
 const cardHeader = (page: Page, provider: string) =>
   page.getByTestId(`llm-card-${provider}`).locator('.q-expansion-item__container > .q-item');
@@ -48,10 +49,14 @@ const waitForTtsSettingsGet = (page: Page) =>
     (r) => r.url().includes('/api/tts/settings') && r.request().method() === 'GET',
   );
 
+const waitForCredentialPut = (page: Page, provider: string) =>
+  page.waitForResponse(
+    (r) => r.url().includes(`/api/credentials/llm/${provider}`) && r.request().method() === 'PUT',
+  );
+
 const llmOf = (body: Record<string, unknown> | undefined) => {
   const prefs = (body?.preferences ?? {}) as Record<string, unknown>;
   return (prefs.llm ?? {}) as {
-    keys?: Record<string, string>;
     thinking?: Record<string, string>;
     defaultModel?: { provider: string; model: string };
   };
@@ -65,24 +70,587 @@ const dictionaryEntry = (userId: string) => ({
   updated_at: 1_700_000_000_000,
 });
 
-test.describe('LLM Settings - Provider cards', () => {
-  test('rebases a stale tab save without losing another tab’s provider key', async ({
+test.describe('LLM Settings - Credential lifecycle', () => {
+  test('renders all four provider cards with missing-key badges', async ({
     authedPage: page,
     apiMock,
   }) => {
     apiMock.seedProfile(SYNTHETIC_USER_A);
+    await gotoSettings(page);
+
+    for (const provider of ['google', 'openai', 'anthropic', 'openrouter']) {
+      await expect(page.getByTestId(`llm-card-${provider}`)).toBeVisible();
+    }
+    await openCard(page, 'openrouter');
+    await expect(page.getByText('Free-form model IDs; no thinking controls.')).toBeVisible();
+    // No key material exists yet and inputs always start empty.
+    await openCard(page, 'google');
+    await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
+    await expect(keyInput(page, 'google')).toHaveValue('');
+  });
+
+  test('saves a key through the credential endpoint and reloads to an empty input with configured status', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A);
+    await gotoSettings(page);
+
+    await openCard(page, 'google');
+    await keyInput(page, 'google').fill(GOOGLE_KEY);
+    const putResponse = waitForCredentialPut(page, 'google');
+    await page.getByTestId('llm-save-key-google').click();
+    expect((await putResponse).status()).toBe(200);
+
+    // The draft is the only key material in flight: exactly one credential
+    // write carries it, and the input clears after the committed save.
+    expect(apiMock.llmCredentialPuts).toEqual([
+      { userId: SYNTHETIC_USER_A.userId, provider: 'google', apiKey: GOOGLE_KEY },
+    ]);
+    await expect(keyInput(page, 'google')).toHaveValue('');
+    await expect(
+      page.getByTestId('llm-card-google').getByText('Key saved', { exact: true }),
+    ).toBeVisible();
+    // No profile write participates in a credential operation.
+    expect(apiMock.profilePuts).toHaveLength(0);
+
+    await page.reload();
+    await waitForPageLoad(page);
+    await openCard(page, 'google');
+    // The saved key can never be retrieved: the input stays empty and only
+    // configured metadata renders.
+    await expect(keyInput(page, 'google')).toHaveValue('');
+    await expect(
+      page.getByTestId('llm-card-google').getByText('Key saved', { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByTestId('llm-remove-key-google')).toBeVisible();
+    await expect(
+      page.getByText('Enter a replacement key, or leave blank to keep the saved key'),
+    ).toBeVisible();
+  });
+
+  test('replaces a saved key with a nonblank draft and never writes on a blank field', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A);
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
+    await gotoSettings(page);
+
+    await openCard(page, 'google');
+    await keyInput(page, 'google').fill('e2e-google-key-replacement');
+    const putResponse = waitForCredentialPut(page, 'google');
+    await page.getByTestId('llm-save-key-google').click();
+    expect((await putResponse).status()).toBe(200);
+    expect(apiMock.llmCredentialPuts.at(-1)).toEqual({
+      userId: SYNTHETIC_USER_A.userId,
+      provider: 'google',
+      apiKey: 'e2e-google-key-replacement',
+    });
+
+    // A blank replacement field makes no credential request at all.
+    const writesBefore = apiMock.llmCredentialPuts.length;
+    await page.getByTestId('llm-save-key-google').click();
+    await expect(page.getByText('Enter an API key before saving')).toBeVisible();
+    expect(apiMock.llmCredentialPuts).toHaveLength(writesBefore);
+  });
+
+  test('removes a saved key through the credential endpoint and keeps the default model pair', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-4-argon' } },
+    });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
+    await gotoSettings(page);
+
+    await expect(page.getByText('Active: Google • gemini-4-argon')).toBeVisible();
+    await openCard(page, 'google');
+    const deleteResponse = page.waitForResponse(
+      (r) => r.url().includes('/api/credentials/llm/google') && r.request().method() === 'DELETE',
+    );
+    await page.getByTestId('llm-remove-key-google').click();
+    expect((await deleteResponse).status()).toBe(200);
+    expect(apiMock.llmCredentialDeletes).toEqual([
+      { userId: SYNTHETIC_USER_A.userId, provider: 'google' },
+    ]);
+
+    await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
+    await expect(page.getByTestId('llm-remove-key-google')).toHaveCount(0);
+    // Removal never rewrites the non-secret selection; the saved default stays
+    // visible as unavailable.
+    await expect(page.getByText('Active: Google • gemini-4-argon')).toBeVisible();
+    await expect(page.getByText('No API key saved for Google')).toBeVisible();
+
+    await page.reload();
+    await waitForPageLoad(page);
+    await expect(page.getByText('Active: Google • gemini-4-argon')).toBeVisible();
+    await expect(page.getByText('No API key saved for Google')).toBeVisible();
+    await openCard(page, 'google');
+    await expect(keyInput(page, 'google')).toHaveValue('');
+  });
+
+  test('keeps the draft and shows an error when the credential write fails', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A);
+    await gotoSettings(page);
+
+    apiMock.credentialWriteError = 503;
+    await openCard(page, 'google');
+    await keyInput(page, 'google').fill(GOOGLE_KEY);
+    const putResponse = waitForCredentialPut(page, 'google');
+    await page.getByTestId('llm-save-key-google').click();
+    expect((await putResponse).status()).toBe(503);
+
+    // The unsubmitted draft survives for retry; no configured state appears.
+    await expect(keyInput(page, 'google')).toHaveValue(GOOGLE_KEY);
+    await expect(
+      page.getByTestId('llm-card-google').getByText('Key saved', { exact: true }),
+    ).toHaveCount(0);
+    await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
+
+    apiMock.credentialWriteError = null;
+    const retryResponse = waitForCredentialPut(page, 'google');
+    await page.getByTestId('llm-save-key-google').click();
+    expect((await retryResponse).status()).toBe(200);
+    await expect(keyInput(page, 'google')).toHaveValue('');
+    await expect(
+      page.getByTestId('llm-card-google').getByText('Key saved', { exact: true }),
+    ).toBeVisible();
+  });
+
+  test('surfaces a credential status failure with retry and recovers', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A);
+    apiMock.credentialStatusError = 503;
+    await gotoSettings(page);
+
+    await expect(page.getByText('API key status could not be checked').first()).toBeVisible({
+      timeout: 15000,
+    });
+    await openCard(page, 'google');
+    await expect(page.getByTestId('llm-card-google').getByText('Key status unknown')).toBeVisible();
+
+    apiMock.credentialStatusError = null;
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
+    await page.getByTestId('retry-credential-status').click();
+    await expect(
+      page.getByTestId('llm-card-google').getByText('Key saved', { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText('API key status could not be checked')).toHaveCount(0);
+  });
+
+  test('isolates unsaved drafts between provider cards', async ({ authedPage: page, apiMock }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A);
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
+    await gotoSettings(page);
+
+    // A configured card never shows a retrievable key; unconfigured cards are empty.
+    await openCard(page, 'google');
+    await expect(keyInput(page, 'google')).toHaveValue('');
+    await openCard(page, 'openai');
+    await expect(keyInput(page, 'openai')).toHaveValue('');
+
+    await openCard(page, 'anthropic');
+    await keyInput(page, 'anthropic').fill('e2e-unsaved-anthropic-draft');
+    await openCard(page, 'google');
+    await expect(keyInput(page, 'google')).toHaveValue('');
+    await openCard(page, 'anthropic');
+    await expect(keyInput(page, 'anthropic')).toHaveValue('e2e-unsaved-anthropic-draft');
+
+    // Saving a different card leaves the unsaved draft untouched.
+    await openCard(page, 'openai');
+    await keyInput(page, 'openai').fill(OPENAI_KEY);
+    const putResponse = waitForCredentialPut(page, 'openai');
+    await page.getByTestId('llm-save-key-openai').click();
+    expect((await putResponse).status()).toBe(200);
+    await openCard(page, 'anthropic');
+    await expect(keyInput(page, 'anthropic')).toHaveValue('e2e-unsaved-anthropic-draft');
+    expect(
+      apiMock.llmCredentialPuts.filter((put) => put.apiKey === 'e2e-unsaved-anthropic-draft'),
+    ).toHaveLength(0);
+  });
+});
+
+test.describe('LLM Settings - Same-provider purpose independence', () => {
+  test('keeps same-provider LLM and TTS keys independent across save and removal', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A);
+    await gotoSettings(page);
+
+    // Save an OpenAI LLM key and an OpenAI TTS key: distinct writes, distinct stores.
+    await openCard(page, 'openai');
+    await keyInput(page, 'openai').fill(OPENAI_KEY);
+    const llmPut = waitForCredentialPut(page, 'openai');
+    await page.getByTestId('llm-save-key-openai').click();
+    expect((await llmPut).status()).toBe(200);
+
+    await page.getByTestId('tts-provider-select').click();
+    await page.getByRole('option', { name: 'OpenAI', exact: true }).click();
+    await page.getByTestId('tts-api-key-input').fill(TTS_OPENAI_KEY);
+    const ttsPost = page.waitForResponse(
+      (r) => r.url().includes('/api/tts/settings') && r.request().method() === 'POST',
+    );
+    await page.getByTestId('tts-save').click();
+    expect((await ttsPost).status()).toBe(200);
+
+    expect(apiMock.llmCredentials.get(SYNTHETIC_USER_A.userId)?.get('openai')).toBe(OPENAI_KEY);
+    expect(apiMock.ttsSubmittedKeys.get(SYNTHETIC_USER_A.userId)).toBe(TTS_OPENAI_KEY);
+    await expect(page.getByText('Configured', { exact: true })).toBeVisible();
+    await expect(
+      page.getByTestId('llm-card-openai').getByText('Key saved', { exact: true }),
+    ).toBeVisible();
+
+    // Removing the LLM key leaves the same-provider TTS key configured.
+    const llmDelete = page.waitForResponse(
+      (r) => r.url().includes('/api/credentials/llm/openai') && r.request().method() === 'DELETE',
+    );
+    await page.getByTestId('llm-remove-key-openai').click();
+    expect((await llmDelete).status()).toBe(200);
+    await expect(page.getByTestId('llm-card-openai').getByText('No key saved')).toBeVisible();
+    await expect(page.getByText('Configured', { exact: true })).toBeVisible();
+    expect(apiMock.ttsSettingsFor(SYNTHETIC_USER_A)?.hasApiKey).toBe(true);
+
+    // Removing the TTS key does not resurrect or alter LLM credential state.
+    const ttsKeyDelete = page.waitForResponse(
+      (r) => r.url().includes('/api/tts/settings/key') && r.request().method() === 'DELETE',
+    );
+    await page.getByTestId('tts-remove-key').click();
+    expect((await ttsKeyDelete).status()).toBe(200);
+    await expect(page.getByText('Not configured')).toBeVisible();
+    expect(apiMock.configuredLlmProviders(SYNTHETIC_USER_A)).toEqual([]);
+    // TTS removal retains the non-secret provider/model/voice selection.
+    expect(apiMock.ttsSettingsFor(SYNTHETIC_USER_A)?.provider).toBe('openai');
+
+    // Saving a fresh TTS key never configures an LLM provider.
+    await page.getByTestId('tts-api-key-input').fill(TTS_OPENAI_KEY);
+    const ttsRepost = page.waitForResponse(
+      (r) => r.url().includes('/api/tts/settings') && r.request().method() === 'POST',
+    );
+    await page.getByTestId('tts-save').click();
+    expect((await ttsRepost).status()).toBe(200);
+    expect(apiMock.configuredLlmProviders(SYNTHETIC_USER_A)).toEqual([]);
+  });
+});
+
+test.describe('LLM Settings - Request boundary', () => {
+  test('keeps saved keys out of every ordinary request and response', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-3.8-flash' } },
+    });
+    apiMock.dictionaryEntries = [dictionaryEntry(SYNTHETIC_USER_A.userId)];
+    await gotoSettings(page);
+
+    // The only legitimate key-bearing write: the credential PUT itself.
+    await openCard(page, 'google');
+    await keyInput(page, 'google').fill(GOOGLE_KEY);
+    const putResponse = waitForCredentialPut(page, 'google');
+    await page.getByTestId('llm-save-key-google').click();
+    expect((await putResponse).status()).toBe(200);
+
+    // Ordinary inference traffic carries provider/model choices only.
+    await page.goto('/chat');
+    await waitForPageLoad(page);
+    const chatRequest = page.waitForRequest(
+      (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
+    );
+    await page.getByTestId('llm-chat-input').fill('Hello from boundary test');
+    await page.getByTestId('llm-chat-send').click();
+    const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
+    expect(chatBody.provider).toBe('google');
+    expect(chatBody).not.toHaveProperty('apiKey');
+    await expect(page.locator('.chat-container')).toContainText('Mock AI reply');
+
+    await page.goto('/my-dictionaries');
+    await waitForPageLoad(page);
+    const analyzeRequest = page.waitForRequest(
+      (r) => r.url().includes('/api/my-dictionaries/analyze') && r.method() === 'POST',
+    );
+    await page.getByRole('button', { name: 'Ask AI' }).click();
+    const analyzeBody = (await analyzeRequest).postDataJSON() as Record<string, unknown>;
+    expect(analyzeBody.provider).toBe('google');
+    expect(analyzeBody).not.toHaveProperty('apiKey');
+    await expect(page.getByText('Mock streamed analysis of the sentence.')).toBeVisible();
+
+    // No ordinary recorded payload contains the saved key; only the credential
+    // write log (the intentional submission) may reference it.
+    const ordinaryPayloads = JSON.stringify({
+      profilePuts: apiMock.profilePuts,
+      chatBodies: apiMock.chatBodies,
+      analyzeBodies: apiMock.analyzeBodies,
+      chatHistorySaves: apiMock.chatHistorySaves,
+      ttsSettingsPosts: apiMock.ttsSettingsPosts,
+    });
+    expect(ordinaryPayloads.includes(GOOGLE_KEY)).toBe(false);
+    expect(apiMock.llmCredentialPuts.filter((put) => put.apiKey === GOOGLE_KEY)).toHaveLength(1);
+
+    // Profile writes never carry an llm keys subtree.
+    for (const put of apiMock.profilePuts) {
+      const llm = llmOf(put);
+      expect(llm).not.toHaveProperty('keys');
+    }
+  });
+
+  test('rejects a request-body apiKey without reaching generation', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A);
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
+    await gotoSettings(page);
+
+    const statuses = await page.evaluate(
+      async ([auth]) => {
+        const post = (path: string) =>
+          fetch(path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
+            body: JSON.stringify({
+              provider: 'google',
+              messages: [{ role: 'user', content: 'hi' }],
+              sentence: '猫',
+              apiKey: 'e2e-smuggled-key',
+            }),
+          });
+        const chat = await post('/api/llm-chat');
+        const analyze = await post('/api/my-dictionaries/analyze');
+        return [chat.status, analyze.status];
+      },
+      [apiMock.expectedAuthorization] as const,
+    );
+    expect(statuses).toEqual([400, 400]);
+  });
+
+  test('rejects credential endpoints without a valid bearer token', async ({
+    authedPage: page,
+  }) => {
+    await gotoSettings(page);
+
+    const statuses = await page.evaluate(async () => {
+      const anonymous = await fetch('/api/credentials/llm');
+      const wrongToken = await fetch('/api/credentials/llm', {
+        headers: { Authorization: 'Bearer e2e-bogus-token' },
+      });
+      const anonymousWrite = await fetch('/api/credentials/llm/google', { method: 'PUT' });
+      const anonymousTts = await fetch('/api/tts/settings');
+      return [anonymous.status, wrongToken.status, anonymousWrite.status, anonymousTts.status];
+    });
+    expect(statuses).toEqual([401, 401, 401, 401]);
+  });
+});
+
+test.describe('LLM Settings - Default model pair', () => {
+  test('persists a selected default pair and sends it on chat and dictionary without key material', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-3.8-flash' } },
+    });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['anthropic']);
+    apiMock.dictionaryEntries = [dictionaryEntry(SYNTHETIC_USER_A.userId)];
+    await gotoSettings(page);
+
+    // Only configured providers appear in the default-model options.
+    await page.getByTestId('llm-default-model-select').click();
+    await expect(
+      page.getByRole('option', { name: 'Google — gemini-3.8-flash', exact: true }),
+    ).toHaveCount(0);
+    await page.getByRole('option', { name: 'Anthropic — claude-opus-5-5', exact: true }).click();
+    const putResponse = waitForProfilePut(page);
+    await page.getByTestId('llm-default-save').click();
+    await putResponse;
+    expect(llmOf(apiMock.lastPut()).defaultModel).toEqual({
+      provider: 'anthropic',
+      model: 'claude-opus-5-5',
+    });
+    await expect(page.getByText('Active: Anthropic • claude-opus-5-5')).toBeVisible();
+
+    await page.reload();
+    await waitForPageLoad(page);
+    await expect(page.getByText('Active: Anthropic • claude-opus-5-5')).toBeVisible();
+
+    await page.goto('/chat');
+    await waitForPageLoad(page);
+    const chatRequest = page.waitForRequest(
+      (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
+    );
+    await page.getByTestId('llm-chat-input').fill('Hello from default pair test');
+    await page.getByTestId('llm-chat-send').click();
+    const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
+    expect(chatBody.provider).toBe('anthropic');
+    expect(chatBody.model).toBe('claude-opus-5-5');
+    expect(chatBody).not.toHaveProperty('apiKey');
+    expect(chatBody).not.toHaveProperty('thinking');
+
+    await page.goto('/my-dictionaries');
+    await waitForPageLoad(page);
+    const analyzeRequest = page.waitForRequest(
+      (r) => r.url().includes('/api/my-dictionaries/analyze') && r.method() === 'POST',
+    );
+    await page.getByRole('button', { name: 'Ask AI' }).click();
+    const analyzeBody = (await analyzeRequest).postDataJSON() as Record<string, unknown>;
+    expect(analyzeBody.provider).toBe('anthropic');
+    expect(analyzeBody.model).toBe('claude-opus-5-5');
+    expect(analyzeBody).not.toHaveProperty('apiKey');
+    await expect(page.getByText('Mock streamed analysis of the sentence.')).toBeVisible();
+  });
+
+  test('resolves an OpenRouter custom model ID without provider ambiguity', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-3.8-flash' } },
+    });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['openai', 'openrouter']);
+    apiMock.dictionaryEntries = [dictionaryEntry(SYNTHETIC_USER_A.userId)];
+    await gotoSettings(page);
+
+    await page.getByTestId('llm-default-model-select').click();
+    await page.getByRole('option', { name: 'OpenRouter (custom ID)', exact: true }).click();
+    await page.getByTestId('llm-default-model-input').fill('gpt-6.1-sol');
+    const putResponse = waitForProfilePut(page);
+    await page.getByTestId('llm-default-save').click();
+    await putResponse;
+    expect(llmOf(apiMock.lastPut()).defaultModel).toEqual({
+      provider: 'openrouter',
+      model: 'gpt-6.1-sol',
+    });
+    await expect(page.getByText('Active: OpenRouter • gpt-6.1-sol')).toBeVisible();
+
+    await page.reload();
+    await waitForPageLoad(page);
+    await expect(page.getByText('Active: OpenRouter • gpt-6.1-sol')).toBeVisible();
+
+    await page.goto('/chat');
+    await waitForPageLoad(page);
+    const chatRequest = page.waitForRequest(
+      (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
+    );
+    await page.getByTestId('llm-chat-input').fill('Hello from OpenRouter test');
+    await page.getByTestId('llm-chat-send').click();
+    const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
+    expect(chatBody.provider).toBe('openrouter');
+    expect(chatBody.model).toBe('gpt-6.1-sol');
+    expect(chatBody).not.toHaveProperty('apiKey');
+
+    await page.goto('/my-dictionaries');
+    await waitForPageLoad(page);
+    const analyzeRequest = page.waitForRequest(
+      (r) => r.url().includes('/api/my-dictionaries/analyze') && r.method() === 'POST',
+    );
+    await page.getByRole('button', { name: 'Ask AI' }).click();
+    const analyzeBody = (await analyzeRequest).postDataJSON() as Record<string, unknown>;
+    expect(analyzeBody.provider).toBe('openrouter');
+    expect(analyzeBody.model).toBe('gpt-6.1-sol');
+    expect(analyzeBody).not.toHaveProperty('apiKey');
+    await expect(page.getByText('Mock streamed analysis of the sentence.')).toBeVisible();
+  });
+});
+
+test.describe('LLM Settings - Thinking overrides', () => {
+  test('sends saved thinking on chat and dictionary requests without a key', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {
+      llm: {
+        thinking: { 'gemini-3.8-flash': 'high' },
+        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
+      },
+    });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
+    apiMock.dictionaryEntries = [dictionaryEntry(SYNTHETIC_USER_A.userId)];
+
+    await page.goto('/chat');
+    await waitForPageLoad(page);
+    const chatRequest = page.waitForRequest(
+      (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
+    );
+    await page.getByTestId('llm-chat-input').fill('Hello with thinking');
+    await page.getByTestId('llm-chat-send').click();
+    const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
+    expect(chatBody.thinking).toBe('high');
+    expect(chatBody).not.toHaveProperty('apiKey');
+    expect(chatBody).not.toHaveProperty('temperature');
+
+    await page.goto('/my-dictionaries');
+    await waitForPageLoad(page);
+    const analyzeRequest = page.waitForRequest(
+      (r) => r.url().includes('/api/my-dictionaries/analyze') && r.method() === 'POST',
+    );
+    await page.getByRole('button', { name: 'Ask AI' }).click();
+    const analyzeBody = (await analyzeRequest).postDataJSON() as Record<string, unknown>;
+    expect(analyzeBody.thinking).toBe('high');
+    expect(analyzeBody.sentence).toBe('猫が好きです。');
+    expect(analyzeBody).not.toHaveProperty('apiKey');
+    await expect(page.getByText('Mock streamed analysis of the sentence.')).toBeVisible();
+  });
+
+  test('saves and clears a model thinking override through the profile write contract', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-3.8-flash' } },
+    });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['openai']);
+    await gotoSettings(page);
+
+    await openCard(page, 'openai');
+    await page.getByTestId('llm-effort-gpt-6.1-sol').click();
+    await page.getByRole('option', { name: 'high', exact: true }).click();
+    let putResponse = waitForProfilePut(page);
+    await page.getByTestId('llm-save-openai').click();
+    await putResponse;
+    expect(llmOf(apiMock.lastPut()).thinking).toEqual({ 'gpt-6.1-sol': 'high' });
+    // Thinking writes are non-secret preference writes and carry the marker.
+    expect(apiMock.lastPut()?.llm_write_contract).toBe('complete-llm-v1');
+    expect(apiMock.llmCredentialPuts).toHaveLength(0);
+
+    await page.getByTestId('llm-effort-gpt-6.1-sol').click();
+    await page.getByRole('option', { name: 'Default', exact: true }).click();
+    putResponse = waitForProfilePut(page);
+    await page.getByTestId('llm-save-openai').click();
+    await putResponse;
+    expect('gpt-6.1-sol' in (llmOf(apiMock.lastPut()).thinking ?? {})).toBe(false);
+  });
+});
+
+test.describe('LLM Settings - Non-secret two-tab settings', () => {
+  test('rebases a stale tab save without losing another tab’s thinking override', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-3.8-flash' } },
+    });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google', 'openai']);
     const secondTab = await page.context().newPage();
     await gotoSettings(page);
     await gotoSettings(secondTab);
 
     await openCard(page, 'google');
-    await keyInput(page, 'google').fill(GOOGLE_KEY);
+    await page.getByTestId('llm-effort-gemini-3.8-flash').click();
+    await page.getByRole('option', { name: 'high', exact: true }).click();
     const firstSave = waitForProfilePut(page);
     await page.getByTestId('llm-save-google').click();
     expect((await firstSave).status()).toBe(200);
 
     await openCard(secondTab, 'openai');
-    await keyInput(secondTab, 'openai').fill(OPENAI_KEY);
+    await secondTab.getByTestId('llm-effort-gpt-6.1-sol').click();
+    await secondTab.getByRole('option', { name: 'medium', exact: true }).click();
     const conflict = secondTab.waitForResponse(
       (response) => response.url().includes('/api/profiles/update') && response.status() === 409,
     );
@@ -92,8 +660,10 @@ test.describe('LLM Settings - Provider cards', () => {
     await secondTab.getByTestId('llm-save-openai').click();
     await conflict;
     await retried;
-    expect(llmOf(apiMock.lastPut()).keys).toEqual({ google: GOOGLE_KEY, openai: OPENAI_KEY });
-    // The replay carries its complete-snapshot write marker.
+    expect(llmOf(apiMock.lastPut()).thinking).toEqual({
+      'gemini-3.8-flash': 'high',
+      'gpt-6.1-sol': 'medium',
+    });
     expect(apiMock.lastPut()?.llm_write_contract).toBe('complete-llm-v1');
     await secondTab.close();
   });
@@ -106,11 +676,7 @@ test.describe('LLM Settings - Provider cards', () => {
     // verified as complete) must not become a blank editable form.
     apiMock.readContract = null;
     apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-3.8-flash' } },
     });
     await page.goto('/settings');
     await waitForPageLoad(page);
@@ -128,11 +694,7 @@ test.describe('LLM Settings - Provider cards', () => {
     apiMock,
   }) => {
     const seeded = apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-3.8-flash' } },
     });
     seeded.preferences_version = crypto.randomUUID();
     await gotoSettings(page);
@@ -153,13 +715,14 @@ test.describe('LLM Settings - Provider cards', () => {
 
     // A newer marked save advances the stored version.
     await openCard(page, 'google');
-    await keyInput(page, 'google').fill('e2e-newer-google-key');
+    await page.getByTestId('llm-effort-gemini-3.8-flash').click();
+    await page.getByRole('option', { name: 'high', exact: true }).click();
     const putResponse = waitForProfilePut(page);
     await page.getByTestId('llm-save-google').click();
     expect((await putResponse).status()).toBe(200);
 
     const oldClientStatus = await page.evaluate(
-      async ([auth, userId, version, currentKey]) => {
+      async ([auth, userId, version]) => {
         const response = await fetch('/api/profiles/update', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
@@ -168,7 +731,6 @@ test.describe('LLM Settings - Provider cards', () => {
             expected_preferences_version: version,
             preferences: {
               llm: {
-                keys: { google: currentKey },
                 thinking: {},
                 defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
               },
@@ -177,20 +739,15 @@ test.describe('LLM Settings - Provider cards', () => {
         });
         return response.status;
       },
-      [
-        apiMock.expectedAuthorization,
-        SYNTHETIC_USER_A.userId,
-        capturedVersion,
-        GOOGLE_KEY,
-      ] as const,
+      [apiMock.expectedAuthorization, SYNTHETIC_USER_A.userId, capturedVersion] as const,
     );
     // The read-contract fence runs before the version CAS: the stale captured
     // version is never consulted, so this is 428 rather than 409.
     expect(oldClientStatus).toBe(428);
 
     const storedLlm = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.preferences.llm as
-      { keys?: Record<string, string> } | undefined;
-    expect(storedLlm?.keys?.google).toBe('e2e-newer-google-key');
+      { thinking?: Record<string, string> } | undefined;
+    expect(storedLlm?.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
   });
 
   test('should reject a markerless LLM write without creating mock profile storage', async ({
@@ -212,8 +769,7 @@ test.describe('LLM Settings - Provider cards', () => {
             expected_preferences_version: null,
             preferences: {
               llm: {
-                keys: { google: 'stale-key' },
-                thinking: {},
+                thinking: { 'gemini-3.8-flash': 'low' },
                 defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
               },
             },
@@ -236,7 +792,6 @@ test.describe('LLM Settings - Provider cards', () => {
     const seeded = apiMock.seedProfile(SYNTHETIC_USER_A, {
       darkMode: false,
       llm: {
-        keys: { google: GOOGLE_KEY, openai: OPENAI_KEY },
         thinking: { 'gpt-6.1-sol': 'high' },
         defaultModel: { provider: 'retired-provider', model: 'retired-model' },
       },
@@ -274,7 +829,6 @@ test.describe('LLM Settings - Provider cards', () => {
             expected_preferences_version: profile.preferences_version,
             preferences: {
               llm: {
-                keys: { google: 'changed-key' },
                 thinking: {},
                 defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
               },
@@ -289,25 +843,28 @@ test.describe('LLM Settings - Provider cards', () => {
     expect(results).toEqual({ unrelatedStatus: 200, changedStatus: 428 });
     const stored = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.preferences as {
       darkMode?: boolean;
-      llm?: { defaultModel?: { provider?: string }; keys?: Record<string, string> };
+      llm?: { defaultModel?: { provider?: string }; thinking?: Record<string, string> };
     };
     expect(stored.darkMode).toBe(true);
-    expect(stored.llm?.defaultModel?.provider).toBe('retired-provider');
-    expect(stored.llm?.keys).toEqual({ google: GOOGLE_KEY, openai: OPENAI_KEY });
+    // The old client echoes back the read snapshot, which the read path had
+    // already normalized to a supported provider — the fence's job is only to
+    // keep the echo write legal and block real llm edits.
+    expect(stored.llm?.defaultModel?.provider).toBe('google');
+    expect(stored.llm?.thinking).toEqual({ 'gpt-6.1-sol': 'high' });
   });
 
-  test('should preserve stored keys when PUT omits profile or returns an unmarked profile', async ({
+  test('should preserve stored non-secret llm settings when PUT omits profile or returns an unmarked profile', async ({
     authedPage: page,
     apiMock,
   }) => {
     apiMock.seedProfile(SYNTHETIC_USER_A, {
       darkMode: false,
       llm: {
-        keys: { google: GOOGLE_KEY, openai: OPENAI_KEY },
         thinking: { 'gpt-6.1-sol': 'high' },
         defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
       },
     });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google', 'openai']);
     await gotoSettings(page);
 
     // 1. PUT returns an unmarked profile while GET still returns the contract:
@@ -324,7 +881,7 @@ test.describe('LLM Settings - Provider cards', () => {
     await expect(page.getByTestId('llm-card-google')).toBeVisible();
 
     // 2. PUT omits profile altogether and the subsequent GET refresh fails:
-    // the fallback profile must keep stored llm keys intact.
+    // the fallback profile must keep stored llm settings intact.
     apiMock.putReadContract = 'inherit';
     apiMock.omitPutProfile = true;
     await page.route('**/api/profiles?*', (route) =>
@@ -349,7 +906,8 @@ test.describe('LLM Settings - Provider cards', () => {
     await page.unroute('**/api/profiles?*');
     apiMock.omitPutProfile = false;
     await openCard(page, 'google');
-    await keyInput(page, 'google').fill('e2e-updated-google-key');
+    await page.getByTestId('llm-effort-gemini-3.8-flash').click();
+    await page.getByRole('option', { name: 'low', exact: true }).click();
     // The failed refresh leaves a stale preferences_version, so this save
     // conflicts and the client refetches and replays it.
     const conflict = page.waitForResponse(
@@ -364,23 +922,20 @@ test.describe('LLM Settings - Provider cards', () => {
 
     // The conflicted PUT is built from the local fallback profile before the
     // refetch, so its llm is what the fallback preserved — the replay alone
-    // would restore untouched keys and thinking from the server snapshot.
+    // would restore untouched overrides from the server snapshot.
     const conflictedLlm = llmOf(apiMock.profilePuts.at(-2));
-    expect(conflictedLlm.keys).toEqual({
-      google: 'e2e-updated-google-key',
-      openai: OPENAI_KEY,
+    expect(conflictedLlm.thinking).toEqual({
+      'gpt-6.1-sol': 'high',
+      'gemini-3.8-flash': 'low',
     });
-    expect(conflictedLlm.thinking).toEqual({ 'gpt-6.1-sol': 'high' });
 
     const storedLlm = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.preferences.llm as {
-      keys?: Record<string, string>;
       thinking?: Record<string, string>;
     };
-    expect(storedLlm.keys).toEqual({
-      google: 'e2e-updated-google-key',
-      openai: OPENAI_KEY,
+    expect(storedLlm.thinking).toEqual({
+      'gpt-6.1-sol': 'high',
+      'gemini-3.8-flash': 'low',
     });
-    expect(storedLlm.thinking).toEqual({ 'gpt-6.1-sol': 'high' });
   });
 
   test('should refuse a conflicted LLM replay when the refetch has no read contract', async ({
@@ -388,18 +943,16 @@ test.describe('LLM Settings - Provider cards', () => {
     apiMock,
   }) => {
     apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-3.8-flash' } },
     });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google', 'openai']);
     const secondTab = await page.context().newPage();
     await gotoSettings(page);
     await gotoSettings(secondTab);
 
     await openCard(page, 'google');
-    await keyInput(page, 'google').fill('e2e-first-tab-key');
+    await page.getByTestId('llm-effort-gemini-3.8-flash').click();
+    await page.getByRole('option', { name: 'high', exact: true }).click();
     const firstSave = waitForProfilePut(page);
     await page.getByTestId('llm-save-google').click();
     expect((await firstSave).status()).toBe(200);
@@ -407,7 +960,8 @@ test.describe('LLM Settings - Provider cards', () => {
     // The refetch after the conflict is served without the contract.
     apiMock.readContract = null;
     await openCard(secondTab, 'openai');
-    await keyInput(secondTab, 'openai').fill(OPENAI_KEY);
+    await secondTab.getByTestId('llm-effort-gpt-6.1-sol').click();
+    await secondTab.getByRole('option', { name: 'medium', exact: true }).click();
     const conflict = secondTab.waitForResponse(
       (response) => response.url().includes('/api/profiles/update') && response.status() === 409,
     );
@@ -418,497 +972,9 @@ test.describe('LLM Settings - Provider cards', () => {
     // Only the first tab's save and the second tab's conflicted attempt were sent.
     expect(apiMock.profilePuts).toHaveLength(2);
     const storedLlm = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.preferences.llm as
-      { keys?: Record<string, string> } | undefined;
-    expect(storedLlm?.keys?.openai).toBeUndefined();
+      { thinking?: Record<string, string> } | undefined;
+    expect(storedLlm?.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
     await secondTab.close();
-  });
-
-  test('should render all four provider cards', async ({ authedPage: page }) => {
-    await gotoSettings(page);
-
-    for (const provider of ['google', 'openai', 'anthropic', 'openrouter']) {
-      await expect(page.getByTestId(`llm-card-${provider}`)).toBeVisible();
-    }
-    await openCard(page, 'openrouter');
-    await expect(page.getByText('Free-form model IDs; no thinking controls.')).toBeVisible();
-  });
-
-  test('should isolate saved keys and unsaved drafts between provider cards', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    // Explicitly seed the synthetic profile starting state: active provider
-    // Google with a saved key, no OpenAI key.
-    apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
-    });
-    await gotoSettings(page);
-
-    await openCard(page, 'google');
-    await expect(keyInput(page, 'google')).toHaveValue(GOOGLE_KEY);
-
-    // Switching to OpenAI must not show or reuse the Google key
-    await openCard(page, 'openai');
-    await expect(keyInput(page, 'openai')).toHaveValue('');
-    await openCard(page, 'anthropic');
-    await expect(keyInput(page, 'anthropic')).toHaveValue('');
-
-    await keyInput(page, 'anthropic').fill('e2e-unsaved-anthropic-draft');
-
-    // Switching back restores the Google key
-    await openCard(page, 'google');
-    await expect(keyInput(page, 'google')).toHaveValue(GOOGLE_KEY);
-    await openCard(page, 'anthropic');
-    await expect(keyInput(page, 'anthropic')).toHaveValue('e2e-unsaved-anthropic-draft');
-
-    await openCard(page, 'openai');
-    await keyInput(page, 'openai').fill(OPENAI_KEY);
-    const putResponse = waitForProfilePut(page);
-    await page.getByTestId('llm-save-openai').click();
-    await putResponse;
-
-    const keys = llmOf(apiMock.lastPut()).keys ?? {};
-    expect(keys.openai).toBe(OPENAI_KEY);
-    expect(keys.google).toBe(GOOGLE_KEY);
-    expect('anthropic' in keys).toBe(false);
-    await openCard(page, 'anthropic');
-    await expect(keyInput(page, 'anthropic')).toHaveValue('e2e-unsaved-anthropic-draft');
-  });
-
-  test('should save a provider key through profile PUT and survive reload', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    apiMock.seedProfile(SYNTHETIC_USER_A, { darkMode: true, dailyGoal: 45 });
-    await gotoSettings(page);
-
-    await openCard(page, 'google');
-    await keyInput(page, 'google').fill(GOOGLE_KEY);
-    const putResponse = waitForProfilePut(page);
-    await page.getByTestId('llm-save-google').click();
-    await putResponse;
-
-    const llm = llmOf(apiMock.lastPut());
-    expect(llm.keys?.google).toBe(GOOGLE_KEY);
-    const prefs = apiMock.lastPut()?.preferences as Record<string, unknown>;
-    expect(prefs.dailyGoal).toBe(45);
-    expect(prefs.darkMode).toBe(true);
-
-    await page.reload();
-    await waitForPageLoad(page);
-    await openCard(page, 'google');
-    await expect(keyInput(page, 'google')).toHaveValue(GOOGLE_KEY);
-    await expect(page.getByTestId('llm-card-google').getByText('Key saved')).toBeVisible();
-  });
-
-  test('should remove a model thinking override when Default is chosen', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { openai: OPENAI_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
-    });
-    await gotoSettings(page);
-
-    await openCard(page, 'openai');
-
-    await page.getByTestId('llm-effort-gpt-6.1-sol').click();
-    await page.getByRole('option', { name: 'high', exact: true }).click();
-    let putResponse = waitForProfilePut(page);
-    await page.getByTestId('llm-save-openai').click();
-    await putResponse;
-
-    let thinking = llmOf(apiMock.lastPut()).thinking ?? {};
-    expect(thinking['gpt-6.1-sol']).toBe('high');
-
-    await page.getByTestId('llm-effort-gpt-6.1-sol').click();
-    await page.getByRole('option', { name: 'Default', exact: true }).click();
-    putResponse = waitForProfilePut(page);
-    await page.getByTestId('llm-save-openai').click();
-    await putResponse;
-
-    thinking = llmOf(apiMock.lastPut()).thinking ?? {};
-    expect('gpt-6.1-sol' in thinking).toBe(false);
-  });
-
-  test('should keep the default model pair after its provider key is removed', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    apiMock.serverKeyProviders = [];
-    apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-4-argon' },
-      },
-    });
-    await gotoSettings(page);
-
-    await expect(page.getByText('Active: Google • gemini-4-argon')).toBeVisible();
-
-    await openCard(page, 'google');
-    await keyInput(page, 'google').fill('');
-    const putResponse = waitForProfilePut(page);
-    await page.getByTestId('llm-save-google').click();
-    await putResponse;
-
-    const llm = llmOf(apiMock.lastPut());
-    expect('google' in (llm.keys ?? {})).toBe(false);
-    await expect(page.getByText('Active: Google • gemini-4-argon')).toBeVisible();
-    await expect(page.getByText('No API key saved for Google')).toBeVisible();
-
-    await page.reload();
-    await waitForPageLoad(page);
-    await expect(page.getByText('Active: Google • gemini-4-argon')).toBeVisible();
-    await expect(page.getByText('No API key saved for Google')).toBeVisible();
-  });
-});
-
-test.describe('LLM Settings - Default model pair', () => {
-  test('should persist a selected default pair and send it on chat and dictionary', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: {},
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
-    });
-    apiMock.dictionaryEntries = [dictionaryEntry(SYNTHETIC_USER_A.userId)];
-    await gotoSettings(page);
-
-    // Select Anthropic, fill its key, and save
-    await openCard(page, 'anthropic');
-    await keyInput(page, 'anthropic').fill(ANTHROPIC_KEY);
-    let putResponse = waitForProfilePut(page);
-    await page.getByTestId('llm-save-anthropic').click();
-    await putResponse;
-    expect(llmOf(apiMock.lastPut()).keys?.anthropic).toBe(ANTHROPIC_KEY);
-
-    await page.getByTestId('llm-default-model-select').click();
-    await page.getByRole('option', { name: 'Anthropic — claude-opus-5-5', exact: true }).click();
-    // Wait for the profile PUT so the /chat reload below cannot read a stale
-    // server-side profile without the Anthropic key.
-    putResponse = waitForProfilePut(page);
-    await page.getByTestId('llm-default-save').click();
-    await putResponse;
-    expect(llmOf(apiMock.lastPut()).defaultModel).toEqual({
-      provider: 'anthropic',
-      model: 'claude-opus-5-5',
-    });
-    await expect(page.getByText('Active: Anthropic • claude-opus-5-5')).toBeVisible();
-
-    await page.reload();
-    await waitForPageLoad(page);
-    await expect(page.getByText('Active: Anthropic • claude-opus-5-5')).toBeVisible();
-
-    // Navigate to Chat and send a message
-    await page.goto('/chat');
-    await waitForPageLoad(page);
-    const chatRequest = page.waitForRequest(
-      (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
-    );
-    await page.getByTestId('llm-chat-input').fill('Hello from default pair test');
-    await page.getByTestId('llm-chat-send').click();
-    const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
-    expect(chatBody.provider).toBe('anthropic');
-    expect(chatBody.model).toBe('claude-opus-5-5');
-    expect(chatBody.apiKey).toBe(ANTHROPIC_KEY);
-    expect(chatBody).not.toHaveProperty('thinking');
-
-    await page.goto('/my-dictionaries');
-    await waitForPageLoad(page);
-    const analyzeRequest = page.waitForRequest(
-      (r) => r.url().includes('/api/my-dictionaries/analyze') && r.method() === 'POST',
-    );
-    await page.getByRole('button', { name: 'Ask AI' }).click();
-    const analyzeBody = (await analyzeRequest).postDataJSON() as Record<string, unknown>;
-    expect(analyzeBody.provider).toBe('anthropic');
-    expect(analyzeBody.model).toBe('claude-opus-5-5');
-    expect(analyzeBody.apiKey).toBe(ANTHROPIC_KEY);
-    await expect(page.getByText('Mock streamed analysis of the sentence.')).toBeVisible();
-  });
-
-  test('should resolve an OpenRouter custom model ID without provider ambiguity', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { openai: OPENAI_KEY, openrouter: OPENROUTER_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
-    });
-    apiMock.dictionaryEntries = [dictionaryEntry(SYNTHETIC_USER_A.userId)];
-    await gotoSettings(page);
-
-    await page.getByTestId('llm-default-model-select').click();
-    await page.getByRole('option', { name: 'OpenRouter (custom ID)', exact: true }).click();
-    await page.getByTestId('llm-default-model-input').fill('gpt-6.1-sol');
-    const putResponse = waitForProfilePut(page);
-    await page.getByTestId('llm-default-save').click();
-    await putResponse;
-    expect(llmOf(apiMock.lastPut()).defaultModel).toEqual({
-      provider: 'openrouter',
-      model: 'gpt-6.1-sol',
-    });
-    await expect(page.getByText('Active: OpenRouter • gpt-6.1-sol')).toBeVisible();
-
-    await page.reload();
-    await waitForPageLoad(page);
-    await expect(page.getByText('Active: OpenRouter • gpt-6.1-sol')).toBeVisible();
-
-    await page.goto('/chat');
-    await waitForPageLoad(page);
-    const chatRequest = page.waitForRequest(
-      (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
-    );
-    await page.getByTestId('llm-chat-input').fill('Hello from OpenRouter test');
-    await page.getByTestId('llm-chat-send').click();
-    const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
-    expect(chatBody.provider).toBe('openrouter');
-    expect(chatBody.model).toBe('gpt-6.1-sol');
-    expect(chatBody.apiKey).toBe(OPENROUTER_KEY);
-
-    await page.goto('/my-dictionaries');
-    await waitForPageLoad(page);
-    const analyzeRequest = page.waitForRequest(
-      (r) => r.url().includes('/api/my-dictionaries/analyze') && r.method() === 'POST',
-    );
-    await page.getByRole('button', { name: 'Ask AI' }).click();
-    const analyzeBody = (await analyzeRequest).postDataJSON() as Record<string, unknown>;
-    expect(analyzeBody.provider).toBe('openrouter');
-    expect(analyzeBody.model).toBe('gpt-6.1-sol');
-    expect(analyzeBody.apiKey).toBe(OPENROUTER_KEY);
-    await expect(page.getByText('Mock streamed analysis of the sentence.')).toBeVisible();
-  });
-});
-
-test.describe('LLM Settings - Server-key capabilities', () => {
-  test('should advertise authenticated server-key providers for chat defaults', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    await gotoSettings(page);
-
-    await expect(
-      page.getByText('Server key available for chat: Google, OpenRouter.'),
-    ).toBeVisible();
-    await expect(
-      page.getByText('Chat uses the server key; My Dictionaries requires your own Google API key'),
-    ).toBeVisible();
-
-    await page.getByTestId('llm-default-model-select').click();
-    await expect(
-      page.getByRole('option', { name: 'Google — gemini-3.8-flash (server key)' }),
-    ).toBeVisible();
-    await expect(
-      page.getByRole('option', { name: 'OpenRouter (custom ID, server key)' }),
-    ).toBeVisible();
-
-    const capabilityCalls = apiMock.authHeaders.filter(
-      (h) => h.method === 'GET' && h.path === '/api/llm-chat/capabilities',
-    );
-    expect(capabilityCalls.length).toBeGreaterThan(0);
-    for (const call of capabilityCalls) {
-      expect(call.authorization).toBe(apiMock.expectedAuthorization);
-    }
-  });
-
-  test('should offer no server-key fallback when the capabilities lookup fails', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    apiMock.serverKeyProviders = null;
-    await gotoSettings(page);
-
-    await expect(page.getByText('Server key available for chat:')).toBeHidden();
-
-    await page.getByTestId('llm-default-model-select').click();
-    await expect(page.getByRole('option', { name: /\(server key\)/ })).toHaveCount(0);
-    await expect(
-      page.getByRole('option', { name: 'Google — gemini-3.8-flash', exact: true }),
-    ).toBeVisible();
-  });
-
-  test('should reject API requests without a valid synthetic bearer token', async ({
-    authedPage: page,
-  }) => {
-    await gotoSettings(page);
-
-    const statuses = await page.evaluate(async () => {
-      const anonymous = await fetch('/api/llm-chat/capabilities');
-      const wrongToken = await fetch('/api/llm-chat/capabilities', {
-        headers: { Authorization: 'Bearer e2e-bogus-token' },
-      });
-      return [anonymous.status, wrongToken.status];
-    });
-    expect(statuses).toEqual([401, 401]);
-  });
-});
-
-test.describe('LLM Settings - Request contract', () => {
-  test('should send explicit provider/model/key/thinking on chat POST', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY },
-        thinking: { 'gemini-4-argon': 'high' },
-        defaultModel: { provider: 'google', model: 'gemini-4-argon' },
-      },
-    });
-    await page.goto('/chat');
-    await waitForPageLoad(page);
-    await expect(page.getByTestId('llm-chat-input')).toBeVisible();
-
-    const chatRequest = page.waitForRequest(
-      (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
-    );
-    await page.getByTestId('llm-chat-input').fill('Hello from mocked E2E');
-    await page.getByTestId('llm-chat-send').click();
-
-    const body = (await chatRequest).postDataJSON() as Record<string, unknown>;
-    expect(body.provider).toBe('google');
-    expect(body.model).toBe('gemini-4-argon');
-    expect(body.apiKey).toBe(GOOGLE_KEY);
-    expect(body.thinking).toBe('high');
-    // temperature is no longer part of the request contract
-    expect(body).not.toHaveProperty('temperature');
-
-    await expect(page.getByText('Mock AI reply (synthetic)')).toBeVisible();
-  });
-
-  test('should omit thinking on chat POST when no override is saved', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
-    });
-    await page.goto('/chat');
-    await waitForPageLoad(page);
-    await expect(page.getByTestId('llm-chat-input')).toBeVisible();
-
-    const chatRequest = page.waitForRequest(
-      (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
-    );
-    await page.getByTestId('llm-chat-input').fill('Hello again');
-    await page.getByTestId('llm-chat-send').click();
-
-    const body = (await chatRequest).postDataJSON() as Record<string, unknown>;
-    expect(body.provider).toBe('google');
-    expect(body.model).toBe('gemini-3.8-flash');
-    expect(body.apiKey).toBe(GOOGLE_KEY);
-    // This profile has no saved override, so the request omits thinking.
-    expect(body).not.toHaveProperty('thinking');
-  });
-
-  test('should send the thinking override on dictionary analyze POST', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY },
-        thinking: { 'gemini-3.8-flash': 'high' },
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
-    });
-    apiMock.dictionaryEntries = [dictionaryEntry(SYNTHETIC_USER_A.userId)];
-    await page.goto('/my-dictionaries');
-    await waitForPageLoad(page);
-    await expect(page.getByRole('button', { name: 'Ask AI' })).toBeVisible();
-
-    const analyzeRequest = page.waitForRequest(
-      (r) => r.url().includes('/api/my-dictionaries/analyze') && r.method() === 'POST',
-    );
-    await page.getByRole('button', { name: 'Ask AI' }).click();
-
-    const body = (await analyzeRequest).postDataJSON() as Record<string, unknown>;
-    expect(body.provider).toBe('google');
-    expect(body.model).toBe('gemini-3.8-flash');
-    expect(body.apiKey).toBe(GOOGLE_KEY);
-    expect(body.thinking).toBe('high');
-    expect(body.sentence).toBe('猫が好きです。');
-
-    await expect(page.getByText('Mock streamed analysis of the sentence.')).toBeVisible();
-  });
-
-  test('should omit thinking on dictionary analyze POST without an override', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
-    });
-    apiMock.dictionaryEntries = [dictionaryEntry(SYNTHETIC_USER_A.userId)];
-    await page.goto('/my-dictionaries');
-    await waitForPageLoad(page);
-    await expect(page.getByRole('button', { name: 'Ask AI' })).toBeVisible();
-
-    const analyzeRequest = page.waitForRequest(
-      (r) => r.url().includes('/api/my-dictionaries/analyze') && r.method() === 'POST',
-    );
-    await page.getByRole('button', { name: 'Ask AI' }).click();
-
-    const body = (await analyzeRequest).postDataJSON() as Record<string, unknown>;
-    expect(body).not.toHaveProperty('thinking');
-    expect(body.provider).toBe('google');
-  });
-
-  test('should send no key to dictionary analysis on a server-key-only default', async ({
-    authedPage: page,
-    apiMock,
-  }) => {
-    apiMock.seedProfile(SYNTHETIC_USER_A, {});
-    apiMock.dictionaryEntries = [dictionaryEntry(SYNTHETIC_USER_A.userId)];
-
-    await page.goto('/chat');
-    await waitForPageLoad(page);
-    const chatRequest = page.waitForRequest(
-      (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
-    );
-    await page.getByTestId('llm-chat-input').fill('Hello');
-    await page.getByTestId('llm-chat-send').click();
-    const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
-    expect(chatBody.provider).toBe('google');
-    expect(chatBody).not.toHaveProperty('apiKey');
-    await expect(page.getByText('Mock AI reply (synthetic)')).toBeVisible();
-
-    await page.goto('/my-dictionaries');
-    await waitForPageLoad(page);
-    const analyzeRequest = page.waitForRequest(
-      (r) => r.url().includes('/api/my-dictionaries/analyze') && r.method() === 'POST',
-    );
-    await page.getByRole('button', { name: 'Ask AI' }).click();
-    const analyzeBody = (await analyzeRequest).postDataJSON() as Record<string, unknown>;
-    expect(analyzeBody.provider).toBe('google');
-    expect(analyzeBody).not.toHaveProperty('apiKey');
-    await expect(
-      page.locator('.q-dialog').getByText('Missing API key for Google provider'),
-    ).toBeVisible();
   });
 });
 
@@ -931,31 +997,28 @@ test.describe('LLM Settings - Session and profile integrity', () => {
   }) => {
     apiMock.seedProfile(SYNTHETIC_USER_A, {
       llm: {
-        keys: { google: GOOGLE_KEY, openai: OPENAI_KEY },
         thinking: { 'gemini-4-argon': 'high', 'gpt-6.1-sol': 'medium' },
         defaultModel: { provider: 'retired-provider', model: 'retired-model' },
       },
     });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google', 'openai']);
     await gotoSettings(page);
 
     // An unknown stored provider reads back as the Google default without
-    // dropping the recoverable keys or thinking overrides.
+    // dropping the recoverable thinking overrides.
     await expect(page.getByText('Active: Google • gemini-3.8-flash')).toBeVisible();
     await openCard(page, 'google');
-    await expect(keyInput(page, 'google')).toHaveValue(GOOGLE_KEY);
     await expect(page.getByTestId('llm-effort-gemini-4-argon')).toHaveValue('high');
 
-    await keyInput(page, 'google').fill('');
     await page.getByTestId('llm-effort-gemini-4-argon').click();
     await page.getByRole('option', { name: 'Default', exact: true }).click();
     const putResponse = waitForProfilePut(page);
     await page.getByTestId('llm-save-google').click();
     expect((await putResponse).status()).toBe(200);
 
-    // An explicit llm replacement is authoritative: the cleared key and effort
-    // are gone and no tombstone entries are written.
+    // An explicit llm replacement is authoritative: the cleared override is
+    // gone and no tombstone entries are written.
     expect(llmOf(apiMock.lastPut())).toEqual({
-      keys: { openai: OPENAI_KEY },
       thinking: { 'gpt-6.1-sol': 'medium' },
       defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
     });
@@ -965,12 +1028,9 @@ test.describe('LLM Settings - Session and profile integrity', () => {
     await expect(page.getByText('Active: Google • gemini-3.8-flash')).toBeVisible();
 
     await openCard(page, 'google');
-    await expect(keyInput(page, 'google')).toHaveValue('');
-    await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
     await expect(page.getByTestId('llm-effort-gemini-4-argon')).toHaveValue('Default');
 
     await openCard(page, 'openai');
-    await expect(keyInput(page, 'openai')).toHaveValue(OPENAI_KEY);
     await expect(page.getByTestId('llm-effort-gpt-6.1-sol')).toHaveValue('medium');
   });
 
@@ -979,15 +1039,14 @@ test.describe('LLM Settings - Session and profile integrity', () => {
     apiMock,
   }) => {
     apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-4-argon' },
-      },
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-4-argon' } },
     });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
     await gotoSettings(page);
     await openCard(page, 'google');
-    await expect(keyInput(page, 'google')).toHaveValue(GOOGLE_KEY);
+    await expect(
+      page.getByTestId('llm-card-google').getByText('Key saved', { exact: true }),
+    ).toBeVisible();
 
     await page.locator('.avatar-btn').click();
     await page.locator('.account-menu').getByText('Logout', { exact: true }).click();
@@ -1018,7 +1077,6 @@ test.describe('LLM Settings - Session and profile integrity', () => {
     expect(signedOut.user).toBeNull();
     expect(signedOut.session).toBeNull();
     expect(signedOut.llm).toEqual({
-      keys: {},
       thinking: {},
       defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
     });
@@ -1110,14 +1168,24 @@ test.describe('LLM Settings - Session and profile integrity', () => {
     await waitForPageLoad(page);
     await expect(page.getByTestId('settings-page')).toBeVisible();
     await expect(page.getByText('Active: Google • gemini-3.8-flash')).toBeVisible();
+    // Account B has no credentials: A's configured state must not leak over.
     await openCard(page, 'google');
     await expect(keyInput(page, 'google')).toHaveValue('');
+    await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
 
     const bAuthCalls = apiMock.authHeaders.filter(
       (h) => h.path === '/api/profiles/create' || h.path === '/api/profiles',
     );
     expect(bAuthCalls.some((h) => h.authorization === `Bearer ${tokensB.idToken}`)).toBe(true);
     expect(apiMock.profiles.get(SYNTHETIC_USER_B.userId)).toBeTruthy();
+
+    // B's credential status is fetched with B's token and reports nothing.
+    const bCredentialCalls = apiMock.authHeaders.filter(
+      (h) => h.path === '/api/credentials/llm' && h.method === 'GET',
+    );
+    expect(bCredentialCalls.some((h) => h.authorization === `Bearer ${tokensB.idToken}`)).toBe(
+      true,
+    );
 
     const callCountBeforeReload = apiMock.authHeaders.length;
     await stageSessionFor(page, SYNTHETIC_USER_B, tokensB);
@@ -1168,18 +1236,15 @@ test.describe('LLM Settings - Session and profile integrity', () => {
   });
 });
 
-test.describe('LLM Settings - Theme and TTS regression', () => {
-  test('should toggle dark mode and persist it through profile PUT', async ({
+test.describe('Settings - Theme and TTS regression', () => {
+  test('should toggle dark mode and persist it through profile PUT without touching credentials', async ({
     authedPage: page,
     apiMock,
   }) => {
     apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-3.8-flash' } },
     });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
     await gotoSettings(page);
 
     await page.getByTestId('dark-mode-toggle').click();
@@ -1191,11 +1256,14 @@ test.describe('LLM Settings - Theme and TTS regression', () => {
 
     const prefs = apiMock.lastPut()?.preferences as Record<string, unknown>;
     expect(prefs.darkMode).toBe(true);
-    // Unrelated saves omit llm entirely so the API keeps the raw stored subtree.
+    // Unrelated saves omit llm entirely so the API keeps the stored subtree,
+    // and no preference write can carry key material.
     expect(prefs.llm).toBeUndefined();
-    const storedLlm = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.preferences.llm as
-      { keys?: Record<string, string> } | undefined;
-    expect(storedLlm?.keys?.google).toBe(GOOGLE_KEY);
+    expect(JSON.stringify(prefs).includes(GOOGLE_KEY)).toBe(false);
+    expect(apiMock.llmCredentialPuts).toHaveLength(0);
+    expect(apiMock.llmCredentialDeletes).toHaveLength(0);
+    // The stored credential is unaffected by non-secret preference writes.
+    expect(apiMock.configuredLlmProviders(SYNTHETIC_USER_A)).toEqual(['google']);
   });
 
   test('should keep TTS save disabled without a key and accept a saved key', async ({
@@ -1241,12 +1309,12 @@ test.describe('LLM Settings - Theme and TTS regression', () => {
     apiMock,
   }) => {
     apiMock.seedProfile(SYNTHETIC_USER_A, {});
-    apiMock.ttsSettings = {
+    apiMock.seedTtsSettings(SYNTHETIC_USER_A, {
       provider: 'elevenlabs',
       voiceId: 'ErXwobaYiN019PkySvjV',
       model: 'eleven_v4',
       hasApiKey: true,
-    };
+    });
     await gotoSettings(page);
 
     // Configured: a model-only change needs no key.
@@ -1274,7 +1342,7 @@ test.describe('LLM Settings - Theme and TTS regression', () => {
       model: 'eleven_multilingual_v2',
     });
 
-    // The mutation invalidates the settings query; the refetch must return the
+    // The save invalidates the settings query; the refetch must return the
     // saved model and the retained key so the form does not fall back.
     const refetched = (await (await settingsRefetch).json()) as Record<string, unknown>;
     expect(refetched).toEqual({
@@ -1306,11 +1374,88 @@ test.describe('LLM Settings - Theme and TTS regression', () => {
     await waitForPageLoad(page);
     await expect(page.getByTestId('tts-model-input')).toHaveValue('Eleven Multilingual v2');
     await expect(page.getByText('Configured', { exact: true })).toBeVisible();
-    expect(apiMock.ttsSettings).toEqual({
+    expect(apiMock.ttsSettingsFor(SYNTHETIC_USER_A)).toEqual({
       provider: 'elevenlabs',
       voiceId: 'ErXwobaYiN019PkySvjV',
       model: 'eleven_multilingual_v2',
       hasApiKey: true,
     });
+  });
+
+  test('should remove the TTS key while retaining provider, model and voice', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {});
+    apiMock.seedTtsSettings(SYNTHETIC_USER_A, {
+      provider: 'elevenlabs',
+      voiceId: 'ErXwobaYiN019PkySvjV',
+      model: 'eleven_v4',
+      hasApiKey: true,
+    });
+    await gotoSettings(page);
+
+    await expect(page.getByText('Configured', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('tts-remove-key')).toBeVisible();
+    const keyDelete = page.waitForResponse(
+      (r) => r.url().includes('/api/tts/settings/key') && r.request().method() === 'DELETE',
+    );
+    const settingsRefetch = page.waitForResponse(
+      (r) =>
+        r.url().includes('/api/tts/settings') &&
+        r.request().method() === 'GET' &&
+        r.request().postData() === null,
+      { timeout: 10000 },
+    );
+    await page.getByTestId('tts-remove-key').click();
+    expect((await keyDelete).status()).toBe(200);
+    await settingsRefetch;
+
+    await expect(page.getByText('Not configured')).toBeVisible();
+    await expect(page.getByTestId('tts-remove-key')).toHaveCount(0);
+    expect(apiMock.ttsKeyDeletes).toEqual([{ userId: SYNTHETIC_USER_A.userId }]);
+    // The non-secret selection survives key removal.
+    expect(apiMock.ttsSettingsFor(SYNTHETIC_USER_A)).toEqual({
+      provider: 'elevenlabs',
+      voiceId: 'ErXwobaYiN019PkySvjV',
+      model: 'eleven_v4',
+      hasApiKey: false,
+    });
+
+    // The input starts empty after reload; saving a replacement reconfigures.
+    await page.reload();
+    await waitForPageLoad(page);
+    await expect(page.getByTestId('tts-api-key-input')).toHaveValue('');
+    await expect(page.getByText('Not configured')).toBeVisible();
+  });
+
+  test('should replace a saved TTS key with a nonblank draft', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {});
+    apiMock.seedTtsSettings(SYNTHETIC_USER_A, {
+      provider: 'elevenlabs',
+      voiceId: null,
+      model: null,
+      hasApiKey: true,
+    });
+    await gotoSettings(page);
+
+    await expect(page.getByText('Leave blank to keep the saved ElevenLabs key')).toBeVisible();
+    await page.getByTestId('tts-api-key-input').fill('e2e-tts-key-replacement');
+    const ttsPost = page.waitForResponse(
+      (r) => r.url().includes('/api/tts/settings') && r.request().method() === 'POST',
+    );
+    await page.getByTestId('tts-save').click();
+    const postBody = JSON.parse((await (await ttsPost).request().postData()) ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    expect(postBody.apiKey).toBe('e2e-tts-key-replacement');
+    expect(apiMock.ttsSubmittedKeys.get(SYNTHETIC_USER_A.userId)).toBe('e2e-tts-key-replacement');
+    // The input clears after the committed save and the row keeps its key.
+    await expect(page.getByTestId('tts-api-key-input')).toHaveValue('');
+    await expect(page.getByText('Configured', { exact: true })).toBeVisible();
   });
 });

@@ -16,7 +16,7 @@ export function useTTSSettingsQuery() {
   return useQuery({
     queryKey,
     queryFn: ({ queryKey }) => {
-      const expectedUserId = queryKey[1];
+      const expectedUserId = queryKey[2];
       if (typeof expectedUserId !== 'string') {
         throw new Error('Authentication required. Please sign in.');
       }
