@@ -64,7 +64,6 @@ describe('llmClient.generate', () => {
     const result = await llmClient.generate({
       provider: 'google',
       model: 'gemini-3.8-flash',
-      apiKey: 'user-key',
       system: 'You are helpful',
       messages: [{ role: 'user', content: 'Hello' }],
     });
@@ -78,13 +77,14 @@ describe('llmClient.generate', () => {
       Authorization: 'Bearer mock-id-token',
       'Content-Type': 'application/json',
     });
-    expect(JSON.parse(String(init.body))).toEqual({
+    const body = JSON.parse(String(init.body));
+    expect(body).toEqual({
       provider: 'google',
       model: 'gemini-3.8-flash',
-      apiKey: 'user-key',
       system: 'You are helpful',
       messages: [{ role: 'user', content: 'Hello' }],
     });
+    expect(body).not.toHaveProperty('apiKey');
   });
 
   it('forwards the optional thinking field when provided', async () => {
@@ -159,7 +159,6 @@ describe('llmClient.generate', () => {
       llmClient.generate(
         {
           provider: 'google',
-          apiKey: 'a-secret-key',
           messages: [{ role: 'user', content: 'A transcript' }],
         },
         'user-a',
@@ -268,7 +267,6 @@ describe('llmClient.analyzeSentenceStream', () => {
         sentence: '日本語を勉強しています',
         provider: 'google',
         model: 'gemini-3.8-flash',
-        apiKey: 'user-key',
       },
       (frame) => events.push(frame),
     );
@@ -285,12 +283,13 @@ describe('llmClient.analyzeSentenceStream', () => {
       Authorization: 'Bearer mock-id-token',
       'Content-Type': 'application/json',
     });
-    expect(JSON.parse(String(init.body))).toEqual({
+    const body = JSON.parse(String(init.body));
+    expect(body).toEqual({
       sentence: '日本語を勉強しています',
       provider: 'google',
       model: 'gemini-3.8-flash',
-      apiKey: 'user-key',
     });
+    expect(body).not.toHaveProperty('apiKey');
   });
 
   it('binds deferred token acquisition to the initiating subject before any analysis request', async () => {
@@ -323,7 +322,6 @@ describe('llmClient.analyzeSentenceStream', () => {
         sentence: '日本語',
         provider: 'google',
         model: 'gemini-3.8-flash',
-        apiKey: 'user-key',
         thinking: 'high',
       },
       () => {},
