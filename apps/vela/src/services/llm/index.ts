@@ -35,8 +35,8 @@ export type AnalysisFrame =
   | { type: 'chunk'; text: string };
 
 /**
- * Stateless browser LLM transport: every call carries its own
- * provider/model/apiKey snapshot — there is no mutable global provider.
+ * Stateless browser LLM transport: ordinary generation/analysis calls carry
+ * only provider/model/options; credentials stay server-side.
  */
 export const llmClient = {
   async credentialStatus(expectedUserId?: string): Promise<LlmCredentialStatus> {

@@ -392,9 +392,9 @@ test.describe('Vela API E2E Tests', () => {
         expect(data.error).toContain('gemini-2.5-flash-lite');
       });
 
-      test('should require a user API key for Anthropic chat', async () => {
-        // OpenAI/Anthropic have no server-key fallback, so this stays a local
-        // validation failure regardless of server environment configuration.
+      test('should reject Anthropic chat when no user credential is configured', async () => {
+        // No provider has a shared server-key fallback; the missing-credential
+        // result is local to credential resolution before any upstream call.
         const requestBody = {
           provider: 'anthropic',
           messages: [{ role: 'user', content: 'Hello, test message' }],
@@ -408,7 +408,8 @@ test.describe('Vela API E2E Tests', () => {
 
         expect(response.status).toBe(400);
         const data = await response.json();
-        expect(data.error).toContain('Missing API key for Anthropic provider');
+        expect(data.error).toContain('LLM API key not configured');
+        expect(data.code).toBe('llm_not_configured');
       });
     });
   });
