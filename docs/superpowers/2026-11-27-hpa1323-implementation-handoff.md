@@ -100,12 +100,13 @@ also passed.
 
 Task 7 final local gates were run after the dependency and reference-audit
 fixes. `bun install --frozen-lockfile`, common build, API compile, web lint,
-web build, root typecheck, CDK Lambda build/lint/synth and all canonical unit
-suites exited 0: common 300/300, API 935/935, web 2190/2190, mobile 1383/1383
-and CDK 94/94 tests passed. CDK synth emitted the existing Node.js 20 runtime
-deprecation and other non-failing warnings. Exact commands and output are in
-the ignored Task 7 report. These local gates do not supply live AWS/provider
-acceptance evidence.
+web build, CDK Lambda build/lint/synth and all canonical unit suites exited 0:
+common 300/300, API 935/935, web 2190/2190, mobile 1383/1383 and CDK 94/94
+tests passed. Root typecheck also exited 0, but both Turbo tasks were replayed
+from cache rather than freshly recomputed. CDK synth emitted the existing
+Node.js 20 runtime deprecation and other non-failing warnings. Exact commands
+and output are in the ignored Task 7 report. These local gates do not supply
+live AWS/provider acceptance evidence.
 
 GitHub MCP inspection during Task 7 found only stale remote CI for PR #106 at
 `3d4ec60f`: Build & Lint and Unit Test were skipped because the PR is draft,

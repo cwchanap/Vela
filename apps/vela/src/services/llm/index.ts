@@ -19,7 +19,7 @@ export interface GenerateInput {
   messages: LlmMessage[];
 }
 
-/** Provider/model/key snapshot sent with every dictionary analysis request. */
+/** Provider/model/options snapshot sent with every dictionary analysis request. */
 export interface AnalyzeSentenceInput {
   sentence: string;
   provider: LlmProvider;
