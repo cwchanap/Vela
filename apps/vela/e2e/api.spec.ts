@@ -299,7 +299,7 @@ test.describe('Vela API E2E Tests', () => {
 
   test.describe('LLM Chat API', () => {
     test('should reject unauthenticated requests with 401 before validation', async () => {
-      const response = await fetch(`${API_BASE_URL}/api/llm-chat/`, {
+      const response = await fetch(`${API_BASE_URL}/api/llm-chat`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -323,7 +323,7 @@ test.describe('Vela API E2E Tests', () => {
           messages: [{ role: 'user', content: 'Hello' }],
         };
 
-        const response = await fetch(`${API_BASE_URL}/api/llm-chat/`, {
+        const response = await fetch(`${API_BASE_URL}/api/llm-chat`, {
           method: 'POST',
           headers: await authHeaders(),
           body: JSON.stringify(requestBody),
@@ -342,7 +342,7 @@ test.describe('Vela API E2E Tests', () => {
           model: 'test-model',
         };
 
-        const response = await fetch(`${API_BASE_URL}/api/llm-chat/`, {
+        const response = await fetch(`${API_BASE_URL}/api/llm-chat`, {
           method: 'POST',
           headers: await authHeaders(),
           body: JSON.stringify(requestBody),
@@ -360,7 +360,7 @@ test.describe('Vela API E2E Tests', () => {
           messages: [{ role: 'invalid-role', content: 'Hello' }],
         };
 
-        const response = await fetch(`${API_BASE_URL}/api/llm-chat/`, {
+        const response = await fetch(`${API_BASE_URL}/api/llm-chat`, {
           method: 'POST',
           headers: await authHeaders(),
           body: JSON.stringify(requestBody),
@@ -380,7 +380,7 @@ test.describe('Vela API E2E Tests', () => {
           messages: [{ role: 'user', content: 'Hello, test message' }],
         };
 
-        const response = await fetch(`${API_BASE_URL}/api/llm-chat/`, {
+        const response = await fetch(`${API_BASE_URL}/api/llm-chat`, {
           method: 'POST',
           headers: await authHeaders(),
           body: JSON.stringify(requestBody),
@@ -400,7 +400,7 @@ test.describe('Vela API E2E Tests', () => {
   test.describe('CORS handling', () => {
     const corsEndpoints = [
       { name: 'chat-history', path: '/api/chat-history/save', expectedMethod: 'GET' },
-      { name: 'llm-chat', path: '/api/llm-chat/', expectedMethod: 'POST' },
+      { name: 'llm-chat', path: '/api/llm-chat', expectedMethod: 'POST' },
     ] as const;
 
     for (const { name, path, expectedMethod } of corsEndpoints) {
