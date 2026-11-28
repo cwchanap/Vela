@@ -177,13 +177,20 @@ async function getAuthSession(): Promise<{
   }
 }
 
+function assertExpectedUser(userId: string | null, expectedUserId?: string) {
+  if (expectedUserId !== undefined && userId !== expectedUserId) {
+    throw new Error(ACCOUNT_CHANGED_MESSAGE);
+  }
+}
+
 /**
  * Get Authorization header with JWT token from Cognito. Reusable by
  * non-JSON transports (e.g. the SSE dictionary stream) that cannot use
  * httpJsonAuth because they must read the response body incrementally.
  */
-export async function getAuthHeaders(): Promise<Record<string, string>> {
-  const { headers } = await getAuthSession();
+export async function getAuthHeaders(expectedUserId?: string): Promise<Record<string, string>> {
+  const { headers, userId } = await getAuthSession();
+  assertExpectedUser(userId, expectedUserId);
   return headers;
 }
 

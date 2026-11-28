@@ -70,8 +70,6 @@ export interface LlmModelPair {
 }
 
 export interface LlmPreferences {
-  /** @deprecated transitional in this stack slice: retired plaintext key storage. Removed in the client slice; strict server code never reads or writes it. */
-  keys: Partial<Record<LlmProvider, string>>;
   thinking: Record<string, LlmEffort>;
   defaultModel: LlmModelPair;
 }

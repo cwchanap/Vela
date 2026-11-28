@@ -3,6 +3,7 @@ import { mount, VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { Quasar, Notify } from 'quasar';
 import { createRouter, createMemoryHistory } from 'vue-router';
+import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import SettingsPage from './SettingsPage.vue';
 import ThemeSection from './components/ThemeSection.vue';
 import LlmProvidersSection from './components/LlmProvidersSection.vue';
@@ -15,15 +16,22 @@ vi.mock('../../composables/queries/useTTSQueries', () => ({
   useTTSSettingsQuery: vi.fn(() => ({
     data: { value: null },
   })),
-  useUpdateTTSSettingsMutation: vi.fn(() => ({
-    mutate: vi.fn(),
-  })),
 }));
 
-vi.mock('../../composables/queries/useLlmCapabilitiesQuery', () => ({
-  useLlmCapabilitiesQuery: vi.fn(() => ({
-    data: { value: undefined },
+vi.mock('../../composables/queries/useConfiguredLlmProviders', () => ({
+  useConfiguredLlmProviders: vi.fn(() => ({
+    credentialStatusQuery: {
+      data: { value: { configuredProviders: [] } },
+      isError: { value: false },
+      isPending: { value: false },
+      isSuccess: { value: true },
+      refetch: vi.fn(),
+    },
+    configuredProviders: { value: [] },
+    isPending: { value: false },
     isError: { value: false },
+    isReady: { value: true },
+    refetch: vi.fn(),
   })),
 }));
 
@@ -40,7 +48,7 @@ describe('SettingsPage', () => {
   const mountComponent = () =>
     mount(SettingsPage, {
       global: {
-        plugins: [Quasar, router],
+        plugins: [Quasar, router, [VueQueryPlugin, { queryClient: new QueryClient() }]],
         stubs: {
           'q-page': { template: '<div data-testid="settings-page"><slot /></div>' },
           'q-card': { template: '<div><slot /></div>' },

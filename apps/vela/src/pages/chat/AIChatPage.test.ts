@@ -30,7 +30,9 @@ vi.mock('../../services/llm', () => ({
   llmClient: {
     generate: vi.fn(),
     analyzeSentenceStream: vi.fn(),
-    capabilities: vi.fn(),
+    credentialStatus: vi
+      .fn()
+      .mockResolvedValue({ configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] }),
   },
   describeLlmError: vi.fn((error: unknown, fallback: string) =>
     error instanceof Error && error.message ? error.message : fallback,
@@ -284,6 +286,9 @@ describe('AIChatPage', () => {
     // Create fresh Pinia instance for test isolation
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue({
+      configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+    });
 
     // Reset store state for test isolation
     const chatStore = useChatStore();
@@ -2874,10 +2879,9 @@ describe('AIChatPage', () => {
       expect(authStore).toBeDefined();
     });
 
-    it('should pass the current provider/model/key snapshot explicitly on send', async () => {
+    it('should pass the current provider/model snapshot explicitly on send', async () => {
       const llmSettings = useLLMSettingsStore();
       llmSettings.llm = {
-        keys: { google: 'snapshot-key' },
         thinking: {},
         defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
       };
@@ -2895,7 +2899,6 @@ describe('AIChatPage', () => {
         {
           provider: 'google',
           model: 'gemini-3.8-flash',
-          apiKey: 'snapshot-key',
           system: expect.stringContaining('Japanese learning assistant'),
           messages: expect.arrayContaining([{ role: 'user', content: 'Snapshot test' }]),
         },
@@ -2910,7 +2913,6 @@ describe('AIChatPage', () => {
     it('should send only the explicitly saved thinking override on send', async () => {
       const llmSettings = useLLMSettingsStore();
       llmSettings.llm = {
-        keys: { google: 'snapshot-key' },
         thinking: { 'gemini-3.8-flash': 'high' },
         defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
       };
@@ -2928,7 +2930,6 @@ describe('AIChatPage', () => {
         expect.objectContaining({
           provider: 'google',
           model: 'gemini-3.8-flash',
-          apiKey: 'snapshot-key',
           thinking: 'high',
         }),
         'user-123',
@@ -2937,9 +2938,7 @@ describe('AIChatPage', () => {
   });
 
   describe('Chat model picker', () => {
-    const enableOpenai = () => {
-      useLLMSettingsStore().llm.keys.openai = 'test-openai-key';
-    };
+    const enableOpenai = () => {};
 
     it('seeds the Settings default model into a fresh chat on mount', async () => {
       mountComponent();
@@ -2962,7 +2961,6 @@ describe('AIChatPage', () => {
           difficulty: 'Beginner' as const,
           notifications: false,
           llm: {
-            keys: { openai: 'test-openai-key' },
             thinking: {},
             defaultModel: { provider: 'openai', model: 'gpt-6.1-sol' },
           },
@@ -3073,7 +3071,6 @@ describe('AIChatPage', () => {
       await flushPromises();
       // The seeded default needs a key or the send is blocked before any
       // message is added.
-      useLLMSettingsStore().llm.keys.google = 'test-google-key';
       // A failed first save leaves isPersistedThread false: only the user
       // turn's presence may veto the reseed.
       saveFailures.user = true;
@@ -3127,7 +3124,6 @@ describe('AIChatPage', () => {
 
     it('groups an unavailable current model with its provider instead of appending at the end', async () => {
       enableOpenai();
-      useLLMSettingsStore().llm.keys.google = 'test-google-key';
       threadRows = [
         createMockThread({
           ThreadId: 'thread-retired-google',
@@ -3188,9 +3184,9 @@ describe('AIChatPage', () => {
       expect(chatStore.activeModel).toEqual(anthropicRow);
       expect(chatStore.cacheStartedAt).toBe(1700000000000);
       expect(chatStore.isPersistedThread).toBe(true);
-      // The stored provider has no key in this test: the picker must show the
-      // unavailable-current option instead of silently substituting a model.
-      expect(wrapper.find('[data-testid="chat-model-unavailable"]').exists()).toBe(true);
+      // The stored provider is configured in this test, so the picker has no
+      // unavailable-current warning.
+      expect(wrapper.find('[data-testid="chat-model-unavailable"]').exists()).toBe(false);
     });
 
     it('clears the ephemeral thinking choice when selecting a thread', async () => {
@@ -3526,7 +3522,7 @@ describe('AIChatPage', () => {
       const second = calls[1]![0];
       expect(second.provider).toBe('openai');
       expect(second.model).toBe('gpt-6.1-sol');
-      expect(second.apiKey).toBe('test-openai-key');
+      expect(second).not.toHaveProperty('apiKey');
       // Greeting + user1 + ai1 + user2: the transcript is fully preserved.
       expect(second.messages.map((m) => m.role)).toEqual([
         'assistant',
@@ -3569,14 +3565,13 @@ describe('AIChatPage', () => {
 
       // Settings edits while the awaited user save is still in flight.
       const llmSettingsStore = useLLMSettingsStore();
-      llmSettingsStore.llm.keys.google = 'rotated-key';
       llmSettingsStore.llm.thinking['gemini-3.8-flash'] = 'high';
 
       saveDeferred.resolve();
       await flushPromises();
 
       const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
-      expect(payload.apiKey).toBe('rotated-key');
+      expect(payload).not.toHaveProperty('apiKey');
       expect(payload.thinking).toBe('high');
     });
 
@@ -3606,7 +3601,7 @@ describe('AIChatPage', () => {
       expect(notifyCreateSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           type: 'warning',
-          message: expect.stringContaining('no longer available'),
+          message: expect.stringContaining('retired or unsupported'),
         }),
       );
       // The unusable selection stays visible; nothing silently substituted.
@@ -3614,16 +3609,10 @@ describe('AIChatPage', () => {
       expect(wrapper.find('[data-testid="chat-model-unavailable"]').exists()).toBe(true);
     });
 
-    it('blocks sending without a user key or confirmed server key and hints at settings', async () => {
-      const llmSettingsStore = useLLMSettingsStore();
-      llmSettingsStore.llm = {
-        keys: {},
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      };
-      vi.mocked(llmModule.llmClient.capabilities).mockRejectedValue(new Error('down'));
-      // Re-establish the send spy: prior restores leave the factory vi.fn
-      // non-recording, matching the file's other send-assertion tests.
+    it('blocks sending with a confirmed missing credential and hints at settings', async () => {
+      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue({
+        configuredProviders: [],
+      });
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -3636,22 +3625,20 @@ describe('AIChatPage', () => {
       expect(notifyCreateSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           type: 'warning',
-          message: expect.stringContaining('No API key for Google'),
+          message: expect.stringContaining('No API key saved for Google'),
         }),
       );
     });
 
-    it('rechecks key availability before generate when the key is removed during the awaited save', async () => {
+    it('rechecks credential status before generate when the key is removed during the awaited save', async () => {
       const llmSettingsStore = useLLMSettingsStore();
       llmSettingsStore.llm = {
-        keys: { anthropic: 'test-anthropic-key' },
         thinking: {},
         defaultModel: { provider: 'anthropic', model: 'claude-opus-5-5' },
       };
-      // Only Google is server-key eligible: it must not authorize Anthropic.
-      vi.mocked(llmModule.llmClient.capabilities).mockResolvedValue({
-        serverKeyProviders: ['google'],
-      });
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce({ configuredProviders: ['anthropic'] })
+        .mockResolvedValue({ configuredProviders: [] });
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -3660,8 +3647,6 @@ describe('AIChatPage', () => {
       saveDelay = saveGate.promise;
       const sendPromise = sendMessage('key removed mid-save');
       await flushPromises();
-      // Removal (not rotation) while the user save is in flight.
-      delete llmSettingsStore.llm.keys.anthropic;
       saveGate.resolve();
       await sendPromise;
       await flushPromises();
@@ -3670,7 +3655,7 @@ describe('AIChatPage', () => {
       expect(notifyCreateSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           type: 'warning',
-          message: expect.stringContaining('No API key for Anthropic'),
+          message: expect.stringContaining('No API key saved for Anthropic'),
         }),
       );
       expect(saveBodies.some((b) => b.is_user === true)).toBe(true);
@@ -3678,28 +3663,19 @@ describe('AIChatPage', () => {
       expect(useChatStore().isLoading).toBe(false);
     });
 
-    it('sends without a user key when capabilities confirm the server key', async () => {
-      const llmSettingsStore = useLLMSettingsStore();
-      llmSettingsStore.llm = {
-        keys: {},
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      };
-      vi.mocked(llmModule.llmClient.capabilities).mockResolvedValue({
-        serverKeyProviders: ['google'],
-      });
+    it('sends a configured provider without any client-held key', async () => {
       mockLLMResponse();
       mountComponent();
       await flushPromises();
 
-      await sendMessage('via server key');
+      await sendMessage('via server credential');
       await flushPromises();
 
       expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
       const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
       expect(payload.provider).toBe('google');
       expect(payload.model).toBe('gemini-3.8-flash');
-      expect(payload.apiKey).toBeUndefined();
+      expect(payload).not.toHaveProperty('apiKey');
     });
 
     it('resets the model state and reseeds the default on an account switch', async () => {
@@ -3779,9 +3755,7 @@ describe('AIChatPage', () => {
       vi.spyOn(llmModule.llmClient, 'generate').mockResolvedValue({ text, usage });
     };
 
-    const enableAnthropic = () => {
-      useLLMSettingsStore().llm.keys.anthropic = 'test-anthropic-key';
-    };
+    const enableAnthropic = () => {};
 
     const cacheChip = () => wrapper!.find('[data-testid="chat-cache-reminder"]');
     const assistantSaveBody = () => saveBodies.find((b) => b.is_user === false);
@@ -4048,7 +4022,6 @@ describe('AIChatPage', () => {
 
     it('clears the timer on a saved-thread model change without an extra PATCH or stale optimistic timestamp', async () => {
       enableAnthropic();
-      useLLMSettingsStore().llm.keys.openai = 'test-openai-key';
       threadRows = [
         createMockThread({ ThreadId: 'thread-1', model: anthropicRow, lastLlmAt: T0 - 60_000 }),
       ];
@@ -4319,9 +4292,7 @@ describe('AIChatPage', () => {
       vi.spyOn(llmModule.llmClient, 'generate').mockResolvedValue({ text, usage });
     };
 
-    const enableAnthropic = () => {
-      useLLMSettingsStore().llm.keys.anthropic = 'test-anthropic-key';
-    };
+    const enableAnthropic = () => {};
 
     afterEach(() => {
       vi.useRealTimers();
@@ -4513,7 +4484,6 @@ describe('AIChatPage', () => {
     // re-opened, re-modelled thread.
     it('keeps cache evidence off the thread when a save callback outlives a session reset and a model change', async () => {
       enableAnthropic();
-      useLLMSettingsStore().llm.keys.openai = 'test-openai-key';
       threadRows = [
         createMockThread({
           ThreadId: 't-1',

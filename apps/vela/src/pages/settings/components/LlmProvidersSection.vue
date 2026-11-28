@@ -23,6 +23,7 @@
             dense
             emit-value
             map-options
+            :disable="isAuthenticated && !isReady"
             data-testid="llm-default-model-select"
           />
         </div>
@@ -41,51 +42,50 @@
             color="primary"
             label="Save default"
             :loading="savingDefault"
-            :disable="!isAuthenticated"
+            :disable="!isAuthenticated || !isReady"
             data-testid="llm-default-save"
             @click="saveDefault"
           />
         </div>
       </div>
 
-      <div class="text-caption q-mt-sm" :class="hasSelectionKey ? 'text-grey' : 'text-warning'">
+      <div class="text-caption q-mt-sm" :class="selectionStatusClass">
         Active: {{ selectionLabel }}
-        <template v-if="!hasSelectionKey && hasSelectionServerKey">
-          — Chat uses the server key; My Dictionaries requires your own
-          {{ selectionProviderLabel }} API key</template
+        <template v-if="isAuthenticated && credentialStatusQuery.isPending.value">
+          — Checking saved API keys…</template
         >
-        <template
-          v-else-if="!hasSelectionKey && isAuthenticated && capabilitiesQuery.isPending?.value"
+        <template v-else-if="isAuthenticated && credentialStatusQuery.isError.value">
+          — API key status could not be checked</template
         >
-          — Checking server key availability…</template
-        >
-        <template v-else-if="!hasSelectionKey && !capabilitiesQuery.isError.value">
+        <template v-else-if="isAuthenticated && !selectionProviderConfigured">
           — No API key saved for {{ selectionProviderLabel }}</template
         >
       </div>
       <div
-        v-if="isAuthenticated && capabilitiesQuery.isError.value"
+        v-if="isAuthenticated && credentialStatusQuery.isError.value"
         class="text-caption text-warning"
         role="alert"
       >
-        Server key availability could not be checked.
+        API key status could not be checked. Chat and dictionary sending are paused until this is
+        resolved.
         <q-btn
           flat
           dense
           label="Retry"
-          data-testid="retry-capabilities"
-          @click="capabilitiesQuery.refetch()"
+          data-testid="retry-credential-status"
+          @click="credentialStatusQuery.refetch()"
         />
-      </div>
-      <div v-if="serverKeyProviderLabels.length" class="text-caption text-grey">
-        Server key available for chat: {{ serverKeyProviderLabels.join(', ') }}. My Dictionaries
-        uses only your saved API keys.
       </div>
       <div v-if="!isAuthenticated" class="text-caption text-grey">Sign in to save LLM settings</div>
 
       <q-separator class="q-my-md" />
 
-      <LlmProviderCard v-for="provider in LLM_PROVIDERS" :key="provider" :provider="provider" />
+      <LlmProviderCard
+        v-for="provider in LLM_PROVIDERS"
+        :key="provider"
+        :provider="provider"
+        :credential-state="credentialStateFor(provider)"
+      />
     </template>
   </q-card>
 </template>
@@ -108,7 +108,7 @@ import {
   llmPairOption,
   pairToOptionValue,
 } from '@/utils/llmModelOptions';
-import { useServerKeyProviders } from '@/composables/queries/useServerKeyProviders';
+import { useConfiguredLlmProviders } from '@/composables/queries/useConfiguredLlmProviders';
 import LlmProviderCard from './LlmProviderCard.vue';
 
 const store = useLLMSettingsStore();
@@ -126,13 +126,10 @@ const llmFormState = computed<'signed-out' | 'blocked' | 'ready'>(() => {
 });
 
 const reloadPage = () => window.location.reload();
-const { capabilitiesQuery, serverKeyProviders } = useServerKeyProviders();
-const serverKeyProviderLabels = computed(() =>
-  serverKeyProviders.value.map((provider) => LLM_PROVIDER_REGISTRY[provider].label),
-);
+const { credentialStatusQuery, configuredProviders, isReady } = useConfiguredLlmProviders();
 
 const defaultOptions = computed(() => {
-  const options = buildLlmModelOptions(store.llm.keys, serverKeyProviders.value);
+  const options = buildLlmModelOptions(configuredProviders.value);
   const { provider, model } = store.llm.defaultModel;
   const currentValue = pairToOptionValue(provider, model);
   if (!options.some((option) => option.value === currentValue)) {
@@ -185,10 +182,16 @@ const selectionProviderLabel = computed(
 const selectionLabel = computed(
   () => `${selectionProviderLabel.value} • ${store.llm.defaultModel.model}`,
 );
-const hasSelectionKey = computed(() => !!store.llm.keys[store.llm.defaultModel.provider]);
-const hasSelectionServerKey = computed(() =>
-  serverKeyProviders.value.includes(store.llm.defaultModel.provider),
+const selectionProviderConfigured = computed(
+  () => isReady.value && configuredProviders.value.includes(store.llm.defaultModel.provider),
 );
+const selectionStatusClass = computed(() =>
+  isReady.value && !selectionProviderConfigured.value ? 'text-warning' : 'text-grey',
+);
+const credentialStateFor = (provider: LlmProvider): 'unknown' | 'saved' | 'missing' => {
+  if (!isAuthenticated.value || !isReady.value) return 'unknown';
+  return configuredProviders.value.includes(provider) ? 'saved' : 'missing';
+};
 
 const saveDefault = async () => {
   let pair: LlmModelPair;

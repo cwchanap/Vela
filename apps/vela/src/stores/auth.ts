@@ -397,6 +397,8 @@ export const useAuthStore = defineStore('auth', () => {
     // still serving the pre-save preferences_version. Such a read is
     // provably pre-save and must not replace the acknowledged profile.
     supersededPreferencesVersions: Set<string | null>;
+    /** True while local preferences are a display-only snapshot from an incomplete PUT projection. */
+    preferencesOmitted: boolean;
   } | null = null;
 
   // Getters
@@ -514,8 +516,12 @@ export const useAuthStore = defineStore('auth', () => {
     patch: ProfileData,
     baseline: Profile,
     generation: number,
+    preferencesOmitted = false,
   ) => {
     const fingerprint = fingerprintFromPatch(acknowledged, patch, baseline);
+    if (preferencesOmitted && fingerprint?.preferences !== undefined) {
+      delete fingerprint.preferences;
+    }
     const tracked = lastAcknowledgedProfile;
     const trackedApplies =
       tracked !== null &&
@@ -559,18 +565,21 @@ export const useAuthStore = defineStore('auth', () => {
         fingerprint: mergeFingerprints(tracked.fingerprint, reconciled.fingerprint),
         generation,
         supersededPreferencesVersions,
+        preferencesOmitted,
       };
       setUser(userFromProfile(reconciledProfile));
       return;
     }
+    const retained = trackedApplies ? retainedFingerprint(acknowledged, tracked.fingerprint) : null;
+    if (preferencesOmitted && retained?.preferences !== undefined) {
+      delete retained.preferences;
+    }
     lastAcknowledgedProfile = {
       profile: acknowledged,
-      fingerprint: mergeFingerprints(
-        trackedApplies ? retainedFingerprint(acknowledged, tracked.fingerprint) : null,
-        fingerprint,
-      ),
+      fingerprint: mergeFingerprints(retained, fingerprint),
       generation,
       supersededPreferencesVersions,
+      preferencesOmitted,
     };
     setUser(userFromProfile(acknowledged));
   };
@@ -660,6 +669,7 @@ export const useAuthStore = defineStore('auth', () => {
             fingerprint: null,
             generation,
             supersededPreferencesVersions: new Set(),
+            preferencesOmitted: false,
           };
         } else if (
           tracked.supersededPreferencesVersions.has(profile.preferences_version ?? null) ||
@@ -675,6 +685,7 @@ export const useAuthStore = defineStore('auth', () => {
             fingerprint: retainedFingerprint(profile, tracked.fingerprint),
             generation,
             supersededPreferencesVersions: tracked.supersededPreferencesVersions,
+            preferencesOmitted: false,
           };
         }
 
@@ -685,7 +696,13 @@ export const useAuthStore = defineStore('auth', () => {
       }
     } catch (err) {
       console.error('Error loading user profile:', err);
-      if (sessionGeneration.value === generation) setError('Failed to load user profile');
+      if (sessionGeneration.value === generation) {
+        const incomplete =
+          lastAcknowledgedProfile?.preferencesOmitted === true &&
+          lastAcknowledgedProfile.generation === generation &&
+          lastAcknowledgedProfile.profile.id === userId;
+        setError(incomplete ? PREFERENCES_RELOAD_REQUIRED_MESSAGE : 'Failed to load user profile');
+      }
     } finally {
       if (sessionGeneration.value === generation) {
         isLoading.value = false;
@@ -795,6 +812,17 @@ export const useAuthStore = defineStore('auth', () => {
         return false;
       }
 
+      const trackedAcknowledgment = lastAcknowledgedProfile;
+      if (
+        profileData.preferences !== undefined &&
+        trackedAcknowledgment?.preferencesOmitted === true &&
+        trackedAcknowledgment.generation === generation &&
+        trackedAcknowledgment.profile.id === userId
+      ) {
+        setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
+        return false;
+      }
+
       setLoading(true);
       setError(null);
 
@@ -859,6 +887,7 @@ export const useAuthStore = defineStore('auth', () => {
             supersededPreferencesVersions: new Set(
               lastAcknowledgedProfile?.supersededPreferencesVersions ?? [],
             ),
+            preferencesOmitted: false,
           };
           queryClient.setQueryData(authKeys.profile(userId), fresh);
           current = userFromProfile(fresh);
@@ -905,13 +934,21 @@ export const useAuthStore = defineStore('auth', () => {
                     },
                   }
                 : mergedProfileData;
-            const acknowledged: Profile =
+            const acknowledgedBase: Profile =
               response.profile ?? applyProfileData(profileFromUser(current), fallbackProfileData);
+            const acknowledged: Profile = response.preferencesOmitted
+              ? {
+                  ...acknowledgedBase,
+                  preferences: current.preferences,
+                  preferences_read_contract: null,
+                }
+              : acknowledgedBase;
             registerAcknowledgedProfile(
               acknowledged,
               resolvedProfileData,
               profileFromUser(current),
               generation,
+              response.preferencesOmitted === true,
             );
             queryClient.invalidateQueries({ queryKey: authKeys.profile(userId) });
             await loadUserProfile(userId);

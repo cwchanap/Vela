@@ -5,5 +5,6 @@ export * from './useProgressQueries';
 export * from './useMyDictionariesQueries';
 export * from './useTTSQueries';
 export * from './useVocabularyQueries';
-export * from './useLlmCapabilitiesQuery';
+export * from './useLlmCredentialStatusQuery';
+export * from './useConfiguredLlmProviders';
 export * from './useChatThreads';

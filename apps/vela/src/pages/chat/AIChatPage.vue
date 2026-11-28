@@ -38,7 +38,16 @@
               :pair="chat.activeModel"
               :options="modelOptions"
               :thinking="chat.thinkingOverride"
-              :disabled="chat.isLoading || chat.modelPatchPending || chat.threadSelectPending"
+              :disabled="
+                chat.isLoading ||
+                chat.modelPatchPending ||
+                chat.threadSelectPending ||
+                credentialsPending ||
+                credentialsError
+              "
+              :credential-state="credentialState"
+              :provider-configured="activeProviderConfigured"
+              @retry-credentials="credentialStatusQuery.refetch()"
               @update:pair="onModelSelect"
               @update:thinking="onThinkingSelect"
             />
@@ -126,6 +135,7 @@ import {
   type LlmEffort,
   type LlmMessage,
   type LlmModelPair,
+  type LlmProvider,
 } from '@vela/common';
 import { useChatStore } from '../../stores/chat';
 import { useLLMSettingsStore, type LlmSelection } from '../../stores/llmSettings';
@@ -142,7 +152,7 @@ import {
   useSaveChatMessage,
   useChatMessages,
 } from '../../composables/queries';
-import { useServerKeyProviders } from '../../composables/queries/useServerKeyProviders';
+import { useConfiguredLlmProviders } from '../../composables/queries/useConfiguredLlmProviders';
 import type { ChatThreadSummaryDTO } from '../../services/chatHistoryService';
 import { llmClient, describeLlmError } from '../../services/llm';
 import { isAccountChangedError } from '../../utils/httpClient';
@@ -159,7 +169,13 @@ const chat = useChatStore();
 const llmSettings = useLLMSettingsStore();
 const auth = useAuthStore();
 const queryClient = useQueryClient();
-const { serverKeyProviders } = useServerKeyProviders();
+const {
+  credentialStatusQuery,
+  configuredProviders,
+  refetch: refetchCredentialStatus,
+  isPending: credentialsPending,
+  isError: credentialsError,
+} = useConfiguredLlmProviders();
 
 // Greeting message constant
 const GREETING_MESSAGE =
@@ -265,7 +281,7 @@ watch(
 );
 
 const modelOptions = computed<LlmModelOption[]>(() => {
-  const options = buildLlmModelOptions(llmSettings.llm.keys, serverKeyProviders.value);
+  const options = buildLlmModelOptions(configuredProviders.value);
   const pair = chat.activeModel;
   if (pair) {
     const value = pairToOptionValue(pair.provider, pair.model);
@@ -576,26 +592,51 @@ const selectThread = async (t: ChatThreadSummaryDTO) => {
   }
 };
 
+const credentialState = computed<'checking' | 'error' | 'ready'>(() => {
+  if (credentialsPending.value) return 'checking';
+  if (credentialsError.value) return 'error';
+  return 'ready';
+});
+const configuredFor = (provider: LlmProvider) =>
+  credentialState.value === 'ready' && configuredProviders.value.includes(provider);
+const activeProviderConfigured = computed(() =>
+  chat.activeModel ? configuredFor(chat.activeModel.provider) : false,
+);
+
 // Availability must hold on the current snapshot both before saving and
 // again immediately before generate: the awaited save gives Settings time to
 // change (e.g. a removed key), and there is no silent fallback to a server
 // key that capabilities have not confirmed.
 const ensureSendable = (pair: LlmModelPair, selection: LlmSelection): boolean => {
-  if (!selection.apiKey && !serverKeyProviders.value.includes(selection.provider)) {
+  if (credentialsPending.value) {
     $q.notify({
-      type: 'warning',
-      message: `No API key for ${
-        LLM_PROVIDER_REGISTRY[selection.provider].label
-      } and no confirmed server key. Add a key in Settings or retry the availability check.`,
+      type: 'info',
+      message: 'Checking saved API keys. Try again in a moment.',
     });
     return false;
   }
-  // A retired/unknown stored model id is display-only even with a provider
-  // key: block the send (before saving) while keeping the selection visible.
+  if (credentialsError.value) {
+    $q.notify({
+      type: 'warning',
+      message: 'API key status could not be checked. Retry the check before sending.',
+    });
+    return false;
+  }
+  if (!configuredProviders.value.includes(selection.provider)) {
+    $q.notify({
+      type: 'warning',
+      message: `No API key saved for ${
+        LLM_PROVIDER_REGISTRY[selection.provider].label
+      }. Add one in Settings.`,
+    });
+    return false;
+  }
+  // A retired/unknown stored model id is display-only even with a configured
+  // provider credential: block the send while keeping the selection visible.
   if (!isPairAvailable(modelOptions.value, pair)) {
     $q.notify({
       type: 'warning',
-      message: `The ${LLM_PROVIDER_REGISTRY[selection.provider].label} model ${selection.model} is no longer available. Pick another model in the header.`,
+      message: `The ${LLM_PROVIDER_REGISTRY[selection.provider].label} model ${selection.model} is retired or unsupported. Pick another model in the header.`,
     });
     return false;
   }
@@ -663,6 +704,7 @@ const onSend = async (draft: string) => {
     // immediately before generation: Settings key/effort edits during the
     // awaited save above must not leak into this request.
     const requestSelection = llmSettings.selectionFor(activePair);
+    await refetchCredentialStatus();
     if (!ensureSendable(activePair, requestSelection)) return;
     const thinking = thinkingOverride ?? requestSelection.thinking;
     // Snapshot immediately before generate: cache evidence is dated from
@@ -672,7 +714,6 @@ const onSend = async (draft: string) => {
       {
         provider: requestSelection.provider,
         model: requestSelection.model,
-        apiKey: requestSelection.apiKey,
         ...(thinking ? { thinking } : {}),
         system: systemPrompt,
         messages: history,

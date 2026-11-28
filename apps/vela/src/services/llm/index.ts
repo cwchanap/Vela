@@ -1,20 +1,22 @@
 import { getApiUrl } from '../../utils/api';
 import { getAuthHeaders, httpJsonAuth } from '../../utils/httpClient';
-import type { LlmEffort, LlmMessage, LlmProvider, LlmResponse } from '@vela/common';
+import type {
+  LlmCredentialMutationResult,
+  LlmCredentialStatus,
+  LlmEffort,
+  LlmMessage,
+  LlmProvider,
+  LlmResponse,
+} from '@vela/common';
 
 /** One non-stream chat generation against the authenticated /llm-chat route. */
 export interface GenerateInput {
   provider: LlmProvider;
   model?: string | undefined;
-  apiKey?: string | undefined;
   system?: string | undefined;
   /** Explicit native effort; the backend applies its default when omitted. */
   thinking?: LlmEffort | undefined;
   messages: LlmMessage[];
-}
-
-export interface LlmCapabilities {
-  serverKeyProviders: LlmProvider[];
 }
 
 /** Provider/model/key snapshot sent with every dictionary analysis request. */
@@ -22,7 +24,6 @@ export interface AnalyzeSentenceInput {
   sentence: string;
   provider: LlmProvider;
   model?: string | undefined;
-  apiKey?: string | undefined;
   thinking?: LlmEffort | undefined;
   /** Cancels the upstream stream; superseded asks abort the previous one. */
   signal?: AbortSignal | undefined;
@@ -38,8 +39,38 @@ export type AnalysisFrame =
  * provider/model/apiKey snapshot — there is no mutable global provider.
  */
 export const llmClient = {
-  async capabilities(): Promise<LlmCapabilities> {
-    return httpJsonAuth<LlmCapabilities>(getApiUrl('llm-chat/capabilities'));
+  async credentialStatus(expectedUserId?: string): Promise<LlmCredentialStatus> {
+    return httpJsonAuth<LlmCredentialStatus>(
+      getApiUrl('credentials/llm'),
+      undefined,
+      expectedUserId,
+    );
+  },
+
+  async saveCredential(
+    provider: LlmProvider,
+    apiKey: string,
+    expectedUserId?: string,
+  ): Promise<LlmCredentialMutationResult> {
+    return httpJsonAuth<LlmCredentialMutationResult>(
+      getApiUrl(`credentials/llm/${provider}`),
+      {
+        method: 'PUT',
+        body: JSON.stringify({ apiKey }),
+      },
+      expectedUserId,
+    );
+  },
+
+  async removeCredential(
+    provider: LlmProvider,
+    expectedUserId?: string,
+  ): Promise<LlmCredentialMutationResult> {
+    return httpJsonAuth<LlmCredentialMutationResult>(
+      getApiUrl(`credentials/llm/${provider}`),
+      { method: 'DELETE' },
+      expectedUserId,
+    );
   },
 
   async generate(input: GenerateInput, expectedUserId?: string): Promise<LlmResponse> {

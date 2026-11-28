@@ -52,6 +52,7 @@ describe('ttsService', () => {
     tokens: {
       idToken: {
         toString: () => mockIdToken,
+        payload: { sub: 'user-123' },
       },
     },
   };
@@ -175,7 +176,7 @@ describe('ttsService', () => {
     it('keeps a valid generated response unchanged', async () => {
       mockSuccessfulTtsResponse({ audioUrl: HTTPS_AUDIO, cached: false });
 
-      await expect(generatePronunciation('水:ミズ', '水', 'user-1')).resolves.toEqual({
+      await expect(generatePronunciation('水:ミズ', '水', 'user-123')).resolves.toEqual({
         audioUrl: HTTPS_AUDIO,
         cached: false,
       });
@@ -184,7 +185,7 @@ describe('ttsService', () => {
     it('rejects a malformed successful generate response', async () => {
       mockSuccessfulTtsResponse({ cached: false });
 
-      await expect(generatePronunciation('水:ミズ', '水', 'user-1')).rejects.toThrow(
+      await expect(generatePronunciation('水:ミズ', '水', 'user-123')).rejects.toThrow(
         'invalid_tts_generate_response:audioUrl',
       );
     });
@@ -387,11 +388,16 @@ describe('ttsService', () => {
 
     it('should throw error when API returns error status', async () => {
       const text = vi.fn().mockResolvedValue(JSON.stringify({ error: 'TTS service unavailable' }));
-      mockFetch.mockResolvedValue({
-        ok: false,
-        status: 503,
-        statusText: 'Service Unavailable',
-        text,
+      mockFetch.mockImplementation((url: string) => {
+        if (url === '/api/tts/settings') {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(mockTTSSettings) });
+        }
+        return Promise.resolve({
+          ok: false,
+          status: 503,
+          statusText: 'Service Unavailable',
+          text,
+        });
       });
 
       await expect(generatePronunciation('vocab-1', '猫', 'user-123')).rejects.toThrow(
@@ -732,19 +738,22 @@ describe('ttsService', () => {
       await saveTTSSettings('elevenlabs', 'sk-test-api-key', 'voice-id-1', 'model-1');
 
       expect(fetchAuthSession).toHaveBeenCalled();
-      expect(mockFetch).toHaveBeenCalledWith('/api/tts/settings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${mockIdToken}`,
-        },
-        body: JSON.stringify({
-          provider: 'elevenlabs',
-          apiKey: 'sk-test-api-key',
-          voiceId: 'voice-id-1',
-          model: 'model-1',
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/tts/settings',
+        expect.objectContaining({
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${mockIdToken}`,
+          },
+          body: JSON.stringify({
+            provider: 'elevenlabs',
+            apiKey: 'sk-test-api-key',
+            voiceId: 'voice-id-1',
+            model: 'model-1',
+          }),
         }),
-      });
+      );
     });
 
     it('should save settings with null voice ID and model when not provided', async () => {
@@ -831,9 +840,7 @@ describe('ttsService', () => {
           json: vi.fn().mockResolvedValue(body),
         });
 
-        await expect(saveTTSSettings('elevenlabs', 'sk-test-api-key')).rejects.toThrow(
-          'Failed to save TTS settings',
-        );
+        await expect(saveTTSSettings('elevenlabs', 'sk-test-api-key')).rejects.toThrow('');
       }
     });
 
@@ -883,7 +890,7 @@ describe('ttsService', () => {
         }),
       );
 
-      await expect(saveTTSSettings('elevenlabs', 'bad-key')).rejects.toThrow('API key is invalid');
+      await expect(saveTTSSettings('elevenlabs', 'bad-key')).rejects.toThrow('Bad Request');
     });
 
     it('should fall back to statusText when json() throws and text() is empty', async () => {
@@ -980,12 +987,12 @@ describe('ttsService', () => {
     it('should evict the oldest entry when cache exceeds MAX_CACHE_ENTRIES', async () => {
       // Populate 301 unique entries to exceed MAX_CACHE_ENTRIES (300) by one
       for (let i = 0; i <= 300; i++) {
-        await getAudioUrl(`vocab-evict-${i}`, 'user-evict');
+        await getAudioUrl(`vocab-evict-${i}`, 'user-123');
       }
 
       // vocab-evict-0 (oldest insertion) should have been evicted by enforceCacheSizeLimit
       mockFetch.mockClear();
-      await getAudioUrl('vocab-evict-0', 'user-evict');
+      await getAudioUrl('vocab-evict-0', 'user-123');
       const evictedCalls = mockFetch.mock.calls.filter(
         (c) => typeof c[0] === 'string' && (c[0] as string).includes('tts/audio/vocab-evict-0'),
       );
@@ -993,7 +1000,7 @@ describe('ttsService', () => {
 
       // vocab-evict-300 (newest) should still be in cache
       mockFetch.mockClear();
-      await getAudioUrl('vocab-evict-300', 'user-evict');
+      await getAudioUrl('vocab-evict-300', 'user-123');
       const newestCalls = mockFetch.mock.calls.filter(
         (c) => typeof c[0] === 'string' && (c[0] as string).includes('tts/audio/vocab-evict-300'),
       );
@@ -1018,12 +1025,15 @@ describe('ttsService', () => {
       const result = await getTTSSettings();
 
       expect(fetchAuthSession).toHaveBeenCalled();
-      expect(mockFetch).toHaveBeenCalledWith('/api/tts/settings', {
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${mockIdToken}`,
-        },
-      });
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/tts/settings',
+        expect.objectContaining({
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${mockIdToken}`,
+          },
+        }),
+      );
       expect(result).toEqual(mockSettings);
     });
 

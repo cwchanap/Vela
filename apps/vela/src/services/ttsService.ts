@@ -1,6 +1,6 @@
 import type { Vocabulary } from '../types/database';
 import { getApiUrl } from '../utils/api';
-import { fetchAuthSession } from 'aws-amplify/auth';
+import { getAuthHeaders, httpJsonAuth } from '../utils/httpClient';
 import {
   effectiveSettingsMatch,
   parseGeneratePronunciationResponse,
@@ -107,28 +107,6 @@ function generateCacheKey(
 }
 
 /**
- * Get Authorization header with JWT token
- */
-async function getAuthHeader(): Promise<Record<string, string>> {
-  try {
-    const session = await fetchAuthSession();
-    const idToken = session.tokens?.idToken?.toString();
-
-    if (!idToken) {
-      throw new Error('No authentication token available');
-    }
-
-    return {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    };
-  } catch (error) {
-    console.error('Failed to get auth token:', error);
-    throw new Error('Authentication required. Please sign in.');
-  }
-}
-
-/**
  * Generate or retrieve TTS audio for a vocabulary item.
  * Checks in-session URL cache before making a backend request.
  */
@@ -139,7 +117,7 @@ export async function generatePronunciation(
 ): Promise<TTSResponse> {
   // Fetch current TTS settings to ensure proper cache partitioning
   // This prevents stale audio URLs when settings change in another tab/device
-  const settings = await getTTSSettings();
+  const settings = await getTTSSettings(userId);
   const cacheKey = generateCacheKey(
     userId,
     vocabularyId,
@@ -158,7 +136,7 @@ export async function generatePronunciation(
   }
 
   const request = (async (): Promise<TTSResponse> => {
-    const headers = await getAuthHeader();
+    const headers = await getAuthHeaders(userId);
 
     // provider/voiceId/model are client-side cache partition keys only and are not sent to backend.
     const response = await fetch(getApiUrl('tts/generate'), {
@@ -225,7 +203,7 @@ export async function getAudioUrl(vocabularyId: string, userId: string): Promise
   }
 
   // Fetch current TTS settings to ensure proper cache partitioning
-  const settings = await getTTSSettings();
+  const settings = await getTTSSettings(userId);
   const cacheKey = generateCacheKey(
     userId,
     vocabularyId,
@@ -238,7 +216,7 @@ export async function getAudioUrl(vocabularyId: string, userId: string): Promise
     return cachedAudioUrl;
   }
 
-  const headers = await getAuthHeader();
+  const headers = await getAuthHeaders(userId);
   const encodedVocabularyId = encodeURIComponent(vocabularyId);
 
   // provider/voiceId/model are client-side cache partition keys only and are not sent to backend.
@@ -278,69 +256,39 @@ export async function saveTTSSettings(
   apiKey?: string,
   voiceId?: string,
   model?: string,
+  expectedUserId?: string,
 ): Promise<void> {
-  const headers = await getAuthHeader();
   const key = apiKey?.trim();
 
-  const response = await fetch(getApiUrl('tts/settings'), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      provider,
-      ...(key ? { apiKey: key } : {}),
-      voiceId: voiceId || null,
-      model: model || null,
-    }),
-  });
-
-  if (!response.ok) {
-    let errorMessage = 'Failed to save TTS settings';
-    const responseClone = typeof response.clone === 'function' ? response.clone() : null;
-    try {
-      const error = await response.json();
-      if (typeof error?.error === 'string' && error.error) {
-        errorMessage = error.error;
-      }
-    } catch {
-      try {
-        const errorText = responseClone ? await responseClone.text() : await response.text();
-        errorMessage = errorText || response.statusText || errorMessage;
-      } catch {
-        errorMessage = response.statusText || errorMessage;
-      }
-    }
-    throw new Error(errorMessage);
-  }
+  await httpJsonAuth(
+    getApiUrl('tts/settings'),
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        provider,
+        ...(key ? { apiKey: key } : {}),
+        voiceId: voiceId || null,
+        model: model || null,
+      }),
+    },
+    expectedUserId,
+  );
 
   // Clear audio URL cache when settings change to ensure new settings are applied
   clearAudioUrlCache();
 }
 
+/** Remove only the stored TTS credential; provider/model/voice metadata is retained. */
+export async function deleteTTSSettingsKey(expectedUserId?: string): Promise<void> {
+  await httpJsonAuth(getApiUrl('tts/settings/key'), { method: 'DELETE' }, expectedUserId);
+}
+
 /**
  * Get TTS settings for a user
  */
-export async function getTTSSettings(_userId?: string): Promise<TTSSettings> {
-  const headers = await getAuthHeader();
-
-  const response = await fetch(getApiUrl('tts/settings'), {
-    headers,
-  });
-
-  if (!response.ok) {
-    let errorMessage = 'Failed to fetch TTS settings';
-    try {
-      const error = await response.json();
-      if (typeof error?.error === 'string' && error.error) {
-        errorMessage = error.error;
-      }
-    } catch {
-      const errorText = await response.text();
-      errorMessage = errorText || response.statusText || errorMessage;
-    }
-    throw new Error(errorMessage);
-  }
-
-  return parseTtsSettings(await response.json());
+export async function getTTSSettings(expectedUserId?: string): Promise<TTSSettings> {
+  const data = await httpJsonAuth<unknown>(getApiUrl('tts/settings'), undefined, expectedUserId);
+  return parseTtsSettings(data);
 }
 
 /**

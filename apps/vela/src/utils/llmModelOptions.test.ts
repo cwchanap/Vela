@@ -3,7 +3,7 @@ import { LLM_PROVIDER_REGISTRY, LLM_PROVIDERS } from '@vela/common';
 import {
   OPENROUTER_CUSTOM_VALUE,
   buildLlmModelOptions,
-  confirmedServerKeyProviders,
+  confirmedConfiguredProviders,
   decodeModelValue,
   effortOptions,
   encodeModelPair,
@@ -75,11 +75,11 @@ describe('registry helpers', () => {
   });
 });
 
-describe('confirmedServerKeyProviders', () => {
+describe('confirmedConfiguredProviders', () => {
   it('parses valid providers and drops unknown entries', () => {
     expect(
-      confirmedServerKeyProviders(
-        { serverKeyProviders: ['google', 'bogus', 'openrouter'] },
+      confirmedConfiguredProviders(
+        { configuredProviders: ['google', 'bogus', 'openrouter'] },
         {
           isAuthenticated: true,
           isError: false,
@@ -90,8 +90,8 @@ describe('confirmedServerKeyProviders', () => {
 
   it('returns nothing when unauthenticated', () => {
     expect(
-      confirmedServerKeyProviders(
-        { serverKeyProviders: ['google'] },
+      confirmedConfiguredProviders(
+        { configuredProviders: ['google'] },
         {
           isAuthenticated: false,
           isError: false,
@@ -100,10 +100,10 @@ describe('confirmedServerKeyProviders', () => {
     ).toEqual([]);
   });
 
-  it('returns nothing when the capabilities lookup failed', () => {
+  it('returns nothing when the credential-status lookup failed', () => {
     expect(
-      confirmedServerKeyProviders(
-        { serverKeyProviders: ['google'] },
+      confirmedConfiguredProviders(
+        { configuredProviders: ['google'] },
         {
           isAuthenticated: true,
           isError: true,
@@ -114,14 +114,14 @@ describe('confirmedServerKeyProviders', () => {
 
   it('returns nothing without data', () => {
     expect(
-      confirmedServerKeyProviders(undefined, { isAuthenticated: true, isError: false }),
+      confirmedConfiguredProviders(undefined, { isAuthenticated: true, isError: false }),
     ).toEqual([]);
   });
 });
 
 describe('buildLlmModelOptions', () => {
-  it('lists registry models only for providers with a user key', () => {
-    const options = buildLlmModelOptions({ openai: 'key' });
+  it('lists registry models only for configured providers', () => {
+    const options = buildLlmModelOptions(['openai']);
     expect(options.map((option) => option.value)).toEqual(
       LLM_PROVIDER_REGISTRY.openai.models!.map((model) => `openai::${model.id}`),
     );
@@ -129,43 +129,29 @@ describe('buildLlmModelOptions', () => {
     expect(options.every((option) => option.provider === 'openai')).toBe(true);
   });
 
-  it('lists server-key providers with the server key suffix', () => {
-    const options = buildLlmModelOptions({}, ['google', 'openrouter']);
+  it('lists configured providers without any server-key suffix', () => {
+    const options = buildLlmModelOptions(['google', 'openrouter']);
     expect(options.some((option) => option.value === 'google::gemini-3.8-flash')).toBe(true);
-    expect(options.some((option) => option.label.includes('server key'))).toBe(true);
+    expect(options.some((option) => option.label.includes('server key'))).toBe(false);
     expect(options.some((option) => option.value === OPENROUTER_CUSTOM_VALUE)).toBe(true);
     expect(options.some((option) => option.value.startsWith('anthropic::'))).toBe(false);
   });
 
-  it('prefers the plain label when a user key exists even with a server key', () => {
-    const options = buildLlmModelOptions({ google: 'key' }, ['google']);
-    expect(options.every((option) => !option.label.includes('server key'))).toBe(true);
-  });
-
-  it('offers a single custom OpenRouter entry regardless of key source', () => {
-    const withUserKey = buildLlmModelOptions({ openrouter: 'key' }).filter(
+  it('offers a single custom OpenRouter entry when configured', () => {
+    const entries = buildLlmModelOptions(['openrouter']).filter(
       (option) => option.provider === 'openrouter',
     );
-    const withServerKey = buildLlmModelOptions({}, ['openrouter']).filter(
-      (option) => option.provider === 'openrouter',
-    );
-    expect(withUserKey).toHaveLength(1);
-    expect(withServerKey).toHaveLength(1);
-    expect(withUserKey[0]!.value).toBe(OPENROUTER_CUSTOM_VALUE);
-    expect(withServerKey[0]!.value).toBe(OPENROUTER_CUSTOM_VALUE);
-    expect(withUserKey[0]!.label).not.toContain('server key');
-    expect(withServerKey[0]!.label).toContain('server key');
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.value).toBe(OPENROUTER_CUSTOM_VALUE);
+    expect(entries[0]!.label).not.toContain('server key');
   });
 
-  it('returns nothing when no provider is usable', () => {
-    expect(buildLlmModelOptions({}, [])).toEqual([]);
-    expect(buildLlmModelOptions({}, [])).toHaveLength(0);
+  it('returns nothing when no provider is configured', () => {
+    expect(buildLlmModelOptions([])).toEqual([]);
   });
 
   it('walks providers in registry order', () => {
-    const options = buildLlmModelOptions(
-      Object.fromEntries(LLM_PROVIDERS.map((provider) => [provider, 'key'])),
-    );
+    const options = buildLlmModelOptions([...LLM_PROVIDERS]);
     const providersInOrder = [...new Set(options.map((option) => option.provider))];
     expect(providersInOrder).toEqual([...LLM_PROVIDERS]);
   });
@@ -191,7 +177,7 @@ describe('llmPairOption', () => {
 
 describe('isPairAvailable', () => {
   it('accepts pairs whose option is present and not disabled', () => {
-    const options = buildLlmModelOptions({ google: 'key', openrouter: 'key' });
+    const options = buildLlmModelOptions(['google', 'openrouter']);
     expect(isPairAvailable(options, { provider: 'google', model: 'gemini-3.8-flash' })).toBe(true);
     // The free-form OpenRouter custom entry is available like any other.
     expect(isPairAvailable(options, { provider: 'openrouter', model: 'acme/custom' })).toBe(true);
@@ -199,7 +185,7 @@ describe('isPairAvailable', () => {
 
   it('rejects pairs whose only option is the display-only disabled one', () => {
     const options = [
-      ...buildLlmModelOptions({ google: 'key' }),
+      ...buildLlmModelOptions(['google']),
       { ...llmPairOption('anthropic', 'claude-opus-5-5'), disabled: true },
     ];
     expect(isPairAvailable(options, { provider: 'anthropic', model: 'claude-opus-5-5' })).toBe(
@@ -208,7 +194,7 @@ describe('isPairAvailable', () => {
   });
 
   it('rejects pairs that are not among the options at all', () => {
-    const options = buildLlmModelOptions({ google: 'key' });
+    const options = buildLlmModelOptions(['google']);
     expect(isPairAvailable(options, { provider: 'openai', model: 'gpt-6.1-sol' })).toBe(false);
     // A retired/unknown registry id under a keyed provider is unavailable.
     expect(isPairAvailable(options, { provider: 'google', model: 'retired-model' })).toBe(false);

@@ -7,7 +7,7 @@ const mockCapabilities = vi.fn();
 
 vi.mock('@/services/llm', () => ({
   llmClient: {
-    capabilities: mockCapabilities,
+    credentialStatus: mockCapabilities,
   },
 }));
 
@@ -29,7 +29,7 @@ vi.mock('pinia', async (importOriginal) => {
   };
 });
 
-describe('useLlmCapabilitiesQuery', () => {
+describe('useLlmCredentialStatusQuery', () => {
   let cleanup: (() => void) | undefined;
 
   beforeEach(() => {
@@ -46,30 +46,30 @@ describe('useLlmCapabilitiesQuery', () => {
 
   it('is disabled and does not fetch when user is null', async () => {
     mockUser.value = null;
-    const { useLlmCapabilitiesQuery } = await import('./useLlmCapabilitiesQuery');
-    const { result, cleanup: qcCleanup } = withQueryClient(() => useLlmCapabilitiesQuery());
+    const { useLlmCredentialStatusQuery } = await import('./useLlmCredentialStatusQuery');
+    const { result, cleanup: qcCleanup } = withQueryClient(() => useLlmCredentialStatusQuery());
     cleanup = qcCleanup;
     await flushPromises();
     expect(result).toBeDefined();
     expect(mockCapabilities).not.toHaveBeenCalled();
   });
 
-  it('fetches capabilities when user is set', async () => {
+  it('fetches credential status scoped to the authenticated user', async () => {
     mockUser.value = { id: 'user-123' };
-    mockCapabilities.mockResolvedValue({ serverKeyProviders: ['google', 'openrouter'] });
-    const { useLlmCapabilitiesQuery } = await import('./useLlmCapabilitiesQuery');
-    const { result, cleanup: qcCleanup } = withQueryClient(() => useLlmCapabilitiesQuery());
+    mockCapabilities.mockResolvedValue({ configuredProviders: ['google', 'openrouter'] });
+    const { useLlmCredentialStatusQuery } = await import('./useLlmCredentialStatusQuery');
+    const { result, cleanup: qcCleanup } = withQueryClient(() => useLlmCredentialStatusQuery());
     cleanup = qcCleanup;
     await flushPromises();
-    expect(mockCapabilities).toHaveBeenCalled();
-    expect(result.data.value).toEqual({ serverKeyProviders: ['google', 'openrouter'] });
+    expect(mockCapabilities).toHaveBeenCalledWith('user-123');
+    expect(result.data.value).toEqual({ configuredProviders: ['google', 'openrouter'] });
   });
 
   it('leaves data undefined when the fetch fails instead of assuming availability', async () => {
     mockUser.value = { id: 'user-123' };
     mockCapabilities.mockRejectedValue(new Error('Unauthorized'));
-    const { useLlmCapabilitiesQuery } = await import('./useLlmCapabilitiesQuery');
-    const { result, cleanup: qcCleanup } = withQueryClient(() => useLlmCapabilitiesQuery());
+    const { useLlmCredentialStatusQuery } = await import('./useLlmCredentialStatusQuery');
+    const { result, cleanup: qcCleanup } = withQueryClient(() => useLlmCredentialStatusQuery());
     cleanup = qcCleanup;
     await flushPromises();
     expect(result.isError.value).toBe(true);
@@ -78,22 +78,22 @@ describe('useLlmCapabilitiesQuery', () => {
 
   it('flags error while retaining stale data after a failed refetch', async () => {
     mockUser.value = { id: 'user-123' };
-    mockCapabilities.mockResolvedValue({ serverKeyProviders: ['google'] });
-    const { useLlmCapabilitiesQuery } = await import('./useLlmCapabilitiesQuery');
+    mockCapabilities.mockResolvedValue({ configuredProviders: ['google'] });
+    const { useLlmCredentialStatusQuery } = await import('./useLlmCredentialStatusQuery');
     const {
       result,
       queryClient,
       cleanup: qcCleanup,
-    } = withQueryClient(() => useLlmCapabilitiesQuery());
+    } = withQueryClient(() => useLlmCredentialStatusQuery());
     cleanup = qcCleanup;
     await flushPromises();
-    expect(result.data.value).toEqual({ serverKeyProviders: ['google'] });
+    expect(result.data.value).toEqual({ configuredProviders: ['google'] });
 
     mockCapabilities.mockRejectedValue(new Error('Unauthorized'));
-    await queryClient.invalidateQueries({ queryKey: ['llm-capabilities'] });
+    await queryClient.invalidateQueries({ queryKey: ['llm', 'credentials', 'user-123'] });
     await flushPromises();
 
     expect(result.isError.value).toBe(true);
-    expect(result.data.value).toEqual({ serverKeyProviders: ['google'] });
+    expect(result.data.value).toEqual({ configuredProviders: ['google'] });
   });
 });

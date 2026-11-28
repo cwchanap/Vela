@@ -57,15 +57,15 @@ export const effortOptions = (
   ...model.efforts.map((effort) => ({ label: effort, value: effort })),
 ];
 
-/** /llm-chat/capabilities is the only source of server-key eligibility; a
- * failed or missing lookup means no server-key-only choices. */
-export const confirmedServerKeyProviders = (
+/** Confirmed credential metadata is the only source of configured-provider
+ * eligibility; a failed or missing lookup means no choices. */
+export const confirmedConfiguredProviders = (
   data: unknown,
   opts: { isAuthenticated: boolean; isError: boolean },
 ): LlmProvider[] => {
   if (!opts.isAuthenticated || opts.isError) return [];
-  const providers: unknown = (data as { serverKeyProviders?: unknown } | null | undefined)
-    ?.serverKeyProviders;
+  const providers: unknown = (data as { configuredProviders?: unknown } | null | undefined)
+    ?.configuredProviders;
   if (!Array.isArray(providers)) return [];
   return providers.filter(
     (provider): provider is LlmProvider =>
@@ -73,29 +73,25 @@ export const confirmedServerKeyProviders = (
   );
 };
 
-/** One option per model of every provider with a user key or confirmed server key. */
+/** One option per model of every provider with confirmed saved credentials. */
 export const buildLlmModelOptions = (
-  keys: Partial<Record<LlmProvider, string>>,
-  serverKeyProviders: readonly LlmProvider[] = [],
+  configuredProviders: readonly LlmProvider[],
 ): LlmModelOption[] => {
   const options: LlmModelOption[] = [];
   for (const provider of LLM_PROVIDERS) {
-    const hasUserKey = !!keys[provider];
-    const hasServerKey = serverKeyProviders.includes(provider);
-    if (!hasUserKey && !hasServerKey) continue;
+    if (!configuredProviders.includes(provider)) continue;
     const registry = LLM_PROVIDER_REGISTRY[provider];
-    const suffix = hasUserKey ? '' : ' (server key)';
     if (registry.models) {
       for (const model of registry.models) {
         options.push({
-          label: `${registry.label} — ${model.id}${suffix}`,
+          label: `${registry.label} — ${model.id}`,
           value: encodeModelPair(provider, model.id),
           provider,
         });
       }
     } else {
       options.push({
-        label: `OpenRouter (custom ID${hasUserKey ? '' : ', server key'})`,
+        label: 'OpenRouter (custom ID)',
         value: OPENROUTER_CUSTOM_VALUE,
         provider,
       });
