@@ -41,7 +41,7 @@
           color="primary"
           label="Save key"
           :loading="savingKey"
-          :disable="!isAuthenticated"
+          :disable="!isAuthenticated || removingKey"
           :data-testid="`llm-save-key-${provider}`"
           @click="saveKey"
         />
@@ -51,7 +51,7 @@
           outline
           label="Remove key"
           :loading="removingKey"
-          :disable="!isAuthenticated"
+          :disable="!isAuthenticated || savingKey"
           :data-testid="`llm-remove-key-${provider}`"
           @click="removeKey"
         />
@@ -67,6 +67,7 @@
           <div class="col-auto">
             <q-select
               v-model="draftEfforts[model.id]"
+              @update:model-value="markEffortEdited(model.id)"
               :options="effortOptions(model)"
               label="Thinking"
               :aria-label="`Thinking for ${model.id}`"
@@ -96,7 +97,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { Notify } from 'quasar';
 import { useQueryClient } from '@tanstack/vue-query';
 import {
@@ -146,12 +147,32 @@ const draftEfforts = ref<Record<string, EffortDraft>>(
     ]),
   ),
 );
+const editedEffortModels = new Set<string>();
+
+const markEffortEdited = (modelId: string) => {
+  editedEffortModels.add(modelId);
+};
+
+// Remote same-session refreshes may introduce overrides after mount. Pristine
+// fields follow them; only fields the user actually edited remain draft-owned.
+watch(
+  () => store.llm.thinking,
+  (thinking) => {
+    for (const model of providerModels.value) {
+      if (!editedEffortModels.has(model.id)) {
+        draftEfforts.value[model.id] = (thinking[model.id] ?? '') as EffortDraft;
+      }
+    }
+  },
+  { deep: true },
+);
 
 const currentUserId = () => authStore.user?.id ?? authStore.session?.user?.id ?? null;
 const sameSession = (generation: number, userId: string) =>
   authStore.sessionGeneration === generation && currentUserId() === userId;
 
 async function saveKey() {
+  if (savingKey.value || removingKey.value) return;
   const userId = currentUserId();
   if (!userId) {
     Notify.create({
@@ -187,6 +208,7 @@ async function saveKey() {
 }
 
 async function removeKey() {
+  if (savingKey.value || removingKey.value) return;
   const userId = currentUserId();
   if (!userId) return;
   const generation = authStore.sessionGeneration;
@@ -211,13 +233,25 @@ async function removeKey() {
 async function saveThinking() {
   const patch: LlmThinkingPatch = {};
   for (const model of providerModels.value) {
-    patch[model.id] = draftEfforts.value[model.id] || null;
+    if (editedEffortModels.has(model.id)) {
+      patch[model.id] = draftEfforts.value[model.id] || null;
+    }
   }
   const generation = authStore.sessionGeneration;
   savingThinking.value = true;
   try {
     const ok = await store.saveThinking(props.provider, patch);
     if (authStore.sessionGeneration !== generation) return;
+    if (ok) {
+      // A field unchanged since submission becomes pristine again; a newer
+      // edit made while the write was in flight remains user-owned.
+      for (const [modelId, effort] of Object.entries(patch)) {
+        if ((draftEfforts.value[modelId] || null) === effort) {
+          editedEffortModels.delete(modelId);
+          draftEfforts.value[modelId] = (store.llm.thinking[modelId] ?? '') as EffortDraft;
+        }
+      }
+    }
     Notify.create({
       type: ok ? 'positive' : 'negative',
       message: ok

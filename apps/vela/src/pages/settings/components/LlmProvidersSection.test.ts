@@ -205,4 +205,24 @@ describe('LlmProvidersSection', () => {
     await flushPromises();
     expect(wrapper.text()).toContain('Sign in to save LLM settings');
   });
+  it('identifies a retired saved default even when its provider is configured', async () => {
+    configured.value = ['google'];
+    authStore.user!.preferences = {
+      llm: {
+        thinking: {},
+        defaultModel: { provider: 'google', model: 'retired-model' },
+      },
+    } as never;
+    wrapper = mountSection();
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Retired or unsupported model');
+    const labels = wrapper
+      .find('[data-testid="llm-default-model-select"]')
+      .findAll('option')
+      .map((o) => o.text());
+    expect(
+      labels.some((label) => label.includes('retired-model') && label.includes('retired')),
+    ).toBe(true);
+  });
 });

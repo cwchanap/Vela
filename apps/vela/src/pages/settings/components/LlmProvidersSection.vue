@@ -57,6 +57,7 @@
         <template v-else-if="isAuthenticated && credentialStatusQuery.isError.value">
           — API key status could not be checked</template
         >
+        <template v-else-if="selectionIsRetired"> — Retired or unsupported model</template>
         <template v-else-if="isAuthenticated && !selectionProviderConfigured">
           — No API key saved for {{ selectionProviderLabel }}</template
         >
@@ -107,6 +108,7 @@ import {
   decodeModelValue,
   llmPairOption,
   pairToOptionValue,
+  registryModel,
 } from '@/utils/llmModelOptions';
 import { useConfiguredLlmProviders } from '@/composables/queries/useConfiguredLlmProviders';
 import LlmProviderCard from './LlmProviderCard.vue';
@@ -128,12 +130,24 @@ const llmFormState = computed<'signed-out' | 'blocked' | 'ready'>(() => {
 const reloadPage = () => window.location.reload();
 const { credentialStatusQuery, configuredProviders, isReady } = useConfiguredLlmProviders();
 
+const pairIsRetired = (pair: LlmModelPair) =>
+  pair.provider !== 'openrouter' &&
+  LLM_PROVIDER_REGISTRY[pair.provider].models !== undefined &&
+  registryModel(pair) === null;
+
+const retiredPairOption = (pair: LlmModelPair) => ({
+  ...llmPairOption(pair.provider, pair.model),
+  label: `${llmPairOption(pair.provider, pair.model).label} (retired)`,
+  disabled: true,
+});
+
 const defaultOptions = computed(() => {
   const options = buildLlmModelOptions(configuredProviders.value);
   const { provider, model } = store.llm.defaultModel;
   const currentValue = pairToOptionValue(provider, model);
   if (!options.some((option) => option.value === currentValue)) {
-    options.push(llmPairOption(provider, model));
+    const pair = { provider, model };
+    options.push(pairIsRetired(pair) ? retiredPairOption(pair) : llmPairOption(provider, model));
   }
   const draft = draftPairValue.value;
   if (!options.some((option) => option.value === draft)) {
@@ -185,8 +199,11 @@ const selectionLabel = computed(
 const selectionProviderConfigured = computed(
   () => isReady.value && configuredProviders.value.includes(store.llm.defaultModel.provider),
 );
+const selectionIsRetired = computed(() => pairIsRetired(store.llm.defaultModel));
 const selectionStatusClass = computed(() =>
-  isReady.value && !selectionProviderConfigured.value ? 'text-warning' : 'text-grey',
+  isReady.value && (!selectionProviderConfigured.value || selectionIsRetired.value)
+    ? 'text-warning'
+    : 'text-grey',
 );
 const credentialStateFor = (provider: LlmProvider): 'unknown' | 'saved' | 'missing' => {
   if (!isAuthenticated.value || !isReady.value) return 'unknown';

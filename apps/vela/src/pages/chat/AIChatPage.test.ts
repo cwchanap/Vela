@@ -3609,6 +3609,52 @@ describe('AIChatPage', () => {
       expect(wrapper.find('[data-testid="chat-model-unavailable"]').exists()).toBe(true);
     });
 
+    it('pauses sends while credential status is pending/error and retries from the picker', async () => {
+      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      vi.mocked(llmModule.llmClient.credentialStatus).mockImplementationOnce(
+        () => statusGate.promise,
+      );
+      mockLLMResponse();
+      mountComponent();
+
+      await flushPromises();
+      await sendMessage('still checking');
+      await flushPromises();
+      expect(saveFetches().length).toBe(0);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'info',
+          message: expect.stringContaining('Checking saved API keys'),
+        }),
+      );
+
+      statusGate.reject(new Error('status offline'));
+      await flushPromises();
+      await sendMessage('status failed');
+      await flushPromises();
+      expect(saveFetches().length).toBe(0);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('API key status could not be checked'),
+        }),
+      );
+
+      const retry = wrapper.find('[data-testid="chat-retry-credential-status"]');
+      expect(retry.exists()).toBe(true);
+      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValueOnce({
+        configuredProviders: ['google'],
+      });
+      await retry.trigger('click');
+      await flushPromises();
+
+      await sendMessage('retry succeeds');
+      await flushPromises();
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+    });
+
     it('blocks sending with a confirmed missing credential and hints at settings', async () => {
       vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue({
         configuredProviders: [],
@@ -3661,6 +3707,36 @@ describe('AIChatPage', () => {
       expect(saveBodies.some((b) => b.is_user === true)).toBe(true);
       expect(saveBodies.some((b) => b.is_user === false)).toBe(false);
       expect(useChatStore().isLoading).toBe(false);
+    });
+
+    it('abandons a superseded send after the awaited credential-status refetch', async () => {
+      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce({ configuredProviders: ['google'] })
+        .mockImplementationOnce(() => statusGate.promise)
+        .mockResolvedValue({ configuredProviders: ['google'] });
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      const sendPromise = sendMessage('stale after status refetch');
+      await vi.waitFor(() => {
+        expect(
+          vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+
+      // A→B→A restores the same subject, so only the session/operation
+      // generation can identify this send as superseded.
+      signIn(createMockUser({ id: 'user-999', email: 'other@example.com' }));
+      signIn(mockUser);
+      await flushPromises();
+      statusGate.resolve({ configuredProviders: ['google'] });
+      await sendPromise;
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(saveBodies.some((body) => body.is_user === false)).toBe(false);
     });
 
     it('sends a configured provider without any client-held key', async () => {
