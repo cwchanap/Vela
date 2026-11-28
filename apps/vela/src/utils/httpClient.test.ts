@@ -5,7 +5,7 @@ vi.mock('aws-amplify/auth', () => ({
 }));
 
 import { fetchAuthSession } from 'aws-amplify/auth';
-import { DEFAULT_HTTP_TIMEOUT_MS, httpJson, httpJsonAuth } from './httpClient';
+import { DEFAULT_HTTP_TIMEOUT_MS, getAuthHeaders, httpJson, httpJsonAuth } from './httpClient';
 
 const mockFetchAuthSession = vi.mocked(fetchAuthSession);
 
@@ -368,6 +368,15 @@ describe('httpJsonAuth', () => {
         /account changed/i,
       );
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('applies the same expected-user guard to shared raw auth headers', async () => {
+      mockFetchAuthSession.mockResolvedValue(sessionFor('user-b') as any);
+
+      await expect(getAuthHeaders('user-a')).rejects.toThrow(/account changed/i);
+      await expect(getAuthHeaders('user-b')).resolves.toMatchObject({
+        Authorization: 'Bearer token-user-b',
+      });
     });
   });
 

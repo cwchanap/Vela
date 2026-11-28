@@ -8,15 +8,21 @@
     <ThemeSection />
 
     <!-- LLM Settings -->
-    <LlmProvidersSection />
+    <LlmProvidersSection :key="`llm:${settingsSectionKey}`" />
 
     <!-- TTS Settings -->
-    <TtsSection />
+    <TtsSection :key="`tts:${settingsSectionKey}`" />
   </q-page>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue';
+import { useAuthStore } from '@/stores/auth';
 import ThemeSection from './components/ThemeSection.vue';
 import LlmProvidersSection from './components/LlmProvidersSection.vue';
 import TtsSection from './components/TtsSection.vue';
+const authStore = useAuthStore();
+const settingsSectionKey = computed(
+  () => `${authStore.user?.id ?? 'signed-out'}:${authStore.sessionGeneration}`,
+);
 </script>

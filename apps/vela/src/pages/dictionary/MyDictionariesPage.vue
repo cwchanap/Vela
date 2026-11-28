@@ -279,6 +279,8 @@ import {
   useAddFlashcardMutation,
 } from '@/composables/queries/useVocabularyQueries';
 import { useLLMSettingsStore } from '@/stores/llmSettings';
+import { useConfiguredLlmProviders } from '@/composables/queries/useConfiguredLlmProviders';
+import { buildLlmModelOptions, isPairAvailable } from '@/utils/llmModelOptions';
 import { useAuthStore } from '@/stores/auth';
 import { generatePronunciation, playAudio } from '@/services/ttsService';
 
@@ -286,6 +288,11 @@ const $q = useQuasar();
 const queryClient = useQueryClient();
 const addFlashcardMutation = useAddFlashcardMutation();
 const llmSettings = useLLMSettingsStore();
+const {
+  configuredProviders,
+  isPending: credentialsPending,
+  isError: credentialsError,
+} = useConfiguredLlmProviders();
 const authStore = useAuthStore();
 const { selection } = storeToRefs(llmSettings);
 const { user } = storeToRefs(authStore);
@@ -625,6 +632,42 @@ async function handleAskAI(entry: MyDictionaryEntry) {
   const controller = new AbortController();
   analysisAbort = controller;
 
+  if (credentialsPending.value) {
+    $q.notify({
+      type: 'info',
+      message: 'Checking saved API keys. Try again in a moment.',
+      position: 'top',
+    });
+    return;
+  }
+  if (credentialsError.value) {
+    $q.notify({
+      type: 'warning',
+      message:
+        'API key status could not be checked. Retry the check in Settings or Chat before analyzing.',
+      position: 'top',
+    });
+    return;
+  }
+  const pair = { provider: selection.value.provider, model: selection.value.model };
+  if (!configuredProviders.value.includes(pair.provider)) {
+    $q.notify({
+      type: 'warning',
+      message: 'No API key saved for this provider. Add one in Settings.',
+      position: 'top',
+    });
+    return;
+  }
+  if (!isPairAvailable(buildLlmModelOptions(configuredProviders.value), pair)) {
+    $q.notify({
+      type: 'warning',
+      message:
+        'The selected model is retired or unsupported. Pick another model in Settings or Chat.',
+      position: 'top',
+    });
+    return;
+  }
+
   analyzingSentence.value = entry;
   analysisResult.value = null;
   analysisError.value = '';
@@ -639,7 +682,6 @@ async function handleAskAI(entry: MyDictionaryEntry) {
         sentence: entry.sentence,
         provider: selection.value.provider,
         model: selection.value.model,
-        apiKey: selection.value.apiKey,
         ...(selection.value.thinking ? { thinking: selection.value.thinking } : {}),
         signal: controller.signal,
       },

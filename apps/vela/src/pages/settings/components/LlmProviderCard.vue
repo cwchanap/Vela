@@ -14,9 +14,7 @@
         outlined
         clearable
         :data-testid="`llm-key-input-${provider}`"
-        :hint="
-          hasKey ? 'A saved key exists for this provider' : 'Enter your API key for this provider'
-        "
+        :hint="keyHint"
       >
         <template #append>
           <q-btn
@@ -30,9 +28,33 @@
         </template>
       </q-input>
 
-      <div class="row items-center">
-        <q-badge v-if="hasKey" color="positive" outline>Key saved</q-badge>
-        <q-badge v-else color="grey" outline>No key saved</q-badge>
+      <div class="row items-center q-gutter-sm">
+        <q-badge v-if="credentialState === 'saved'" color="positive" outline>Key saved</q-badge>
+        <q-badge v-else-if="credentialState === 'missing'" color="grey" outline>
+          No key saved
+        </q-badge>
+        <q-badge v-else color="grey" outline>Key status unknown</q-badge>
+      </div>
+
+      <div class="row q-gutter-sm">
+        <q-btn
+          color="primary"
+          label="Save key"
+          :loading="savingKey"
+          :disable="!isAuthenticated"
+          :data-testid="`llm-save-key-${provider}`"
+          @click="saveKey"
+        />
+        <q-btn
+          v-if="credentialState === 'saved'"
+          color="negative"
+          outline
+          label="Remove key"
+          :loading="removingKey"
+          :disable="!isAuthenticated"
+          :data-testid="`llm-remove-key-${provider}`"
+          @click="removeKey"
+        />
       </div>
 
       <template v-if="providerModels.length">
@@ -62,11 +84,11 @@
       <div>
         <q-btn
           color="primary"
-          label="Save"
-          :loading="saving"
+          label="Save thinking"
+          :loading="savingThinking"
           :disable="!isAuthenticated"
           :data-testid="`llm-save-${provider}`"
-          @click="save"
+          @click="saveThinking"
         />
       </div>
     </div>
@@ -74,10 +96,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, ref } from 'vue';
 import { Notify } from 'quasar';
+import { useQueryClient } from '@tanstack/vue-query';
 import {
   LLM_PROVIDER_REGISTRY,
+  llmKeys,
   type LlmEffort,
   type LlmModelInfo,
   type LlmProvider,
@@ -85,116 +109,129 @@ import {
 import { effortOptions, registryModels } from '@/utils/llmModelOptions';
 import { useLLMSettingsStore, type LlmThinkingPatch } from '@/stores/llmSettings';
 import { useAuthStore } from '@/stores/auth';
+import { llmClient } from '@/services/llm';
 
-const props = defineProps<{ provider: LlmProvider }>();
+const props = defineProps<{
+  provider: LlmProvider;
+  credentialState: 'unknown' | 'saved' | 'missing';
+}>();
 
 const store = useLLMSettingsStore();
 const authStore = useAuthStore();
+const queryClient = useQueryClient();
 
 const label = computed(() => LLM_PROVIDER_REGISTRY[props.provider].label);
 const providerModels = computed<readonly LlmModelInfo[]>(() => registryModels(props.provider));
-const hasKey = computed(() => !!store.llm.keys[props.provider]);
 const isAuthenticated = computed(() => authStore.isAuthenticated);
+const keyHint = computed(() =>
+  props.credentialState === 'saved'
+    ? 'Enter a replacement key, or leave blank to keep the saved key'
+    : 'Enter your API key for this provider',
+);
 
 const expanded = ref(false);
 const showKey = ref(false);
-const saving = ref(false);
+const savingKey = ref(false);
+const removingKey = ref(false);
+const savingThinking = ref(false);
 
 type EffortDraft = LlmEffort | '';
 
-const readSavedSlice = () => ({
-  key: store.llm.keys[props.provider] ?? '',
-  efforts: providerModels.value.map((m) => (store.llm.thinking[m.id] ?? '') as EffortDraft),
-});
-
-const resetDrafts = (slice: ReturnType<typeof readSavedSlice>) => {
-  draftKey.value = slice.key;
-  draftEfforts.value = Object.fromEntries(
-    providerModels.value.map((m, i) => [m.id, slice.efforts[i] ?? '']),
-  );
-};
-
-let lastSlice = readSavedSlice();
-let activeSave: symbol | null = null;
-const draftKey = ref<string | null>(lastSlice.key);
+const draftKey = ref<string | null>('');
 const draftEfforts = ref<Record<string, EffortDraft>>(
-  Object.fromEntries(providerModels.value.map((m, i) => [m.id, lastSlice.efforts[i] ?? ''])),
+  Object.fromEntries(
+    providerModels.value.map((model) => [
+      model.id,
+      (store.llm.thinking[model.id] ?? '') as EffortDraft,
+    ]),
+  ),
 );
 
-watch(
-  () => store.llm,
-  () => {
-    const next = readSavedSlice();
-    if (next.key !== lastSlice.key && !activeSave && (draftKey.value ?? '') === lastSlice.key) {
-      draftKey.value = next.key;
-    }
-    providerModels.value.forEach((model, i) => {
-      const effort = next.efforts[i] ?? '';
-      if (
-        effort !== lastSlice.efforts[i] &&
-        !activeSave &&
-        draftEfforts.value[model.id] === (lastSlice.efforts[i] ?? '')
-      ) {
-        draftEfforts.value[model.id] = effort;
-      }
+const currentUserId = () => authStore.user?.id ?? authStore.session?.user?.id ?? null;
+const sameSession = (generation: number, userId: string) =>
+  authStore.sessionGeneration === generation && currentUserId() === userId;
+
+async function saveKey() {
+  const userId = currentUserId();
+  if (!userId) {
+    Notify.create({
+      type: 'negative',
+      message: 'Please sign in to save LLM settings',
+      position: 'top',
     });
-    lastSlice = next;
-  },
-  { deep: true },
-);
+    return;
+  }
+  const key = (draftKey.value ?? '').trim();
+  if (!key) {
+    Notify.create({ type: 'negative', message: 'Enter an API key before saving', position: 'top' });
+    return;
+  }
+  const generation = authStore.sessionGeneration;
+  savingKey.value = true;
+  try {
+    await llmClient.saveCredential(props.provider, key, userId);
+    await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
+    if (!sameSession(generation, userId)) return;
+    if ((draftKey.value ?? '').trim() === key) draftKey.value = '';
+    Notify.create({ type: 'positive', message: `${label.value} API key saved`, position: 'top' });
+  } catch (error) {
+    if (!sameSession(generation, userId)) return;
+    Notify.create({
+      type: 'negative',
+      message: error instanceof Error ? error.message : `Failed to save ${label.value} API key`,
+      position: 'top',
+    });
+  } finally {
+    if (sameSession(generation, userId)) savingKey.value = false;
+  }
+}
 
-watch([() => authStore.user?.id, () => authStore.sessionGeneration], () => {
-  activeSave = null;
-  saving.value = false;
-  lastSlice = readSavedSlice();
-  resetDrafts(lastSlice);
-});
+async function removeKey() {
+  const userId = currentUserId();
+  if (!userId) return;
+  const generation = authStore.sessionGeneration;
+  removingKey.value = true;
+  try {
+    await llmClient.removeCredential(props.provider, userId);
+    await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
+    if (!sameSession(generation, userId)) return;
+    Notify.create({ type: 'positive', message: `${label.value} API key removed`, position: 'top' });
+  } catch (error) {
+    if (!sameSession(generation, userId)) return;
+    Notify.create({
+      type: 'negative',
+      message: error instanceof Error ? error.message : `Failed to remove ${label.value} API key`,
+      position: 'top',
+    });
+  } finally {
+    if (sameSession(generation, userId)) removingKey.value = false;
+  }
+}
 
-const save = async () => {
+async function saveThinking() {
   const patch: LlmThinkingPatch = {};
   for (const model of providerModels.value) {
     patch[model.id] = draftEfforts.value[model.id] || null;
   }
   const generation = authStore.sessionGeneration;
-  const submittedKey = draftKey.value ?? '';
-  const submittedEfforts = { ...draftEfforts.value };
-  const saveToken = Symbol('provider-save');
-  saving.value = true;
-  activeSave = saveToken;
+  savingThinking.value = true;
   try {
-    const ok = await store.saveProvider(props.provider, draftKey.value, patch);
+    const ok = await store.saveThinking(props.provider, patch);
     if (authStore.sessionGeneration !== generation) return;
-    if (ok) {
-      const saved = readSavedSlice();
-      if ((draftKey.value ?? '') === submittedKey) draftKey.value = saved.key;
-      providerModels.value.forEach((model, index) => {
-        if (draftEfforts.value[model.id] === submittedEfforts[model.id]) {
-          draftEfforts.value[model.id] = saved.efforts[index] ?? '';
-        }
-      });
-      Notify.create({
-        type: 'positive',
-        message: `${label.value} settings saved`,
-        position: 'top',
-      });
-    } else {
-      Notify.create({
-        type: 'negative',
-        message: authStore.error || `Failed to save ${label.value} settings`,
-        position: 'top',
-      });
-    }
+    Notify.create({
+      type: ok ? 'positive' : 'negative',
+      message: ok
+        ? `${label.value} thinking settings saved`
+        : authStore.error || `Failed to save ${label.value} thinking settings`,
+      position: 'top',
+    });
   } finally {
-    if (activeSave === saveToken) {
-      saving.value = false;
-      activeSave = null;
-    }
+    if (authStore.sessionGeneration === generation) savingThinking.value = false;
   }
-};
+}
 </script>
 
 <style scoped>
-/* Improve text contrast in dark mode */
 body.body--dark .text-grey,
 body.body--dark .text-caption {
   color: #b8b8b8 !important;

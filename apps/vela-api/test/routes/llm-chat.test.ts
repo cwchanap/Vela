@@ -606,20 +606,6 @@ describe('LLM Chat Route', () => {
     });
   });
 
-  describe('legacy capabilities compatibility', () => {
-    test('returns an empty server-key list for pre-cutover clients', async () => {
-      const res = await createTestApp().request('/capabilities', {
-        headers: { Authorization: 'Bearer valid-token' },
-      });
-      expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ serverKeyProviders: [] });
-    });
-
-    test('still requires authentication', async () => {
-      const res = await createTestApp().request('/capabilities');
-      expect(res.status).toBe(401);
-    });
-  });
 
   describe('CORS handling (unchanged, centralized)', () => {
     test('handles OPTIONS request without Origin by not setting Access-Control-Allow-Origin', async () => {

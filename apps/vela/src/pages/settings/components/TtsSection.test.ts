@@ -2,21 +2,22 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mount, VueWrapper, flushPromises } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { Quasar, Notify } from 'quasar';
+import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import { ref, type Ref } from 'vue';
 import TtsSection from './TtsSection.vue';
 import { useAuthStore } from '@/stores/auth';
-import {
-  useTTSSettingsQuery,
-  useUpdateTTSSettingsMutation,
-} from '@/composables/queries/useTTSQueries';
+import { useTTSSettingsQuery } from '@/composables/queries/useTTSQueries';
+import { saveTTSSettings } from '@/services/ttsService';
+
+vi.mock('@/services/ttsService', () => ({
+  saveTTSSettings: vi.fn(),
+  deleteTTSSettingsKey: vi.fn(),
+}));
 
 // Mock TTS queries composable
 vi.mock('@/composables/queries/useTTSQueries', () => ({
   useTTSSettingsQuery: vi.fn(() => ({
     data: { value: null },
-  })),
-  useUpdateTTSSettingsMutation: vi.fn(() => ({
-    mutate: vi.fn(),
   })),
 }));
 
@@ -47,7 +48,7 @@ describe('TtsSection', () => {
 
   const mountComponent = () =>
     mount(TtsSection, {
-      global: { plugins: [Quasar], stubs },
+      global: { plugins: [Quasar, [VueQueryPlugin, { queryClient: new QueryClient() }]], stubs },
     });
 
   beforeEach(() => {
@@ -57,10 +58,8 @@ describe('TtsSection', () => {
     vi.clearAllMocks();
     Notify.create = vi.fn() as never;
     settingsData = ref<unknown>(null);
+    vi.mocked(saveTTSSettings).mockResolvedValue({ success: true } as never);
     vi.mocked(useTTSSettingsQuery).mockReturnValue({ data: settingsData } as never);
-    vi.mocked(useUpdateTTSSettingsMutation).mockReturnValue({
-      mutate: vi.fn(),
-    } as never);
 
     wrapper = mountComponent();
   });
@@ -373,7 +372,7 @@ describe('TtsSection', () => {
       mutate: ReturnType<typeof vi.fn> = vi.fn(),
     ): Promise<void> => {
       // The component captures `mutate` at setup, so install the mock before mounting.
-      vi.mocked(useUpdateTTSSettingsMutation).mockReturnValue({ mutate } as never);
+      vi.mocked(saveTTSSettings).mockImplementation(mutate as never);
       settingsData.value = null;
       wrapper.unmount();
       wrapper = mountComponent();
@@ -405,13 +404,13 @@ describe('TtsSection', () => {
       await wrapper.vm.saveSettingsHandler();
 
       expect(mutate).toHaveBeenCalledTimes(1);
-      const [payload] = mutate.mock.calls[0] as [Record<string, unknown>, unknown];
-      expect(payload).toEqual({
-        provider: 'elevenlabs',
-        voiceId: 'ErXwobaYiN019PkySvjV',
-        model: 'eleven_multilingual_v2',
-      });
-      expect(payload).not.toHaveProperty('apiKey');
+      expect(mutate).toHaveBeenCalledWith(
+        'elevenlabs',
+        undefined,
+        'ErXwobaYiN019PkySvjV',
+        'eleven_multilingual_v2',
+        'user-1',
+      );
     });
 
     it('does not treat a saved ElevenLabs key as a key for an unsaved OpenAI selection', async () => {
@@ -468,23 +467,27 @@ describe('TtsSection', () => {
     });
 
     it('keeps a voice edit made while a save is in flight after the refetch', async () => {
-      const pending: { options?: { onSuccess: () => void } } = {};
-      const mutate = vi.fn((_payload: unknown, options: { onSuccess: () => void }) => {
-        pending.options = options;
-      });
+      const pending: { resolve?: () => void } = {};
+      const mutate = vi.fn(
+        () =>
+          new Promise<{ success: boolean }>((resolve) => {
+            pending.resolve = () => resolve({ success: true });
+          }),
+      );
       await seedSettings(SAVED_ELEVENLABS, mutate);
       signIn();
       await flushPromises();
 
       wrapper.vm.ttsModel = 'eleven_multilingual_v2';
-      await wrapper.vm.saveSettingsHandler();
-      expect(pending.options).toBeDefined();
+      void wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+      expect(pending.resolve).toBeDefined();
 
       // Inputs stay editable during the request; this edit was not submitted.
       wrapper.vm.ttsVoiceId = 'voice-edited-during-save';
       await wrapper.vm.$nextTick();
 
-      pending.options?.onSuccess();
+      pending.resolve?.();
       await flushPromises();
 
       // Invalidation refetch: the submitted model with the original voice.
@@ -496,21 +499,25 @@ describe('TtsSection', () => {
     });
 
     it('keeps the submitted selection while the post-save refetch is pending', async () => {
-      const pending: { options?: { onSuccess: () => void } } = {};
-      const mutate = vi.fn((_payload: unknown, options: { onSuccess: () => void }) => {
-        pending.options = options;
-      });
+      const pending: { resolve?: () => void } = {};
+      const mutate = vi.fn(
+        () =>
+          new Promise<{ success: boolean }>((resolve) => {
+            pending.resolve = () => resolve({ success: true });
+          }),
+      );
       await seedSettings(SAVED_ELEVENLABS, mutate);
       signIn();
       await flushPromises();
 
       wrapper.vm.ttsApiKeyInput = 'replacement-key';
       wrapper.vm.ttsModel = 'eleven_multilingual_v2';
-      await wrapper.vm.saveSettingsHandler();
+      void wrapper.vm.saveSettingsHandler();
+      await flushPromises();
 
       // The invalidation refetch is still in flight, so the query snapshot
       // still holds the pre-save selection when the key is cleared.
-      pending.options?.onSuccess();
+      pending.resolve?.();
       await flushPromises();
 
       expect(wrapper.vm.ttsModel).toBe('eleven_multilingual_v2');
@@ -522,21 +529,25 @@ describe('TtsSection', () => {
     });
 
     it('does not mark a provider switch made during a save as saved', async () => {
-      const pending: { options?: { onSuccess: () => void } } = {};
-      const mutate = vi.fn((_payload: unknown, options: { onSuccess: () => void }) => {
-        pending.options = options;
-      });
+      const pending: { resolve?: () => void } = {};
+      const mutate = vi.fn(
+        () =>
+          new Promise<{ success: boolean }>((resolve) => {
+            pending.resolve = () => resolve({ success: true });
+          }),
+      );
       await seedSettings(SAVED_ELEVENLABS, mutate);
       signIn();
       await flushPromises();
 
       wrapper.vm.ttsModel = 'eleven_multilingual_v2';
-      await wrapper.vm.saveSettingsHandler();
+      void wrapper.vm.saveSettingsHandler();
+      await flushPromises();
 
       wrapper.vm.ttsProvider = 'openai';
       await wrapper.vm.$nextTick();
 
-      pending.options?.onSuccess();
+      pending.resolve?.();
       await flushPromises();
 
       settingsData.value = { ...SAVED_ELEVENLABS, model: 'eleven_multilingual_v2' };
@@ -569,31 +580,33 @@ describe('TtsSection', () => {
     });
 
     it('does not clear a newer key typed while the save is in flight', async () => {
-      const pending: { options?: { onSuccess: () => void } } = {};
-      const mutate = vi.fn((_payload: unknown, options: { onSuccess: () => void }) => {
-        pending.options = options;
-      });
+      const pending: { resolve?: () => void } = {};
+      const mutate = vi.fn(
+        () =>
+          new Promise<{ success: boolean }>((resolve) => {
+            pending.resolve = () => resolve({ success: true });
+          }),
+      );
       await seedSettings(SAVED_ELEVENLABS, mutate);
       signIn();
       await flushPromises();
 
       wrapper.vm.ttsApiKeyInput = 'submitted-key';
-      await wrapper.vm.saveSettingsHandler();
-      expect(pending.options).toBeDefined();
+      void wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+      expect(pending.resolve).toBeDefined();
 
       wrapper.vm.ttsApiKeyInput = 'newer-key';
       await wrapper.vm.$nextTick();
 
-      pending.options?.onSuccess();
+      pending.resolve?.();
       await flushPromises();
 
       expect(wrapper.vm.ttsApiKeyInput).toBe('newer-key');
     });
 
     it('clears an unchanged submitted key after success so later hydration applies', async () => {
-      const mutate = vi.fn((_payload: unknown, options: { onSuccess: () => void }) => {
-        options.onSuccess();
-      });
+      const mutate = vi.fn().mockResolvedValue({ success: true });
       await seedSettings(null, mutate);
       signIn();
 
@@ -643,12 +656,10 @@ describe('TtsSection', () => {
     });
 
     it('passes the save payload to the mutation and shows success feedback', async () => {
-      const mutate = vi.fn((_payload, options: any) => {
-        options.onSuccess();
-      });
+      const mutate = vi.fn().mockResolvedValue({ success: true });
 
       wrapper.unmount();
-      vi.mocked(useUpdateTTSSettingsMutation).mockReturnValue({ mutate } as any);
+      vi.mocked(saveTTSSettings).mockImplementation(mutate as never);
       wrapper = mountComponent();
 
       authStore.user = {
@@ -664,18 +675,7 @@ describe('TtsSection', () => {
 
       await wrapper.vm.saveSettingsHandler();
 
-      expect(mutate).toHaveBeenCalledWith(
-        {
-          provider: 'elevenlabs',
-          apiKey: 'tts-key',
-          voiceId: undefined,
-          model: undefined,
-        },
-        expect.objectContaining({
-          onSuccess: expect.any(Function),
-          onError: expect.any(Function),
-        }),
-      );
+      expect(mutate).toHaveBeenCalledWith('elevenlabs', 'tts-key', undefined, undefined, 'user-1');
       expect(Notify.create).toHaveBeenCalledWith({
         type: 'positive',
         message: 'TTS settings saved successfully',
@@ -685,12 +685,10 @@ describe('TtsSection', () => {
 
     it('shows a fallback error when the mutation fails with a non-Error value', async () => {
       const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const mutate = vi.fn((_payload, options: any) => {
-        options.onError('boom');
-      });
+      const mutate = vi.fn().mockRejectedValue('boom');
 
       wrapper.unmount();
-      vi.mocked(useUpdateTTSSettingsMutation).mockReturnValue({ mutate } as any);
+      vi.mocked(saveTTSSettings).mockImplementation(mutate as never);
       wrapper = mountComponent();
 
       authStore.user = {
@@ -716,12 +714,10 @@ describe('TtsSection', () => {
       const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       try {
         const saveError = new Error('Custom TTS error message');
-        const mutate = vi.fn((_payload, options: any) => {
-          options.onError(saveError);
-        });
+        const mutate = vi.fn().mockRejectedValue(saveError);
 
         wrapper.unmount();
-        vi.mocked(useUpdateTTSSettingsMutation).mockReturnValue({ mutate } as any);
+        vi.mocked(saveTTSSettings).mockImplementation(mutate as never);
         wrapper = mountComponent();
 
         authStore.user = {

@@ -501,6 +501,54 @@ describe('AuthService', () => {
       expect(result.profile).not.toHaveProperty('user_id');
     });
 
+    it('marks a successful PUT response that omits preferences as incomplete', async () => {
+      vi.mocked(fetchAuthSession).mockResolvedValue({
+        tokens: {
+          idToken: { toString: () => 'id-token', payload: { sub: 'user-123' } } as any,
+          accessToken: { toString: () => 'token' } as any,
+        },
+      } as any);
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: vi.fn().mockResolvedValue({
+          success: true,
+          profile: {
+            user_id: 'user-123',
+            username: 'newusername',
+            preferences_version: 'committed-version',
+            updated_at: '2024-01-03T00:00:00Z',
+          },
+        }),
+      });
+
+      const result = await authService.updateUserProfile('user-123', { username: 'newusername' });
+
+      expect(result.success).toBe(true);
+      expect(result.preferencesOmitted).toBe(true);
+      expect(result.profile?.preferences).toEqual({});
+    });
+
+    it('does not mark a genuinely empty preferences object as omitted', async () => {
+      vi.mocked(fetchAuthSession).mockResolvedValue({
+        tokens: {
+          idToken: { toString: () => 'id-token', payload: { sub: 'user-123' } } as any,
+          accessToken: { toString: () => 'token' } as any,
+        },
+      } as any);
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: vi.fn().mockResolvedValue({
+          success: true,
+          profile: { user_id: 'user-123', preferences: {}, updated_at: '2024-01-03T00:00:00Z' },
+        }),
+      });
+
+      const result = await authService.updateUserProfile('user-123', { username: 'newusername' });
+
+      expect(result.success).toBe(true);
+      expect(result.preferencesOmitted).not.toBe(true);
+    });
+
     it('should return a null profile when the PUT response omits one', async () => {
       vi.mocked(fetchAuthSession).mockResolvedValue({
         tokens: {

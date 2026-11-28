@@ -9,6 +9,7 @@ import MyDictionariesPage from './MyDictionariesPage.vue';
 import * as myDictionariesService from '@/services/myDictionariesService';
 import * as ttsService from '@/services/ttsService';
 import * as vocabularyService from '@/services/vocabularyService';
+import { llmClient } from '@/services/llm';
 import type { MyDictionaryEntry } from '@/services/myDictionariesService';
 import { useAuthStore } from '@/stores/auth';
 import type { Token } from '@vela/common/tokenizer';
@@ -95,7 +96,15 @@ vi.mock('@/services/myDictionariesService', () => ({
 // client is mocked so the page tests assert page behavior per frame/outcome.
 vi.mock('@/services/llm', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/services/llm')>();
-  return { ...actual, llmClient: { analyzeSentenceStream: vi.fn() } };
+  return {
+    ...actual,
+    llmClient: {
+      analyzeSentenceStream: vi.fn(),
+      credentialStatus: vi.fn().mockResolvedValue({
+        configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+      }),
+    },
+  };
 });
 
 vi.mock('@/services/ttsService', () => ({
@@ -220,6 +229,16 @@ describe('MyDictionariesPage', () => {
     global.fetch = fetchMock as unknown as typeof global.fetch;
     vi.resetAllMocks();
     authStore = useAuthStore();
+    authStore.setSession({
+      user: { id: 'user-1', email: 'test@example.com' },
+      provider: 'cognito',
+    });
+    authStore.user = {
+      id: 'user-1',
+      email: 'test@example.com',
+      preferences: {},
+      preferences_read_contract: 'complete-llm-v1',
+    } as never;
     // Re-establish defaults cleared by resetAllMocks
     vi.mocked(myDictionariesService.getMyDictionaries).mockResolvedValue([]);
     vi.mocked(myDictionariesService.deleteDictionaryEntry).mockResolvedValue(undefined);
@@ -241,6 +260,9 @@ describe('MyDictionariesPage', () => {
       alreadyInSRS: false,
     });
     vi.mocked(tokenize).mockResolvedValue(SAMPLE_TOKENS);
+    vi.mocked(llmClient.credentialStatus).mockResolvedValue({
+      configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+    });
     notifyCreateSpy = vi.fn();
   });
 
@@ -620,12 +642,11 @@ describe('MyDictionariesPage', () => {
       const { llmClient } = await import('@/services/llm');
       const { useLLMSettingsStore } = await import('@/stores/llmSettings');
       useLLMSettingsStore().llm = {
-        keys: { google: 'dict-key' },
         thinking: { 'gemini-3.8-flash': 'max' },
         defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
       };
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
@@ -634,7 +655,6 @@ describe('MyDictionariesPage', () => {
           sentence: mockEntry.sentence,
           provider: 'google',
           model: 'gemini-3.8-flash',
-          apiKey: 'dict-key',
           thinking: 'max',
           signal: expect.any(AbortSignal),
         },
@@ -667,12 +687,11 @@ describe('MyDictionariesPage', () => {
       const { llmClient } = await import('@/services/llm');
       const { useLLMSettingsStore } = await import('@/stores/llmSettings');
       useLLMSettingsStore().llm = {
-        keys: { google: 'dict-key' },
         thinking: {},
         defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
       };
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
@@ -687,7 +706,7 @@ describe('MyDictionariesPage', () => {
         throw new Error('Analysis stream ended without completion');
       });
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
@@ -706,7 +725,7 @@ describe('MyDictionariesPage', () => {
         new Error('Google request failed (401)'),
       );
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
@@ -725,7 +744,7 @@ describe('MyDictionariesPage', () => {
         new Error('Authentication required. Please sign in.'),
       );
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
@@ -739,7 +758,7 @@ describe('MyDictionariesPage', () => {
         Object.assign(new Error('Gateway Timeout'), { status: 504 }),
       );
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
@@ -761,6 +780,7 @@ describe('MyDictionariesPage', () => {
         return new Promise<void>((resolve) => resolvers.push(resolve));
       });
       wrapper = mountComponent();
+      await flushPromises();
 
       const first = wrapper.vm.handleAskAI(mockEntry);
       const second = wrapper.vm.handleAskAI({ ...mockEntry, sentence: '違う文' });
@@ -807,6 +827,7 @@ describe('MyDictionariesPage', () => {
         return new Promise<void>(() => {});
       });
       wrapper = mountComponent();
+      await flushPromises();
 
       void wrapper.vm.handleAskAI(mockEntry);
       expect(signals[0].aborted).toBe(false);

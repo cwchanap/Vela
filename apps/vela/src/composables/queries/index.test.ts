@@ -6,7 +6,7 @@ import {
   myDictionariesKeys,
   progressKeys,
   useAddFlashcardMutation,
-  useLlmCapabilitiesQuery,
+  useConfiguredLlmProviders,
   useMyDictionariesQuery,
   useProgressAnalyticsQuery,
   useSessionQuery,
@@ -41,7 +41,7 @@ describe('composables/queries/index', () => {
     expect(typeof useTTSSettingsQuery).toBe('function');
   });
 
-  it('re-exports the LLM capabilities query helper', () => {
-    expect(typeof useLlmCapabilitiesQuery).toBe('function');
+  it('re-exports the configured LLM providers helper', () => {
+    expect(typeof useConfiguredLlmProviders).toBe('function');
   });
 });

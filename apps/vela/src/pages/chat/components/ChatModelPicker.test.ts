@@ -53,14 +53,14 @@ const mountPicker = (
 describe('ChatModelPicker', () => {
   describe('model options', () => {
     it('renders one option per available model option', () => {
-      const options = buildLlmModelOptions({ google: 'key', openai: 'key' });
+      const options = buildLlmModelOptions(['google', 'openai']);
       const wrapper = mountPicker({ options });
       const values = wrapper.findAll('option').map((o) => (o.element as HTMLOptionElement).value);
       expect(values).toEqual(options.map((option) => option.value));
     });
 
     it('emits the decoded pair when a fixed model is chosen', async () => {
-      const options = buildLlmModelOptions({ google: 'key', openai: 'key' });
+      const options = buildLlmModelOptions(['google', 'openai']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'google', model: 'gemini-3.8-flash' },
@@ -75,7 +75,7 @@ describe('ChatModelPicker', () => {
   describe('unavailable current model', () => {
     it('keeps an unavailable current pair visible and disabled without fallback', () => {
       const options = [
-        ...buildLlmModelOptions({ google: 'key' }),
+        ...buildLlmModelOptions(['google']),
         { ...llmPairOption('anthropic', 'claude-opus-5-5'), disabled: true },
       ];
       const wrapper = mountPicker({
@@ -92,7 +92,7 @@ describe('ChatModelPicker', () => {
     });
 
     it('shows no unavailable hint while the current pair is selectable', () => {
-      const options = buildLlmModelOptions({ google: 'key' });
+      const options = buildLlmModelOptions(['google']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'google', model: 'gemini-3.8-flash' },
@@ -101,7 +101,7 @@ describe('ChatModelPicker', () => {
     });
 
     it('flags a missing current pair even when no disabled option was supplied', () => {
-      const options = buildLlmModelOptions({ google: 'key' });
+      const options = buildLlmModelOptions(['google']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'openai', model: 'gpt-6.1-sol' },
@@ -112,7 +112,7 @@ describe('ChatModelPicker', () => {
 
   describe('OpenRouter custom model ID', () => {
     it('shows the current custom id and emits the trimmed pair on apply', async () => {
-      const options = buildLlmModelOptions({ openrouter: 'key' });
+      const options = buildLlmModelOptions(['openrouter']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'openrouter', model: 'acme/old:free' },
@@ -129,7 +129,7 @@ describe('ChatModelPicker', () => {
     });
 
     it('confirms a custom id with Enter', async () => {
-      const options = buildLlmModelOptions({ openrouter: 'key' });
+      const options = buildLlmModelOptions(['openrouter']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'openrouter', model: 'acme/old:free' },
@@ -143,7 +143,7 @@ describe('ChatModelPicker', () => {
     });
 
     it('requires a nonempty trimmed id before applying', async () => {
-      const options = buildLlmModelOptions({ openrouter: 'key' });
+      const options = buildLlmModelOptions(['openrouter']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'openrouter', model: 'acme/old:free' },
@@ -159,7 +159,7 @@ describe('ChatModelPicker', () => {
     });
 
     it('starts an empty draft when the custom entry is chosen without an active pair', async () => {
-      const options = [...buildLlmModelOptions({ google: 'key', openrouter: 'key' })];
+      const options = [...buildLlmModelOptions(['google', 'openrouter'])];
       const wrapper = mountPicker({
         options,
         pair: { provider: 'google', model: 'gemini-3.8-flash' },
@@ -172,7 +172,7 @@ describe('ChatModelPicker', () => {
     });
 
     it('resets a rejected custom draft back to props.pair when a pending PATCH unlocks unchanged', async () => {
-      const options = buildLlmModelOptions({ google: 'key', openrouter: 'key' });
+      const options = buildLlmModelOptions(['google', 'openrouter']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'openrouter', model: 'acme/old:free' },
@@ -208,7 +208,7 @@ describe('ChatModelPicker', () => {
 
   describe('thinking control', () => {
     it('offers Default plus the model native efforts for registry models', async () => {
-      const options = buildLlmModelOptions({ google: 'key' });
+      const options = buildLlmModelOptions(['google']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'google', model: 'gemini-3.8-flash' },
@@ -224,7 +224,7 @@ describe('ChatModelPicker', () => {
     });
 
     it('emits null when Default is chosen', async () => {
-      const options = buildLlmModelOptions({ google: 'key' });
+      const options = buildLlmModelOptions(['google']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'google', model: 'gemini-3.8-flash' },
@@ -237,7 +237,7 @@ describe('ChatModelPicker', () => {
     });
 
     it('hides the effort control for free-form OpenRouter pairs', () => {
-      const options = buildLlmModelOptions({ openrouter: 'key' });
+      const options = buildLlmModelOptions(['openrouter']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'openrouter', model: 'acme/model:free' },
@@ -246,7 +246,7 @@ describe('ChatModelPicker', () => {
     });
 
     it('hides the effort control for unknown model ids', () => {
-      const options = buildLlmModelOptions({ google: 'key' });
+      const options = buildLlmModelOptions(['google']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'google', model: 'not-in-registry' },
@@ -257,7 +257,7 @@ describe('ChatModelPicker', () => {
 
   describe('disabled state', () => {
     it('disables the controls while pending', () => {
-      const options = buildLlmModelOptions({ google: 'key', openrouter: 'key' });
+      const options = buildLlmModelOptions(['google', 'openrouter']);
       const wrapper = mountPicker({
         options,
         pair: { provider: 'openrouter', model: 'acme/model:free' },
@@ -309,7 +309,7 @@ describe('ChatModelPicker', () => {
     };
 
     it('renders one labeled section per provider with a single custom entry', async () => {
-      const options = buildLlmModelOptions({ google: 'key', openai: 'key', openrouter: 'key' });
+      const options = buildLlmModelOptions(['google', 'openai', 'openrouter']);
       const mounted = mountRealPicker({
         options,
         pair: { provider: 'google', model: 'gemini-3.8-flash' },
@@ -328,7 +328,7 @@ describe('ChatModelPicker', () => {
 
     it('keeps a display-only unavailable option unselectable and sections it separately', async () => {
       const options = [
-        ...buildLlmModelOptions({ google: 'key' }),
+        ...buildLlmModelOptions(['google']),
         { ...llmPairOption('anthropic', 'claude-opus-5-5'), disabled: true },
       ];
       const mounted = mountRealPicker({
@@ -362,7 +362,7 @@ describe('ChatModelPicker', () => {
     });
 
     it('merges each group header into the following item for virtual-scroll sizing', async () => {
-      const options = buildLlmModelOptions({ google: 'key', openai: 'key', openrouter: 'key' });
+      const options = buildLlmModelOptions(['google', 'openai', 'openrouter']);
       const mounted = mountRealPicker({
         options,
         pair: { provider: 'google', model: 'gemini-3.8-flash' },

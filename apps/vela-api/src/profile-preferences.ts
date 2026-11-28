@@ -30,10 +30,7 @@ const LlmPreferencesSchema = z
       model: LlmModelSchema,
     }),
   })
-  // Transitional in this stack slice: LlmPreferences still carries the retired
-  // plaintext keys field until the client slice removes it; the strict schema
-  // output is the keyless remainder. Runtime behavior is identical.
-  .strict() satisfies z.ZodType<Omit<LlmPreferences, 'keys'>>;
+  .strict() satisfies z.ZodType<LlmPreferences>;
 
 export const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);

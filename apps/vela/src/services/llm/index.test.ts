@@ -192,7 +192,7 @@ describe('llmClient.generate', () => {
   });
 });
 
-describe('llmClient.capabilities', () => {
+describe('llmClient.credentialStatus', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
   let originalFetch: typeof global.fetch;
 
@@ -210,18 +210,18 @@ describe('llmClient.capabilities', () => {
     vi.resetAllMocks();
   });
 
-  it('sends an authenticated GET to the capabilities endpoint and returns the payload', async () => {
+  it('sends an authenticated GET to the credential-status endpoint and returns the payload', async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       headers: new Headers({ 'content-type': 'application/json' }),
-      json: async () => ({ serverKeyProviders: ['google', 'openrouter'] }),
+      json: async () => ({ configuredProviders: ['google', 'openrouter'] }),
     });
 
-    const result = await llmClient.capabilities();
+    const result = await llmClient.credentialStatus();
 
-    expect(result.serverKeyProviders).toEqual(['google', 'openrouter']);
+    expect(result.configuredProviders).toEqual(['google', 'openrouter']);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe('http://localhost:9005/api/llm-chat/capabilities');
+    expect(url).toBe('http://localhost:9005/api/credentials/llm');
     expect(init.method ?? 'GET').toBe('GET');
     expect(init.headers).toMatchObject({ Authorization: 'Bearer mock-id-token' });
   });
@@ -234,7 +234,7 @@ describe('llmClient.capabilities', () => {
       json: async () => ({ error: 'Unauthorized' }),
     });
 
-    const error = await llmClient.capabilities().catch((e) => e);
+    const error = await llmClient.credentialStatus().catch((e) => e);
 
     expect(error).toBeInstanceOf(Error);
     expect(error.message).toBe('Unauthorized');

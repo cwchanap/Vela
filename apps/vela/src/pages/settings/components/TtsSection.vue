@@ -75,9 +75,22 @@
           class="full-width"
           color="primary"
           label="Save TTS Settings"
+          :loading="savingTts"
           :disable="!canSaveTTS || !canSubmitTTS"
           @click="saveSettingsHandler"
           data-testid="tts-save"
+        />
+      </div>
+      <div v-if="hasSavedKeyForSelectedProvider" class="col-12">
+        <q-btn
+          class="full-width"
+          color="negative"
+          outline
+          label="Remove saved TTS key"
+          :loading="removingTtsKey"
+          :disable="!canSaveTTS"
+          data-testid="tts-remove-key"
+          @click="removeKeyHandler"
         />
       </div>
     </div>
@@ -109,10 +122,10 @@ import {
   type TtsProvider,
   type TtsSelection,
 } from '@vela/common';
-import {
-  useTTSSettingsQuery,
-  useUpdateTTSSettingsMutation,
-} from '../../../composables/queries/useTTSQueries';
+import { useTTSSettingsQuery } from '../../../composables/queries/useTTSQueries';
+import { deleteTTSSettingsKey, saveTTSSettings } from '../../../services/ttsService';
+import { ttsKeys } from '@vela/common';
+import { useQueryClient } from '@tanstack/vue-query';
 
 const authStore = useAuthStore();
 
@@ -130,7 +143,9 @@ const showTtsApiKey = ref(false);
 
 // TanStack Query hooks for TTS
 const { data: ttsSettingsData } = useTTSSettingsQuery();
-const { mutate: saveTTSSettings } = useUpdateTTSSettingsMutation();
+const queryClient = useQueryClient();
+const savingTts = ref(false);
+const removingTtsKey = ref(false);
 
 // Computed from query data
 const selectedProviderInfo = computed(() => TTS_PROVIDER_REGISTRY[ttsProvider.value]);
@@ -266,7 +281,7 @@ watch(
   { immediate: true },
 );
 
-// Save TTS settings using mutation
+// Save TTS settings directly so no raw key is retained in mutation state.
 const saveSettingsHandler = async () => {
   const userId = currentUserId.value;
 
@@ -280,19 +295,12 @@ const saveSettingsHandler = async () => {
   }
 
   const apiKey = enteredApiKey.value;
-
-  // A blank key only retains the saved key of this same provider.
   if (!apiKey && !hasSavedKeyForSelectedProvider.value) {
-    Notify.create({
-      type: 'negative',
-      message: 'Please enter an API key',
-      position: 'top',
-    });
+    Notify.create({ type: 'negative', message: 'Please enter an API key', position: 'top' });
     return;
   }
 
-  // The post-save baseline must be what was submitted: the refs can change
-  // while the request is in flight, and those edits are not saved.
+  const generation = authStore.sessionGeneration;
   const submitted = {
     provider: ttsProvider.value,
     voiceId: ttsVoiceId.value,
@@ -300,43 +308,70 @@ const saveSettingsHandler = async () => {
     apiKey,
   };
 
-  saveTTSSettings(
-    {
-      provider: submitted.provider,
-      ...(submitted.apiKey ? { apiKey: submitted.apiKey } : {}),
-      voiceId: submitted.voiceId || undefined,
-      model: submitted.model || undefined,
-    },
-    {
-      onSuccess: () => {
-        const savedSelection = resolveTtsSelection(
-          submitted.provider,
-          submitted.model,
-          submitted.voiceId,
-        );
-        appliedSettings = savedSelection;
-        lastSavedSelection = savedSelection;
-        // Clear the key only while it is still the submitted one; a newer key
-        // typed during the request is unsaved and must survive.
-        if (enteredApiKey.value === submitted.apiKey) {
-          ttsApiKeyInput.value = '';
-        }
-        Notify.create({
-          type: 'positive',
-          message: 'TTS settings saved successfully',
-          position: 'top',
-        });
-      },
-      onError: (error) => {
-        console.error('Error saving TTS settings:', error);
-        Notify.create({
-          type: 'negative',
-          message: error instanceof Error ? error.message : 'Failed to save TTS settings',
-          position: 'top',
-        });
-      },
-    },
-  );
+  savingTts.value = true;
+  try {
+    await saveTTSSettings(
+      submitted.provider,
+      submitted.apiKey || undefined,
+      submitted.voiceId || undefined,
+      submitted.model || undefined,
+      userId,
+    );
+    await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
+    if (authStore.sessionGeneration !== generation || currentUserId.value !== userId) return;
+
+    const savedSelection = resolveTtsSelection(
+      submitted.provider,
+      submitted.model,
+      submitted.voiceId,
+    );
+    appliedSettings = savedSelection;
+    lastSavedSelection = savedSelection;
+    if (enteredApiKey.value === submitted.apiKey) {
+      ttsApiKeyInput.value = '';
+    }
+    Notify.create({
+      type: 'positive',
+      message: 'TTS settings saved successfully',
+      position: 'top',
+    });
+  } catch (error) {
+    if (authStore.sessionGeneration !== generation || currentUserId.value !== userId) return;
+    console.error('Error saving TTS settings:', error);
+    Notify.create({
+      type: 'negative',
+      message: error instanceof Error ? error.message : 'Failed to save TTS settings',
+      position: 'top',
+    });
+  } finally {
+    if (authStore.sessionGeneration === generation && currentUserId.value === userId) {
+      savingTts.value = false;
+    }
+  }
+};
+
+const removeKeyHandler = async () => {
+  const userId = currentUserId.value;
+  if (!userId) return;
+  const generation = authStore.sessionGeneration;
+  removingTtsKey.value = true;
+  try {
+    await deleteTTSSettingsKey(userId);
+    await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
+    if (authStore.sessionGeneration !== generation || currentUserId.value !== userId) return;
+    Notify.create({ type: 'positive', message: 'Saved TTS key removed', position: 'top' });
+  } catch (error) {
+    if (authStore.sessionGeneration !== generation || currentUserId.value !== userId) return;
+    Notify.create({
+      type: 'negative',
+      message: error instanceof Error ? error.message : 'Failed to remove TTS key',
+      position: 'top',
+    });
+  } finally {
+    if (authStore.sessionGeneration === generation && currentUserId.value === userId) {
+      removingTtsKey.value = false;
+    }
+  }
 };
 </script>
 

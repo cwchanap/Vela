@@ -115,8 +115,8 @@ const installTransport = () => {
     if (url.includes('profiles?user_id=')) {
       return { profile: routeProfile() };
     }
-    if (url.includes('llm-chat/capabilities')) {
-      return { serverKeyProviders: ['google', 'openrouter'] };
+    if (url.includes('credentials/llm')) {
+      return { configuredProviders: ['google', 'openrouter'] };
     }
     throw new Error(`unmocked request: ${url}`);
   });
@@ -156,7 +156,7 @@ describe('route-shaped profile hydration (real authService)', () => {
     expect(authStore.hasCompleteLlmSnapshot).toBe(true);
   });
 
-  it('saves LLM settings against the hydrated user after a route-shaped profile load', async () => {
+  it('saves non-secret LLM settings against the hydrated user after a route-shaped profile load', async () => {
     const { useAuthStore } = await import('./auth');
     const { useLLMSettingsStore } = await import('./llmSettings');
     const authStore = useAuthStore();
@@ -165,7 +165,7 @@ describe('route-shaped profile hydration (real authService)', () => {
     await authStore.initialize();
     await flushPromises();
 
-    const ok = await llmStore.saveProvider('google', 'route-google-key');
+    const ok = await llmStore.saveThinking('google', { 'gemini-3.8-flash': 'high' });
     await flushPromises();
 
     expect(ok).toBe(true);
@@ -176,28 +176,29 @@ describe('route-shaped profile hydration (real authService)', () => {
     const body = JSON.parse(String(putCalls[0]![1]?.body)) as {
       user_id: string;
       llm_write_contract?: string;
-      preferences: { dailyGoal: number; llm: { keys: Record<string, string> } };
+      preferences: { dailyGoal: number; llm: { thinking: Record<string, string> } };
     };
     expect(body.user_id).toBe(USER_ID);
     expect(body.llm_write_contract).toBe('complete-llm-v1');
-    expect(body.preferences.llm.keys.google).toBe('route-google-key');
+    expect(body.preferences.llm.thinking['gemini-3.8-flash']).toBe('high');
+    expect(JSON.stringify(body.preferences.llm)).not.toContain('keys');
     expect(body.preferences.dailyGoal).toBe(30);
-    expect(llmStore.llm.keys.google).toBe('route-google-key');
+    expect(llmStore.llm.thinking['gemini-3.8-flash']).toBe('high');
   });
 
-  it('enables capability discovery for the hydrated user', async () => {
+  it('enables credential-status discovery for the hydrated user', async () => {
     const { useAuthStore } = await import('./auth');
-    const { useLlmCapabilitiesQuery } =
-      await import('../composables/queries/useLlmCapabilitiesQuery');
+    const { useLlmCredentialStatusQuery } =
+      await import('../composables/queries/useLlmCredentialStatusQuery');
     const authStore = useAuthStore();
 
     await authStore.initialize();
     await flushPromises();
 
-    const { result, cleanup } = withQueryClient(() => useLlmCapabilitiesQuery());
+    const { result, cleanup } = withQueryClient(() => useLlmCredentialStatusQuery());
     try {
       await vi.waitFor(() => {
-        expect(result.data.value?.serverKeyProviders).toEqual(['google', 'openrouter']);
+        expect(result.data.value?.configuredProviders).toEqual(['google', 'openrouter']);
       });
     } finally {
       cleanup();
