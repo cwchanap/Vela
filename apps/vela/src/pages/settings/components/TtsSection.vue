@@ -140,7 +140,10 @@ import {
   ttsCredentialOperationKey,
   markCredentialOperationUncertain,
 } from '@/utils/credentialOperations';
-import { CredentialMutationOutcomeUnknown } from '@/utils/httpClient';
+import {
+  CredentialMutationOutcomeUnknown,
+  credentialMutationErrorMessage,
+} from '@/utils/httpClient';
 
 const authStore = useAuthStore();
 
@@ -389,10 +392,9 @@ const saveSettingsHandler = async () => {
       await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
     }
     if (authStore.sessionGeneration !== generation || currentUserId.value !== userId) return;
-    console.error('Error saving TTS settings:', error);
     Notify.create({
       type: 'negative',
-      message: error instanceof Error ? error.message : 'Failed to save TTS settings',
+      message: credentialMutationErrorMessage(error, 'Failed to save TTS settings'),
       position: 'top',
     });
   } finally {
@@ -423,7 +425,7 @@ const removeKeyHandler = async () => {
     if (authStore.sessionGeneration !== generation || currentUserId.value !== userId) return;
     Notify.create({
       type: 'negative',
-      message: error instanceof Error ? error.message : 'Failed to remove TTS key',
+      message: credentialMutationErrorMessage(error, 'Failed to remove TTS key'),
       position: 'top',
     });
   } finally {

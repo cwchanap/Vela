@@ -127,7 +127,10 @@ import {
   llmCredentialOperationKey,
   markCredentialOperationUncertain,
 } from '@/utils/credentialOperations';
-import { CredentialMutationOutcomeUnknown } from '@/utils/httpClient';
+import {
+  CredentialMutationOutcomeUnknown,
+  credentialMutationErrorMessage,
+} from '@/utils/httpClient';
 
 const props = withDefaults(
   defineProps<{
@@ -245,7 +248,7 @@ async function saveKey() {
     if (!sameSession(generation, userId)) return;
     Notify.create({
       type: 'negative',
-      message: error instanceof Error ? error.message : `Failed to save ${label.value} API key`,
+      message: credentialMutationErrorMessage(error, `Failed to save ${label.value} API key`),
       position: 'top',
     });
   } finally {
@@ -276,7 +279,7 @@ async function removeKey() {
     if (!sameSession(generation, userId)) return;
     Notify.create({
       type: 'negative',
-      message: error instanceof Error ? error.message : `Failed to remove ${label.value} API key`,
+      message: credentialMutationErrorMessage(error, `Failed to remove ${label.value} API key`),
       position: 'top',
     });
   } finally {

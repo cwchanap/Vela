@@ -8,7 +8,7 @@ import { useAuthStore } from '@/stores/auth';
 import { useLLMSettingsStore } from '@/stores/llmSettings';
 import { llmKeys, type LlmProvider } from '@vela/common';
 import { llmClient } from '@/services/llm';
-import { CredentialMutationOutcomeUnknown } from '@/utils/httpClient';
+import { CredentialMutationOutcomeUnknown, CredentialMutationRejected } from '@/utils/httpClient';
 
 vi.mock('@/services/llm', () => ({
   llmClient: {
@@ -271,6 +271,22 @@ describe('LlmProviderCard', () => {
     await saving;
     await wrapper.vm.removeKey();
     expect(llmClient.removeCredential).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows revocation after a proven pre-write 503', async () => {
+    signIn('llm-no-write-user');
+    vi.mocked(llmClient.saveCredential).mockRejectedValueOnce(new CredentialMutationRejected(503));
+    wrapper = mountCard('google', 'saved');
+    wrapper.vm.draftKey = 'synthetic-key';
+    await wrapper.vm.saveKey();
+    await wrapper.vm.removeKey();
+    expect(llmClient.removeCredential).toHaveBeenCalledWith('google', 'llm-no-write-user');
+    expect(Notify.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'negative',
+        message: expect.stringContaining('no changes'),
+      }),
+    );
   });
 
   it('keeps an unknown timed-out replacement guarded after remount and a late server commit', async () => {
