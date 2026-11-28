@@ -204,3 +204,130 @@ export interface RunSummary {
 export function runSummaryIsSafe(summary: RunSummary, keys: readonly string[]): boolean {
   return !scanForSecrets(JSON.stringify(summary), keys);
 }
+
+/**
+ * Endpoint-override environment variables the AWS SDK v3 honors. Any of
+ * these set in a child process could reroute writes away from the
+ * preflight-verified resources, so they are blanked in every child env.
+ */
+export const AWS_ENDPOINT_OVERRIDE_ENV = [
+  'AWS_ENDPOINT_URL',
+  'AWS_ENDPOINT_URL_DYNAMODB',
+  'AWS_ENDPOINT_URL_S3',
+  'AWS_ENDPOINT_URL_KMS',
+  'AWS_ENDPOINT_URL_STS',
+] as const;
+
+/**
+ * Remote-browser overrides: PW_TEST_CONNECT_WS_ENDPOINT switches the
+ * Playwright fixture to a remote browser where live Cognito tokens would be
+ * seeded outside the operator's control. The live suite must refuse to run.
+ */
+export const REMOTE_BROWSER_OVERRIDE_ENV = [
+  'PW_TEST_CONNECT_WS_ENDPOINT',
+  'PW_BROWSER_CONNECT_WS_ENDPOINT',
+] as const;
+
+export function checkNoRemoteBrowserOverrides(env: Record<string, string | undefined>): string[] {
+  const problems: string[] = [];
+  for (const name of REMOTE_BROWSER_OVERRIDE_ENV) {
+    if (env[name] && env[name]!.trim().length > 0) {
+      problems.push(`${name} must not be set — the live suite requires a local browser`);
+    }
+  }
+  return problems;
+}
+
+export function checkNoEndpointOverrides(env: Record<string, string | undefined>): string[] {
+  const problems: string[] = [];
+  for (const name of AWS_ENDPOINT_OVERRIDE_ENV) {
+    if (env[name] && env[name]!.trim().length > 0) {
+      problems.push(`${name} must not be set for live runs (it reroutes AWS writes)`);
+    }
+  }
+  return problems;
+}
+
+/**
+ * Teardown gate: cleanup may only touch anything when preflight completed
+ * successfully. A rejected pin, account, or subject means ZERO mutations —
+ * the run never proved whose resources it was looking at.
+ */
+export function teardownIsAllowed(preflightDone: boolean): boolean {
+  return preflightDone === true;
+}
+
+/**
+ * Profile lifecycle decision. The suite requires a provisioned fixture
+ * profile and never deletes it: a pre-existing profile is restored after the
+ * reversible edit; a missing profile is a preflight failure, so there is no
+ * run-created profile to clean up. Positive identification of creation is
+ * impossible to prove for an app-driven upsert, so deletion is never planned.
+ */
+export type ProfileCleanupPlan = 'restore-only' | 'none';
+
+export function planProfileCleanup(
+  profilePreExisted: boolean,
+  preflightDone: boolean,
+): ProfileCleanupPlan {
+  if (!preflightDone) return 'none';
+  // With the provisioned-fixture requirement the profile always pre-exists;
+  // even if it somehow did not, deletion is never planned without positive
+  // ownership evidence — which cannot exist for an unconditional upsert.
+  return profilePreExisted ? 'restore-only' : 'none';
+}
+
+/**
+ * Ciphertext-correlation ownership evidence: a row may only be deleted when
+ * its ciphertext exactly matches the fingerprint read back immediately after
+ * this run's own final write. Foreign modification after that write changes
+ * the ciphertext — ambiguous state is left untouched. This is correlation,
+ * not a time watermark.
+ */
+export function ciphertextMatchesRunWrite(
+  currentHex: string | null,
+  finalWriteHex: string | null,
+): boolean {
+  return (
+    typeof currentHex === 'string' &&
+    typeof finalWriteHex === 'string' &&
+    currentHex.length > 0 &&
+    currentHex === finalWriteHex
+  );
+}
+
+/**
+ * Scan tracker: response scans must be complete AND clean. A dropped or
+ * failed scan is itself a failure — unscanned traffic is unverified traffic.
+ */
+export interface ScanTracker {
+  scannedCount: number;
+  failedCount: number;
+  leakFound: boolean;
+}
+
+export function createScanTracker(): ScanTracker {
+  return { scannedCount: 0, failedCount: 0, leakFound: false };
+}
+
+export function scanTrackerIsClean(tracker: ScanTracker): boolean {
+  return tracker.failedCount === 0 && tracker.leakFound === false;
+}
+
+/** Scan one text into the tracker — Boolean only. */
+export function trackScan(tracker: ScanTracker, text: string, keys: readonly string[]): void {
+  tracker.scannedCount += 1;
+  if (scanForSecrets(text, keys)) tracker.leakFound = true;
+}
+
+/**
+ * Audio payload sanity: OpenAI TTS returns MPEG audio. A nonempty body is
+ * not proof — error pages and JSON are nonempty too. MPEG frames start with
+ * 0xFF sync bits or an ID3 tag header. Real decode proof happens in the
+ * browser via decodeAudioData; this is the cheap deterministic pre-filter.
+ */
+export function hasAudioMagicBytes(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 3) return false;
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) return true; // 'ID3'
+  return bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0; // MPEG frame sync
+}

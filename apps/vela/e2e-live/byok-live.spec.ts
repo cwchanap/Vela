@@ -30,7 +30,6 @@ import {
   scanForSecrets,
   isCredentialWriteExchange,
   urlPath,
-  isRunOwnedTimestamp,
   dictionaryCreationProved,
   audioCreationProved,
   isNonEmptyBinaryCiphertext,
@@ -39,6 +38,15 @@ import {
   emptyCleanupOutcome,
   renderedSurfaceIsSafe,
   runSummaryIsSafe,
+  teardownIsAllowed,
+  planProfileCleanup,
+  ciphertextMatchesRunWrite,
+  createScanTracker,
+  scanTrackerIsClean,
+  trackScan,
+  hasAudioMagicBytes,
+  checkNoRemoteBrowserOverrides,
+  checkNoEndpointOverrides,
   type CleanupOutcome,
   type RunSummary,
 } from './byokSafety';
@@ -94,6 +102,9 @@ interface RunState {
   dictionarySentenceIds: string[];
   audioKeys: string[];
   profilePreExisted: boolean;
+  profileOriginalNativeLanguage: string | null;
+  finalLlmCiphertextHex: string | null;
+  finalTtsCiphertextHex: string | null;
   runStartedAt: number;
   artifactsDir: string;
   counts: {
@@ -118,6 +129,9 @@ const state: RunState = {
   dictionarySentenceIds: [],
   audioKeys: [],
   profilePreExisted: false,
+  profileOriginalNativeLanguage: null,
+  finalLlmCiphertextHex: null,
+  finalTtsCiphertextHex: null,
   runStartedAt: 0,
   artifactsDir: '',
   counts: { credentialWrites: 0, inferenceCalls: 0, ttsGenerations: 0, screenshots: 0 },
@@ -166,6 +180,8 @@ test.beforeAll(async () => {
   preflightProblems.push(...checkDistinctKeys());
   preflightProblems.push(...checkRegionAgreement(values));
   preflightProblems.push(...checkSdkRoutingPins(process.env, values.AWS_REGION));
+  preflightProblems.push(...checkNoEndpointOverrides(process.env));
+  preflightProblems.push(...checkNoRemoteBrowserOverrides(process.env));
   if (preflightProblems.length > 0) return;
 
   // 3. Authenticate the disposable test account through Cognito.
@@ -220,8 +236,11 @@ test.beforeAll(async () => {
     ...(await checkCleanSlots(values, state.userSub, ['openai', 'anthropic'])),
   );
 
-  // 7. Profile fixture state: record whether the profile pre-exists so the
-  // app-driven auto-creation can be tracked exactly for cleanup.
+  // 7. Profile fixture: the disposable account MUST already carry a
+  // provisioned profile. App-driven auto-creation is an unconditional upsert
+  // whose ownership can never be positively proven, so the suite refuses to
+  // run without the fixture and never deletes the profile. The original
+  // editable field value is recorded for the guarded reversible edit.
   try {
     const profile = await ddbDoc().send(
       new GetCommand({
@@ -230,9 +249,59 @@ test.beforeAll(async () => {
         ConsistentRead: true,
       }),
     );
-    state.profilePreExisted = !!profile.Item;
+    if (!profile.Item) {
+      preflightProblems.push(
+        'provisioned fixture profile missing — create one for the disposable account before running',
+      );
+      return;
+    }
+    state.profilePreExisted = true;
+    const nativeLanguage = (profile.Item as Record<string, unknown>).native_language;
+    state.profileOriginalNativeLanguage =
+      typeof nativeLanguage === 'string' ? nativeLanguage : null;
   } catch {
     preflightProblems.push('profile table unreadable for fixture-state check');
+    return;
+  }
+
+  // 8. Clean-slate requirements for ownership proof: no pre-existing chat
+  // threads for this user and no pre-existing dictionary entries for the
+  // email-first identity. With exclusivity attested, anything present during
+  // the run is then run-created by construction — not by time watermark.
+  try {
+    const threads = await ddbDoc().send(
+      new QueryCommand({
+        TableName: values.CHAT_THREADS_TABLE_NAME,
+        KeyConditionExpression: 'UserId = :u',
+        ExpressionAttributeValues: { ':u': state.userSub },
+        ProjectionExpression: 'UserId',
+        ConsistentRead: true,
+        Limit: 1,
+      }),
+    );
+    if ((threads.Items ?? []).length > 0) {
+      preflightProblems.push(
+        'chat threads already exist for the test account — clean slate required',
+      );
+    }
+    const dictionaryOwner = values.TEST_EMAIL ?? state.userSub;
+    const entries = await ddbDoc().send(
+      new QueryCommand({
+        TableName: values.MY_DICTIONARIES_TABLE_NAME,
+        KeyConditionExpression: 'user_id = :u',
+        ExpressionAttributeValues: { ':u': dictionaryOwner },
+        ProjectionExpression: 'user_id',
+        ConsistentRead: true,
+        Limit: 1,
+      }),
+    );
+    if ((entries.Items ?? []).length > 0) {
+      preflightProblems.push(
+        'dictionary entries already exist for the test account — clean slate required',
+      );
+    }
+  } catch {
+    preflightProblems.push('clean-slate queries failed (tables unreadable)');
     return;
   }
 
@@ -246,7 +315,7 @@ const apiFetch = async (
   const serializedBody = init.body !== undefined ? JSON.stringify(init.body) : undefined;
   // Native fetch bodies are constructed in this file; scan anyway — no key
   // material may ever ride a non-credential-write request.
-  if (serializedBody && !isCredentialWriteExchange(init.method ?? 'GET', path)) {
+  if (serializedBody && !isCredentialWriteExchange(init.method ?? 'GET', `/api${path}`)) {
     expect(
       scanForSecrets(serializedBody, [state.env.E2E_LLM_OPENAI_KEY, state.env.E2E_TTS_OPENAI_KEY]),
     ).toBe(false);
@@ -260,6 +329,11 @@ const apiFetch = async (
     ...(serializedBody !== undefined ? { body: serializedBody } : {}),
   });
   const text = await response.text();
+  // Scan the raw response text BEFORE parsing: every non-credential-write
+  // native exchange is verified centrally — no per-call opt-in.
+  if (!isCredentialWriteExchange(init.method ?? 'GET', `/api${path}`)) {
+    trackScan(scanTracker, text, keys());
+  }
   let body: unknown = null;
   try {
     body = JSON.parse(text);
@@ -269,7 +343,14 @@ const apiFetch = async (
   return { status: response.status, body };
 };
 
-const keys = (): string[] => [state.env.E2E_LLM_OPENAI_KEY, state.env.E2E_TTS_OPENAI_KEY];
+const keys = (): string[] => [
+  state.env.E2E_LLM_OPENAI_KEY,
+  state.env.E2E_TTS_OPENAI_KEY,
+  SYNTHETIC_SECOND_SLOT_KEY,
+];
+
+/** Central scan tracker: every non-credential-write exchange, browser or native. */
+const scanTracker = createScanTracker();
 
 /** Boolean-only: the serialized payload contains no key material. */
 const expectSecretFree = (payload: unknown): void => {
@@ -283,7 +364,11 @@ const expectSecretFree = (payload: unknown): void => {
  */
 const inspectCredentialRow = async (
   provider: string,
-): Promise<{ ciphertextOnly: boolean; ciphertextHex: string | null }> => {
+): Promise<{
+  ciphertextOnly: boolean;
+  ciphertextHex: string | null;
+  hasPlaintextField: boolean;
+}> => {
   const result = await ddbDoc().send(
     new GetCommand({
       TableName: state.env.LLM_CREDENTIALS_TABLE_NAME,
@@ -291,9 +376,10 @@ const inspectCredentialRow = async (
       ConsistentRead: true,
     }),
   );
-  if (!result.Item) return { ciphertextOnly: false, ciphertextHex: null };
-  const ciphertext = (result.Item as Record<string, unknown>).encrypted_api_key;
-  const serialized = JSON.stringify(result.Item, (key, value) =>
+  if (!result.Item) return { ciphertextOnly: false, ciphertextHex: null, hasPlaintextField: false };
+  const item = result.Item as Record<string, unknown>;
+  const ciphertext = item.encrypted_api_key;
+  const serialized = JSON.stringify(item, (key, value) =>
     // Never serialize raw ciphertext bytes into the scanned string.
     key === 'encrypted_api_key' ? '<binary>' : value,
   );
@@ -301,7 +387,11 @@ const inspectCredentialRow = async (
     isNonEmptyBinaryCiphertext(ciphertext) && rowHasNoPlaintextKeyMaterial(serialized, keys());
   const ciphertextHex =
     ciphertext instanceof Uint8Array ? Buffer.from(ciphertext).toString('hex') : null;
-  return { ciphertextOnly, ciphertextHex };
+  return {
+    ciphertextOnly,
+    ciphertextHex,
+    hasPlaintextField: 'api_key' in item || 'apiKey' in item,
+  };
 };
 
 const inspectTtsRow = async (): Promise<{
@@ -309,6 +399,7 @@ const inspectTtsRow = async (): Promise<{
   ciphertextOnly: boolean;
   ciphertextHex: string | null;
   hasPlaintextField: boolean;
+  ciphertextAttributePresent: boolean;
 }> => {
   const result = await ddbDoc().send(
     new GetCommand({
@@ -318,7 +409,13 @@ const inspectTtsRow = async (): Promise<{
     }),
   );
   if (!result.Item) {
-    return { exists: false, ciphertextOnly: false, ciphertextHex: null, hasPlaintextField: false };
+    return {
+      exists: false,
+      ciphertextOnly: false,
+      ciphertextHex: null,
+      hasPlaintextField: false,
+      ciphertextAttributePresent: false,
+    };
   }
   const item = result.Item as Record<string, unknown>;
   const ciphertext = item.encrypted_api_key;
@@ -332,6 +429,7 @@ const inspectTtsRow = async (): Promise<{
     ciphertextHex:
       ciphertext instanceof Uint8Array ? Buffer.from(ciphertext).toString('hex') : null,
     hasPlaintextField: 'api_key' in item || 'apiKey' in item,
+    ciphertextAttributePresent: 'encrypted_api_key' in item,
   };
 };
 
@@ -374,11 +472,18 @@ test.describe.serial('live BYOK journey', () => {
   });
 
   test.afterAll(async () => {
+    // HARD GATE: a failed preflight means zero mutations. The pins were never
+    // verified, so nothing can prove whose resources teardown would touch.
+    if (!teardownIsAllowed(preflightDone)) {
+      return;
+    }
     // Every cleanup step is attempted independently; one failure never blocks
-    // the rest. Deletes are conditional on the run-start watermark so nothing
-    // whose ownership cannot be proved is ever removed — conditional failures
-    // are reported as ownership-unproven, not retried. Reports are sanitized
-    // categories and counts only.
+    // the rest. Ownership is proven by ciphertext correlation — a row is only
+    // deleted when its ciphertext exactly matches the fingerprint read back
+    // after this run's own final write. Foreign modification after that write
+    // changes the ciphertext: ambiguous state is left untouched, counted as
+    // ownership-unproven, never retried. Time watermarks are never ownership
+    // evidence. Reports are sanitized categories and counts only.
     const doc = ddbDoc();
     const runStart = state.runStartedAt;
     const attempt = async (fn: () => Promise<unknown>): Promise<void> => {
@@ -393,38 +498,87 @@ test.describe.serial('live BYOK journey', () => {
       }
     };
 
+    // Credential rows: the suite's own final write for 'openai' is a DELETE
+    // inside the journey, so no fingerprint survives for it — the row should
+    // already be gone. 'anthropic' still holds this run's synthetic-key write:
+    // verify ciphertext correlation before deleting; mismatch means a foreign
+    // write raced us — leave it untouched.
     for (const provider of state.createdCredentialProviders) {
+      const fingerprint = provider === 'anthropic' ? state.finalLlmCiphertextHex : null;
+      let owned = false;
+      try {
+        const current = await inspectCredentialRow(provider);
+        owned =
+          fingerprint !== null && ciphertextMatchesRunWrite(current.ciphertextHex, fingerprint);
+      } catch {
+        owned = false;
+      }
+      if (!owned) {
+        if (provider !== 'openai') {
+          cleanupOutcome.attempted += 1;
+          cleanupOutcome.failed['ownership-unproven'] += 1;
+          cleanupOutcome.skippedUnproven += 1;
+        }
+        continue;
+      }
       await attempt(() =>
         doc.send(
           new DeleteCommand({
             TableName: state.env.LLM_CREDENTIALS_TABLE_NAME,
             Key: { user_id: state.userSub, provider },
-            ConditionExpression: 'created_at >= :runStart',
-            ExpressionAttributeValues: { ':runStart': runStart },
+            // ATOMIC ownership check: the row is deleted only if its ciphertext
+            // is byte-identical to this run's own write product. A foreign
+            // write racing in after verification fails the condition inside
+            // DynamoDB — no window, no watermark.
+            ConditionExpression: 'encrypted_api_key = :fp',
+            ExpressionAttributeValues: {
+              ':fp': new Uint8Array(Buffer.from(fingerprint ?? '', 'hex')),
+            },
           }),
         ),
       );
     }
     if (state.ttsRowCreated) {
-      await attempt(() =>
-        doc.send(
-          new DeleteCommand({
-            TableName: state.env.TTS_SETTINGS_TABLE_NAME,
-            Key: { user_id: state.userSub },
-            ConditionExpression: 'created_at >= :runStart',
-            ExpressionAttributeValues: { ':runStart': runStart },
-          }),
-        ),
-      );
+      // End-state correlation: the journey removed the TTS key through the
+      // API, so the run-owned end state is an existing row with provider
+      // openai and NO ciphertext. Combined with the atomic condition below,
+      // foreign interference leaves the row untouched.
+      let ttsOwned = false;
+      try {
+        const current = await inspectTtsRow();
+        ttsOwned =
+          current.exists && !current.ciphertextAttributePresent && current.ciphertextHex === null;
+      } catch {
+        ttsOwned = false;
+      }
+      if (!ttsOwned) {
+        cleanupOutcome.attempted += 1;
+        cleanupOutcome.failed['ownership-unproven'] += 1;
+        cleanupOutcome.skippedUnproven += 1;
+      } else {
+        await attempt(() =>
+          doc.send(
+            new DeleteCommand({
+              TableName: state.env.TTS_SETTINGS_TABLE_NAME,
+              Key: { user_id: state.userSub },
+              // ATOMIC guard: the journey's final TTS state is key-removed.
+              // If a foreign writer re-added key material, the condition fails
+              // inside DynamoDB and the row is left untouched.
+              ConditionExpression: 'attribute_not_exists(encrypted_api_key)',
+            }),
+          ),
+        );
+      }
     }
     for (const threadId of state.confirmedThreadIds) {
+      // Thread ownership evidence: clean-slate preflight + exact id captured
+      // from this run's own save traffic + exclusivity attestation. No time
+      // watermark is claimed as proof.
       await attempt(() =>
         doc.send(
           new DeleteCommand({
             TableName: state.env.CHAT_THREADS_TABLE_NAME,
             Key: { UserId: state.userSub, ThreadId: threadId },
-            ConditionExpression: 'createdAt >= :runStart',
-            ExpressionAttributeValues: { ':runStart': runStart },
           }),
         ),
       );
@@ -442,9 +596,12 @@ test.describe.serial('live BYOK journey', () => {
             ConsistentRead: true,
           }),
         );
+        // The partition key embeds this run's exact thread id — every item
+        // inside it belongs to the owned thread. Delete all of them; partial
+        // deletion would strand run artifacts.
         for (const item of messages.Items ?? []) {
           const timestamp = (item as Record<string, unknown>).Timestamp;
-          if (isRunOwnedTimestamp(timestamp, runStart)) {
+          if (typeof timestamp === 'number') {
             await attempt(() =>
               doc.send(
                 new DeleteCommand({
@@ -461,28 +618,29 @@ test.describe.serial('live BYOK journey', () => {
     }
     const dictionaryOwner = state.env.TEST_EMAIL ?? state.userSub;
     for (const sentenceId of state.dictionarySentenceIds) {
+      // Ownership evidence: clean-slate preflight + unique per-run
+      // idempotency keys embedded in the exact sort id + response creation
+      // proof. No time watermark is claimed as proof.
       await attempt(() =>
         doc.send(
           new DeleteCommand({
             TableName: state.env.MY_DICTIONARIES_TABLE_NAME,
             Key: { user_id: dictionaryOwner, sentence_id: sentenceId },
-            ConditionExpression: 'created_at >= :runStart',
-            ExpressionAttributeValues: { ':runStart': runStart },
           }),
         ),
       );
     }
-    if (!state.profilePreExisted) {
-      // The app auto-created this profile during the run; the account is
-      // exclusive and the key is user-scoped, so exact-key deletion is safe.
-      await attempt(() =>
-        doc.send(
-          new DeleteCommand({
-            TableName: state.env.PROFILES_TABLE_NAME,
-            Key: { user_id: state.userSub },
-          }),
-        ),
-      );
+    // Profile: never deleted. The provisioned fixture requirement means the
+    // profile always pre-existed; the reversible edit is restored. planProfileCleanup
+    // encodes the fail-closed rule and is regression-tested offline.
+    if (planProfileCleanup(state.profilePreExisted, preflightDone) === 'restore-only') {
+      const restoreBody: Record<string, unknown> = { user_id: state.userSub };
+      if (state.profileOriginalNativeLanguage !== null) {
+        restoreBody.native_language = state.profileOriginalNativeLanguage;
+      }
+      await attempt(async () => {
+        await apiFetch('/profiles/update', { method: 'PUT', body: restoreBody });
+      });
     }
     const s3 = new S3Client({ region: state.env.AWS_REGION });
     for (const key of state.audioKeys) {
@@ -495,7 +653,12 @@ test.describe.serial('live BYOK journey', () => {
     // categories, SHA, environment label only. Verify safety before writing.
     let gitSha = 'unknown';
     try {
-      gitSha = execSync('git rev-parse HEAD', { encoding: 'utf8' }).trim();
+      // execSync inherits the runner environment by default — which carries
+      // the live keys. Pass an explicit sanitized environment.
+      gitSha = execSync('git rev-parse HEAD', {
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' },
+      }).trim();
     } catch {
       // not a git checkout — label stays unknown
     }
@@ -522,16 +685,13 @@ test.describe.serial('live BYOK journey', () => {
     const llmKey = state.env.E2E_LLM_OPENAI_KEY;
     const ttsKey = state.env.E2E_TTS_OPENAI_KEY;
 
-    // --- Passive secret scanning: Boolean flags only, responses awaited. ---
-    let ordinaryLeak = false;
+    // --- Passive secret scanning into the central tracker: Boolean only,
+    // every scan awaited, and dropped scans counted as failures. ---
     const scanPromises: Promise<void>[] = [];
-    const scanText = (text: string) => {
-      if (scanForSecrets(text, keys())) ordinaryLeak = true;
-    };
     context.on('request', (request) => {
       if (isCredentialWriteExchange(request.method(), urlPath(request.url()))) return;
       const postData = request.postData();
-      if (postData) scanText(postData);
+      if (postData) trackScan(scanTracker, postData, keys());
       if (/\/api\/chat-history\//.test(request.url()) && postData) {
         try {
           const parsed = JSON.parse(postData) as Record<string, unknown>;
@@ -549,19 +709,34 @@ test.describe.serial('live BYOK journey', () => {
     context.on('response', (response) => {
       const path = urlPath(response.url());
       if (/\/api\/chat-history\//.test(path) && response.status() < 300) {
-        for (const threadId of state.pendingThreadIds.keys()) {
-          if (!state.confirmedThreadIds.includes(threadId)) {
-            state.confirmedThreadIds.push(threadId);
+        // Correlate exact writes and responses: only the thread id embedded in
+        // THIS response's request is confirmed — never every pending id.
+        const request = response.request();
+        const postData = request.postData();
+        if (postData) {
+          try {
+            const parsed = JSON.parse(postData) as Record<string, unknown>;
+            const threadId = parsed.threadId ?? parsed.ThreadId;
+            if (typeof threadId === 'string' && state.pendingThreadIds.has(threadId)) {
+              state.pendingThreadIds.delete(threadId);
+              if (!state.confirmedThreadIds.includes(threadId)) {
+                state.confirmedThreadIds.push(threadId);
+              }
+            }
+          } catch {
+            // non-JSON body: no correlation possible
           }
         }
-        state.pendingThreadIds.clear();
       }
       if (isCredentialWriteExchange(response.request().method(), path)) return;
       scanPromises.push(
         response
           .text()
-          .then(scanText)
-          .catch(() => undefined),
+          .then((text) => trackScan(scanTracker, text, keys()))
+          .catch(() => {
+            // A dropped scan is unverified traffic — counted, never ignored.
+            scanTracker.failedCount += 1;
+          }),
       );
     });
 
@@ -607,11 +782,11 @@ test.describe.serial('live BYOK journey', () => {
     // plaintext fields, no plaintext key material in the serialized row.
     const llmRow = await inspectCredentialRow('openai');
     expect(llmRow.ciphertextOnly).toBe(true);
+    expect(llmRow.hasPlaintextField).toBe(false);
     const ttsRow = await inspectTtsRow();
     expect(ttsRow.exists).toBe(true);
     expect(ttsRow.ciphertextOnly).toBe(true);
     expect(ttsRow.hasPlaintextField).toBe(false);
-    const llmCiphertextBefore = llmRow.ciphertextHex;
     const ttsCiphertextBefore = ttsRow.ciphertextHex;
 
     // Synthetic second slot: same-provider independence coverage at rest.
@@ -624,36 +799,48 @@ test.describe.serial('live BYOK journey', () => {
     state.counts.credentialWrites += 1;
     const synthRow = await inspectCredentialRow('anthropic');
     expect(synthRow.ciphertextOnly).toBe(true);
+    expect(synthRow.hasPlaintextField).toBe(false);
+    // Ownership fingerprint: the exact ciphertext this run's write produced.
+    state.finalLlmCiphertextHex = synthRow.ciphertextHex;
 
     // ---- Step 2: reload, verify metadata, select OpenAI, run inference. ----
     await page.goto('/settings');
     await waitForPageLoad(page);
     await expect(page.getByTestId('settings-page')).toBeVisible({ timeout: 30000 });
-    // Configured badge visible; inputs empty (Boolean check); screenshots
-    // gated on the surface scan at both widths.
-    await expect(page.getByText('API key saved').first()).toBeVisible({ timeout: 15000 });
+    // Exact credential-control state: the configured badge uses exact text
+    // scoped to the OpenAI card ('Key saved' can never match 'No key saved'),
+    // and BOTH credential inputs are empty.
+    await expect(
+      page.getByTestId('llm-card-openai').getByText('Key saved', { exact: true }),
+    ).toBeVisible({ timeout: 15000 });
     await expectInputEmpty(page, 'llm-key-input-openai');
+    await expectInputEmpty(page, 'tts-api-key-input');
     await captureSafely(page, 'configured-desktop');
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.getByTestId('settings-page')).toBeVisible();
     await captureSafely(page, 'configured-narrow');
     await page.setViewportSize({ width: 1280, height: 800 });
 
-    // Ciphertext retention across a non-secret TTS preference edit: voice
-    // change without resubmitting the key must not rotate or drop ciphertext.
+    // Ciphertext retention across a REAL non-secret TTS preference edit: the
+    // API parameter is voiceId (verified in the settings schema); the new
+    // selection must actually persist, and ciphertext must not rotate or drop.
     const voiceEdit = await apiFetch('/tts/settings', {
       method: 'POST',
-      body: { provider: 'openai', voice: 'echo' },
+      body: { provider: 'openai', voiceId: 'ash' },
     });
     expect(voiceEdit.status).toBe(200);
+    const settingsAfterVoiceEdit = await apiFetch('/tts/settings');
+    expect((settingsAfterVoiceEdit.body as Record<string, unknown>)?.voiceId).toBe('ash');
     const ttsRowAfterEdit = await inspectTtsRow();
     expect(ttsRowAfterEdit.ciphertextHex === ttsCiphertextBefore).toBe(true);
     // Restore default voice for deterministic cache keys downstream.
     const voiceRestore = await apiFetch('/tts/settings', {
       method: 'POST',
-      body: { provider: 'openai', voice: 'alloy' },
+      body: { provider: 'openai', voiceId: 'alloy' },
     });
     expect(voiceRestore.status).toBe(200);
+    const settingsAfterVoiceRestore = await apiFetch('/tts/settings');
+    expect((settingsAfterVoiceRestore.body as Record<string, unknown>)?.voiceId).toBe('alloy');
 
     // Real uncached TTS generation — fresh vocabulary id, creation proven by
     // an uncached response before the audio key is tracked for cleanup.
@@ -671,25 +858,56 @@ test.describe.serial('live BYOK journey', () => {
       .substring(0, 16);
     state.audioKeys.push(`tts/${state.userSub}/${vocabularyId}/${settingsHash}`);
     state.counts.ttsGenerations += 1;
-    // Playback proof: the generated object is retrievable audio.
+    // Playback proof: decode the audio bytes twice — deterministic magic-byte
+    // pre-filter in the runner, then REAL decoding through the browser's
+    // decodeAudioData. Nonempty bytes alone prove nothing.
     const audioUrl = (generate.body as Record<string, unknown>)?.audioUrl;
-    if (typeof audioUrl === 'string' && audioUrl.startsWith('https://')) {
-      const audioResponse = await fetch(audioUrl);
-      expect(audioResponse.status).toBe(200);
-      const audioBytes = await audioResponse.arrayBuffer();
-      expect(audioBytes.byteLength > 0).toBe(true);
-    } else {
+    if (typeof audioUrl !== 'string' || !audioUrl.startsWith('https://')) {
       throw new Error('generate response carried no playable audio URL');
     }
+    const audioResponse = await fetch(audioUrl);
+    expect(audioResponse.status).toBe(200);
+    const audioBytes = new Uint8Array(await audioResponse.arrayBuffer());
+    expect(hasAudioMagicBytes(audioBytes)).toBe(true);
+    await page.goto('/');
+    const decodedDuration = await page.evaluate(async (url: string) => {
+      const response = await fetch(url);
+      const buffer = await response.arrayBuffer();
+      const ctx = new AudioContext();
+      try {
+        const decoded = await ctx.decodeAudioData(buffer);
+        return decoded.duration;
+      } finally {
+        void ctx.close();
+      }
+    }, audioUrl);
+    expect(decodedDuration > 0).toBe(true);
 
-    // Real chat completion through the UI: select the valid OpenAI model
-    // first (fresh profiles default to Google, and an unselected default can
-    // pass without ever exercising the OpenAI credential).
+    // Persist the supported OpenAI default pair through the real Settings
+    // flow — dictionary analysis uses the PERSISTED default, so selecting in
+    // the chat picker alone would leave analysis on the Google default.
+    await page.goto('/settings');
+    await waitForPageLoad(page);
+    await page.getByTestId('llm-default-model-select').click();
+    await captureSafely(page, 'model-picker-desktop');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByTestId('llm-default-model-select').click();
+    await captureSafely(page, 'model-picker-narrow');
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.getByTestId('llm-default-model-select').click();
+    await page.getByRole('option', { name: `OpenAI — ${VALID_OPENAI_MODEL}`, exact: true }).click();
+    await page.getByTestId('llm-default-save').click();
+    // Reload and verify persistence before relying on it downstream.
+    await page.goto('/settings');
+    await waitForPageLoad(page);
+    await expect(page.getByTestId('llm-default-model-select')).toContainText(VALID_OPENAI_MODEL, {
+      timeout: 15000,
+    });
+
+    // Real chat completion through the UI with the persisted default.
     await page.goto('/chat');
     await waitForPageLoad(page);
-    await page.getByTestId('chat-model-select').click();
-    await captureSafely(page, 'model-picker-desktop');
-    await page.locator('.q-item').filter({ hasText: VALID_OPENAI_MODEL }).first().click();
     await page.getByTestId('llm-chat-input').fill('Reply with the single word: ready');
     await page.getByTestId('llm-chat-send').click();
     // Assistant-only reply: the user echo must not satisfy this assertion.
@@ -717,20 +935,25 @@ test.describe.serial('live BYOK journey', () => {
 
     await page.goto('/my-dictionaries');
     await waitForPageLoad(page);
-    await expect(page.getByText('猫が好きです。')).toBeVisible({ timeout: 30000 });
-    await page.getByRole('button', { name: 'Ask AI' }).first().click();
-    // Completed analysis stream for the exact entry: the analysis container
-    // must gain non-trivial streamed content after the click — pre-existing
-    // page text cannot satisfy this because it is scoped to the analysis
-    // region rendered only by the SSE stream.
-    const analysisRegion = page.locator('.analysis-content, .ai-analysis, [class*="analysis"]');
-    await expect(analysisRegion.first()).toBeVisible({ timeout: 60000 });
-    const analysisText = await analysisRegion.first().innerText();
+    // Select the EXACT entry: scope the Ask AI click to the card containing
+    // this run's sentence — the first button on the page proves nothing.
+    const entryCard = page.locator('.q-card').filter({ hasText: '猫が好きです。' });
+    await expect(entryCard).toBeVisible({ timeout: 30000 });
+    await entryCard.getByRole('button', { name: 'Ask AI' }).click();
+    // Terminal-frame proof: the dialog must show THIS entry's sentence, and
+    // the provider-info footer renders only when the SSE stream has completed
+    // (!analyzing && analysisResult) — streamed partial text cannot satisfy it.
+    await expect(page.locator('.sentence-text')).toContainText('猫が好きです。', {
+      timeout: 15000,
+    });
+    await expect(page.locator('.provider-info')).toBeVisible({ timeout: 90000 });
+    await expect(page.locator('.provider-info')).toContainText('openai');
+    const analysisText = await page.locator('.analysis-content .analysis-text').innerText();
     expect(analysisText.trim().length > 20).toBe(true);
     state.counts.inferenceCalls += 1;
 
     await Promise.all(scanPromises);
-    expect(ordinaryLeak).toBe(false);
+    expect(scanTrackerIsClean(scanTracker)).toBe(true);
 
     // ---- Step 3: invalid replacement, independence, removal semantics. ----
     const invalidPut = await apiFetch('/credentials/llm/openai', {
@@ -739,6 +962,32 @@ test.describe.serial('live BYOK journey', () => {
     });
     expect(invalidPut.status).toBe(200);
     state.counts.credentialWrites += 1;
+
+    // Replacement-state capture: the credential is configured (the write
+    // succeeded) but the key is invalid — settings at both widths.
+    await page.goto('/settings');
+    await waitForPageLoad(page);
+    await expect(
+      page.getByTestId('llm-card-openai').getByText('Key saved', { exact: true }),
+    ).toBeVisible({ timeout: 15000 });
+    await captureSafely(page, 'replacement-desktop');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await captureSafely(page, 'replacement-narrow');
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // Error-state capture: a UI chat attempt with the invalid key surfaces
+    // error feedback — captured at both widths after it is visible.
+    await page.goto('/chat');
+    await waitForPageLoad(page);
+    await page.getByTestId('llm-chat-input').fill('hi');
+    await page.getByTestId('llm-chat-send').click();
+    await expect(page.locator('.chat-container')).toContainText(/error|failed|try again/i, {
+      timeout: 60000,
+    });
+    await captureSafely(page, 'error-desktop');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await captureSafely(page, 'error-narrow');
+    await page.setViewportSize({ width: 1280, height: 800 });
 
     // Provider rejection is distinguishable from validation failure: the
     // invalid key reaches OpenAI and fails upstream (502), while a registry-
@@ -792,7 +1041,10 @@ test.describe.serial('live BYOK journey', () => {
       method: 'POST',
       body: { text: 'とり', vocabularyId: ttsInvalidVocab },
     });
-    expect(failedTts.status).toBeGreaterThanOrEqual(500);
+    // Exact provider-failure outcome: 500 with the tts_generation_failed code —
+    // any other 5xx would be an infrastructure failure, not key rejection.
+    expect(failedTts.status).toBe(500);
+    expect(JSON.stringify(failedTts.body ?? {}).includes('tts_generation_failed')).toBe(true);
     const llmWhileTtsInvalid = await apiFetch('/llm-chat', {
       method: 'POST',
       body: {
@@ -803,12 +1055,22 @@ test.describe.serial('live BYOK journey', () => {
     });
     expect(llmWhileTtsInvalid.status).toBe(200);
     state.counts.inferenceCalls += 1;
-    // Restore the valid TTS key before removal semantics.
+    // Restore the valid TTS key — and PROVE restoration with a fresh
+    // uncached generation, not just a 200 on the write.
     const restoreTts = await apiFetch('/tts/settings', {
       method: 'POST',
       body: { provider: 'openai', apiKey: ttsKey },
     });
     expect(restoreTts.status).toBe(200);
+    const restoredVocab = `e2e-byok-restored-${Date.now().toString(36)}`;
+    const restoredGen = await apiFetch('/tts/generate', {
+      method: 'POST',
+      body: { text: 'ねずみ', vocabularyId: restoredVocab },
+    });
+    expect([200, 201]).toContain(restoredGen.status);
+    expect(audioCreationProved(restoredGen.body)).toBe(true);
+    state.audioKeys.push(`tts/${state.userSub}/${restoredVocab}/${settingsHash}`);
+    state.counts.ttsGenerations += 1;
 
     // Remove the TTS key: LLM still works; new generation is refused with the
     // exact missing-key outcome; retained audio is served through the audio
@@ -834,7 +1096,10 @@ test.describe.serial('live BYOK journey', () => {
     expect(ttsRowAfterRemoval.ciphertextHex === null).toBe(true);
 
     // A REAL non-secret profile edit (the app writes profiles on ordinary
-    // use) must not resurrect any key material.
+    // use) must not resurrect any key material. Baseline is taken IMMEDIATELY
+    // before the edit: re-encrypting the same plaintext rotates ciphertext,
+    // so comparing against pre-rotation ciphertext would be meaningless.
+    const credBaselineBeforeProfileEdit = await inspectCredentialRow('openai');
     const profilePut = await apiFetch('/profiles/update', {
       method: 'PUT',
       body: { user_id: state.userSub, native_language: 'en' },
@@ -843,7 +1108,9 @@ test.describe.serial('live BYOK journey', () => {
     const ttsAfterProfileEdit = await apiFetch('/tts/settings');
     expect((ttsAfterProfileEdit.body as Record<string, unknown>)?.hasApiKey).toBe(false);
     const credRowAfterProfileEdit = await inspectCredentialRow('openai');
-    expect(credRowAfterProfileEdit.ciphertextHex === llmCiphertextBefore).toBe(true);
+    expect(
+      credRowAfterProfileEdit.ciphertextHex === credBaselineBeforeProfileEdit.ciphertextHex,
+    ).toBe(true);
 
     // Remove the LLM credential; the saved default pair stays visible as
     // unavailable rather than being rewritten.
@@ -856,16 +1123,20 @@ test.describe.serial('live BYOK journey', () => {
     await waitForPageLoad(page);
     await expect(page.getByText('No API key saved for OpenAI')).toBeVisible({ timeout: 30000 });
     await expectInputEmpty(page, 'llm-key-input-openai');
-    // The persisted default pair remains visible-but-unavailable: the settings
-    // page still shows the OpenAI section (not rewritten to another provider).
+    // The persisted default pair remains visible-but-unavailable: the default
+    // selector still shows the OpenAI model (the pair is not rewritten to
+    // another provider), while the credential is gone.
     await expect(page.getByTestId('settings-page')).toContainText('OpenAI');
+    await expect(page.getByTestId('llm-default-model-select')).toContainText(VALID_OPENAI_MODEL, {
+      timeout: 15000,
+    });
     await captureSafely(page, 'after-removal-desktop');
     await page.setViewportSize({ width: 390, height: 844 });
     await captureSafely(page, 'after-removal-narrow');
     await page.setViewportSize({ width: 1280, height: 800 });
 
     await Promise.all(scanPromises);
-    expect(ordinaryLeak).toBe(false);
+    expect(scanTrackerIsClean(scanTracker)).toBe(true);
 
     // ---- Step 4: signed-out access is rejected with exact 401s. ----
     for (const path of ['/credentials/llm', '/tts/settings']) {
