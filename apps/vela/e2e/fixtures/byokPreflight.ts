@@ -199,10 +199,10 @@ export async function checkCleanSlots(
       new GetItemCommand({
         TableName: values.LLM_CREDENTIALS_TABLE_NAME ?? '',
         Key: {
-          userId: { S: userSub },
-          purpose_provider: { S: `llm#${provider}` },
+          user_id: { S: userSub },
+          provider: { S: provider },
         },
-        ProjectionExpression: 'userId',
+        ProjectionExpression: 'user_id',
       }),
     );
     if (result.Item) {
@@ -212,8 +212,8 @@ export async function checkCleanSlots(
   const tts = await ddb.send(
     new GetItemCommand({
       TableName: values.TTS_SETTINGS_TABLE_NAME ?? '',
-      Key: { userId: { S: userSub } },
-      ProjectionExpression: 'userId',
+      Key: { user_id: { S: userSub } },
+      ProjectionExpression: 'user_id',
     }),
   );
   if (tts.Item) {
