@@ -23,7 +23,8 @@
     "dev": "quasar dev",
     "dev:extension-test": "bun run dev",
     "build": "quasar build",
-    "postinstall": "quasar prepare"
+    "postinstall": "quasar prepare",
+    "test:e2e:byok": "playwright test --config playwright.byok.config.ts"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.1178.0",
@@ -43,6 +44,8 @@
   },
   "devDependencies": {
     "@aws-sdk/client-cognito-identity-provider": "^3.1178.0",
+    "@aws-sdk/client-s3": "^3.1178.0",
+    "@aws-sdk/client-sts": "^3.1178.0",
     "@playwright/test": "^1.65.1",
     "@quasar/app-vite": "^3.10.4",
     "@quasar/vite-plugin": "^2.0.2",

@@ -1,0 +1,223 @@
+/**
+ * Live BYOK preflight: deterministic, secret-free validation of the
+ * environment and AWS resources the live suite is about to touch.
+ *
+ * Importable without Playwright so the failure modes can be verified locally
+ * with no AWS access. Preflight failures must name missing variables and
+ * resource mismatches only — never values, credentials, or row content.
+ */
+import { DynamoDBClient, DescribeTableCommand, GetItemCommand } from '@aws-sdk/client-dynamodb';
+import { S3Client, HeadBucketCommand } from '@aws-sdk/client-s3';
+import { STSClient, GetCallerIdentityCommand } from '@aws-sdk/client-sts';
+
+export const BYOK_AUTH_ENV = [
+  'TEST_EMAIL',
+  'TEST_PASSWORD',
+  'VITE_COGNITO_USER_POOL_ID',
+  'VITE_COGNITO_TEST_CLIENT_ID',
+  'VITE_AWS_REGION',
+] as const;
+
+export const BYOK_KEY_ENV = ['E2E_LLM_OPENAI_KEY', 'E2E_TTS_OPENAI_KEY'] as const;
+
+export const BYOK_RESOURCE_ENV = [
+  'AWS_REGION',
+  'LLM_CREDENTIALS_TABLE_NAME',
+  'CREDENTIALS_KMS_KEY_ARN',
+  'PROFILES_TABLE_NAME',
+  'TTS_SETTINGS_TABLE_NAME',
+  'TTS_AUDIO_BUCKET_NAME',
+  'DYNAMODB_TABLE_NAME',
+  'MY_DICTIONARIES_TABLE_NAME',
+  'CHAT_THREADS_TABLE_NAME',
+] as const;
+
+export const BYOK_REQUIRED_ENV = [...BYOK_AUTH_ENV, ...BYOK_KEY_ENV, ...BYOK_RESOURCE_ENV] as const;
+
+export interface PreflightEnv {
+  values: Record<string, string>;
+  missing: string[];
+}
+
+/**
+ * Pure env validation: returns variable *names* only. Never include values in
+ * the result so failures can be printed safely.
+ */
+export function collectRequiredEnv(
+  env: Record<string, string | undefined> = process.env,
+): PreflightEnv {
+  const values: Record<string, string> = {};
+  const missing: string[] = [];
+  for (const name of BYOK_REQUIRED_ENV) {
+    const value = env[name];
+    if (typeof value === 'string' && value.trim().length > 0) {
+      values[name] = value;
+    } else {
+      missing.push(name);
+    }
+  }
+  return { values, missing };
+}
+
+export interface DisposableAccountResult {
+  ok: boolean;
+  problems: string[];
+}
+
+/**
+ * The live suite writes and deletes real rows for the signed-in account, so
+ * the operator must explicitly attest that TEST_EMAIL is a dedicated
+ * disposable test account. The attestation is the email itself repeated in a
+ * second variable, which cannot happen by accident.
+ */
+export function checkDisposableAccountAttestation(
+  env: Record<string, string | undefined> = process.env,
+): DisposableAccountResult {
+  const problems: string[] = [];
+  const email = env.TEST_EMAIL;
+  const attestation = env.E2E_BYOK_DISPOSABLE_ACCOUNT;
+  if (!attestation) {
+    problems.push(
+      'E2E_BYOK_DISPOSABLE_ACCOUNT must be set to the same value as TEST_EMAIL, attesting the account is a dedicated disposable test account',
+    );
+  } else if (email && attestation !== email) {
+    problems.push('E2E_BYOK_DISPOSABLE_ACCOUNT does not match TEST_EMAIL');
+  }
+  if (email && !/e2e|test|\+/.test(email)) {
+    problems.push(
+      'TEST_EMAIL does not look like a disposable test address (expected e2e/test/+ in the local part)',
+    );
+  }
+  return { ok: problems.length === 0, problems };
+}
+
+/** The two OpenAI keys must be distinct, or purpose independence is untestable. */
+export function checkDistinctKeys(env: Record<string, string | undefined> = process.env): string[] {
+  const problems: string[] = [];
+  const llm = env.E2E_LLM_OPENAI_KEY;
+  const tts = env.E2E_TTS_OPENAI_KEY;
+  if (llm && tts && llm === tts) {
+    problems.push('E2E_LLM_OPENAI_KEY and E2E_TTS_OPENAI_KEY must be distinct keys');
+  }
+  return problems;
+}
+
+export function checkRegionAgreement(values: Record<string, string>): string[] {
+  const problems: string[] = [];
+  if (values.AWS_REGION && values.VITE_AWS_REGION && values.AWS_REGION !== values.VITE_AWS_REGION) {
+    problems.push('AWS_REGION and VITE_AWS_REGION disagree');
+  }
+  const kmsArn = values.CREDENTIALS_KMS_KEY_ARN;
+  if (kmsArn && values.AWS_REGION) {
+    const arnRegion = kmsArn.split(':')[3];
+    if (arnRegion && arnRegion !== values.AWS_REGION) {
+      problems.push('CREDENTIALS_KMS_KEY_ARN region does not match AWS_REGION');
+    }
+  }
+  return problems;
+}
+
+export interface ResourceCheckResult {
+  ok: boolean;
+  problems: string[];
+  account: string | null;
+}
+
+/**
+ * Live AWS preflight: identity, region, resource existence. Boolean/existence
+ * checks only — no row content is read here beyond credential-slot presence,
+ * and nothing secret is ever returned or logged.
+ */
+export async function checkAwsResources(
+  values: Record<string, string>,
+): Promise<ResourceCheckResult> {
+  const problems: string[] = [];
+  const region = values.AWS_REGION ?? '';
+  let account: string | null = null;
+
+  try {
+    const sts = new STSClient({ region });
+    const identity = await sts.send(new GetCallerIdentityCommand({}));
+    account = identity.Account ?? null;
+    if (!account) {
+      problems.push('STS GetCallerIdentity returned no account');
+    }
+  } catch {
+    problems.push('STS GetCallerIdentity failed (no authorized SDK chain?)');
+    return { ok: false, problems, account };
+  }
+
+  const expectedAccount = process.env.E2E_BYOK_EXPECTED_ACCOUNT;
+  if (expectedAccount && account !== expectedAccount) {
+    problems.push('AWS account does not match E2E_BYOK_EXPECTED_ACCOUNT');
+  }
+
+  const ddb = new DynamoDBClient({ region });
+  const tables = [
+    values.LLM_CREDENTIALS_TABLE_NAME ?? '',
+    values.PROFILES_TABLE_NAME ?? '',
+    values.TTS_SETTINGS_TABLE_NAME ?? '',
+    values.DYNAMODB_TABLE_NAME ?? '',
+    values.MY_DICTIONARIES_TABLE_NAME ?? '',
+    values.CHAT_THREADS_TABLE_NAME ?? '',
+  ];
+  for (const table of new Set(tables)) {
+    try {
+      const description = await ddb.send(new DescribeTableCommand({ TableName: table }));
+      if (description.Table?.TableStatus !== 'ACTIVE') {
+        problems.push(`DynamoDB table not ACTIVE: ${table}`);
+      }
+    } catch {
+      problems.push(`DynamoDB table missing or unreadable: ${table}`);
+    }
+  }
+
+  try {
+    const s3 = new S3Client({ region });
+    await s3.send(new HeadBucketCommand({ Bucket: values.TTS_AUDIO_BUCKET_NAME ?? '' }));
+  } catch {
+    problems.push(`S3 bucket missing or unreadable: ${values.TTS_AUDIO_BUCKET_NAME}`);
+  }
+
+  return { ok: problems.length === 0, problems, account };
+}
+
+/**
+ * Credential-slot cleanliness: the suite only writes slots that are empty
+ * before the run, so pre-existing state can never be overwritten. Checks are
+ * presence-only booleans keyed by exact item keys.
+ */
+export async function checkCleanSlots(
+  values: Record<string, string>,
+  userSub: string,
+  providers: string[],
+): Promise<string[]> {
+  const problems: string[] = [];
+  const ddb = new DynamoDBClient({ region: values.AWS_REGION ?? '' });
+  for (const provider of providers) {
+    const result = await ddb.send(
+      new GetItemCommand({
+        TableName: values.LLM_CREDENTIALS_TABLE_NAME ?? '',
+        Key: {
+          userId: { S: userSub },
+          purpose_provider: { S: `llm#${provider}` },
+        },
+        ProjectionExpression: 'userId',
+      }),
+    );
+    if (result.Item) {
+      problems.push(`credential slot already occupied: purpose llm, provider ${provider}`);
+    }
+  }
+  const tts = await ddb.send(
+    new GetItemCommand({
+      TableName: values.TTS_SETTINGS_TABLE_NAME ?? '',
+      Key: { userId: { S: userSub } },
+      ProjectionExpression: 'userId',
+    }),
+  );
+  if (tts.Item) {
+    problems.push('TTS settings row already exists for the test account');
+  }
+  return problems;
+}
