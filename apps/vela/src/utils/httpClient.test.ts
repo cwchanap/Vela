@@ -198,6 +198,34 @@ describe('httpJsonAuth', () => {
     vi.unstubAllGlobals();
   });
 
+  it('requires HTTP 200 for credential mutations without changing other JSON requests', async () => {
+    mockFetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },
+    } as any);
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    for (const status of [201, 202, 203, 204, 205, 206, 207, 208, 226]) {
+      fetchMock.mockResolvedValueOnce({ ok: true, status, json: async () => ({ success: true }) });
+      await expect(
+        httpJsonAuth('/api/tts/settings', { method: 'POST' }, 'user-a', true),
+      ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+    }
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true }),
+    });
+    await expect(
+      httpJsonAuth('/api/tts/settings', { method: 'POST' }, 'user-a', true),
+    ).resolves.toEqual({ success: true });
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 202,
+      json: async () => ({ success: true }),
+    });
+    await expect(httpJsonAuth('/api/other')).resolves.toEqual({ success: true });
+  });
+
   it('distinguishes a timed-out dispatched credential mutation from a rejected validation and pre-dispatch auth failure', async () => {
     mockFetchAuthSession.mockResolvedValue({
       tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },

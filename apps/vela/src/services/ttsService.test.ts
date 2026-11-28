@@ -750,24 +750,46 @@ describe('ttsService', () => {
   });
 
   describe('saveTTSSettings', () => {
+    it.each(['save', 'remove'])(
+      'treats a matching 202 %s acknowledgement as an unknown outcome',
+      async (operation) => {
+        mockFetch.mockResolvedValueOnce(
+          new Response(JSON.stringify({ success: true }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+        const result =
+          operation === 'save'
+            ? saveTTSSettings('elevenlabs', 'synthetic-key')
+            : deleteTTSSettingsKey();
+        await expect(result).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+      },
+    );
+
     it('requires success true for both save and removal acknowledgements', async () => {
       for (const body of [null, {}, { success: false }, { success: 'true' }]) {
-        mockFetch.mockResolvedValueOnce({ ok: true, json: async () => body });
+        mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => body });
         await expect(
           saveTTSSettings('elevenlabs', 'submitted-key-sentinel'),
         ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
-        mockFetch.mockResolvedValueOnce({ ok: true, json: async () => body });
+        mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => body });
         await expect(deleteTTSSettingsKey()).rejects.toBeInstanceOf(
           CredentialMutationOutcomeUnknown,
         );
       }
-      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true }) });
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true }),
+      });
       await expect(deleteTTSSettingsKey()).resolves.toBeUndefined();
     });
 
     it('should save TTS settings successfully', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
@@ -795,6 +817,7 @@ describe('ttsService', () => {
     it('should save settings with null voice ID and model when not provided', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
@@ -816,6 +839,7 @@ describe('ttsService', () => {
     it('omits apiKey from the request body when no key is supplied', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
@@ -834,6 +858,7 @@ describe('ttsService', () => {
     it('omits a whitespace-only apiKey from the request body', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
@@ -847,6 +872,7 @@ describe('ttsService', () => {
     it('should not send userId in request body', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
@@ -886,6 +912,7 @@ describe('ttsService', () => {
     it('should use POST method', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
@@ -902,6 +929,7 @@ describe('ttsService', () => {
     it('should handle empty string voice ID and model as null', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 

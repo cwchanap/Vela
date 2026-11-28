@@ -170,6 +170,10 @@ async function fetchJsonWithTimeout<T>(
       throw createHttpError(msg, res.status);
     }
 
+    if (credentialMutation && res.status !== 200) {
+      throw new CredentialMutationOutcomeUnknown();
+    }
+
     return await Promise.race([readJsonResponse<T>(res), abortPromise]);
   } finally {
     if (timeoutId !== undefined) clearTimeout(timeoutId);
