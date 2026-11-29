@@ -169,7 +169,7 @@ describe('TtsSection', () => {
     },
   );
 
-  it('allows fresh blank-key retention without a generation token', async () => {
+  it('refuses blank-key retention until the generation fence is known', async () => {
     const userId = 'round4-fresh-no-generation';
     authStore.user = { id: userId, email: 'test@example.com', avatar_url: null, preferences: null };
     authStore.setSession({ user: authStore.user });
@@ -191,18 +191,15 @@ describe('TtsSection', () => {
     wrapper = mountComponent();
     await flushPromises();
     await wrapper.vm.saveSettingsHandler();
-    expect(saveTTSSettings).toHaveBeenCalledWith(
-      'elevenlabs',
-      undefined,
-      before.voiceId,
-      before.model,
-      userId,
-      undefined,
-      expect.any(Function),
+    expect(saveTTSSettings).not.toHaveBeenCalled();
+    expect(Notify.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: 'Check saved TTS key status, then click Save again.',
+      }),
     );
   });
 
-  it('retains the same-provider key from a fresh selection while fence status is unknown', async () => {
+  it('refuses TTS saves while the fence status is unknown', async () => {
     const userId = 'selection-only-retention';
     authStore.user = { id: userId, email: 'test@example.com', avatar_url: null, preferences: null };
     authStore.setSession({ user: authStore.user });
@@ -219,18 +216,10 @@ describe('TtsSection', () => {
     expect(wrapper.text()).toContain('Status unknown');
     wrapper.vm.ttsModel = 'eleven_multilingual_v2';
     await wrapper.vm.saveSettingsHandler();
-    expect(saveTTSSettings).toHaveBeenCalledWith(
-      'elevenlabs',
-      undefined,
-      selection.voiceId,
-      'eleven_multilingual_v2',
-      userId,
-      undefined,
-      expect.any(Function),
-    );
+    expect(saveTTSSettings).not.toHaveBeenCalled();
     wrapper.vm.ttsApiKeyInput = 'replacement';
     await wrapper.vm.saveSettingsHandler();
-    expect(saveTTSSettings).toHaveBeenCalledTimes(1);
+    expect(saveTTSSettings).not.toHaveBeenCalled();
     expect(wrapper.vm.ttsApiKeyInput).toBe('replacement');
   });
 
@@ -1151,7 +1140,7 @@ describe('TtsSection', () => {
         'ErXwobaYiN019PkySvjV',
         'eleven_multilingual_v2',
         'user-1',
-        undefined,
+        null,
         expect.any(Function),
       );
     });
@@ -1839,7 +1828,7 @@ describe('TtsSection', () => {
       },
     );
 
-    it('retains a same-provider TTS key without generation metadata', async () => {
+    it('retains a same-provider TTS key when the fence generation is known', async () => {
       authStore.user = {
         id: 'user-blank-metadata',
         email: 'test@example.com',
@@ -1854,6 +1843,7 @@ describe('TtsSection', () => {
           voiceId: 'ErXwobaYiN019PkySvjV',
           model: 'eleven_v4',
           hasApiKey: true,
+          revocationGeneration: null,
         }),
         isPending: ref(false),
         isError: ref(false),
@@ -1869,7 +1859,7 @@ describe('TtsSection', () => {
         expect.any(String),
         expect.any(String),
         'user-blank-metadata',
-        undefined,
+        null,
         expect.any(Function),
       );
     });
@@ -2439,7 +2429,7 @@ describe('TtsSection', () => {
           expect.any(String),
           'eleven_multilingual_v2',
           userId,
-          undefined,
+          null,
           expect.any(Function),
         );
         const remove = wrapper.vm.removeKeyHandler();

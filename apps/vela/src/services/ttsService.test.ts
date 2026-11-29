@@ -11,7 +11,7 @@ import {
 } from './ttsService';
 import type { TTSResponse, TTSSettings } from './ttsService';
 import type { Vocabulary } from '../types/database';
-import { CredentialMutationOutcomeUnknown } from '../utils/httpClient';
+import { CredentialMutationOutcomeUnknown, CredentialMutationRejected } from '../utils/httpClient';
 
 // Mock AWS Amplify auth
 vi.mock('aws-amplify/auth', () => ({
@@ -789,6 +789,38 @@ describe('ttsService', () => {
   });
 
   describe('saveTTSSettings', () => {
+    it.each([undefined, 'bogus' as never])(
+      'rejects a save without a valid revocation generation before any request',
+      async (expectedGeneration) => {
+        await expect(
+          saveTTSSettings(
+            'elevenlabs',
+            'synthetic-key',
+            undefined,
+            undefined,
+            undefined,
+            expectedGeneration,
+          ),
+        ).rejects.toBeInstanceOf(CredentialMutationRejected);
+        expect(mockFetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('serializes a numeric generation fence as its canonical string', async () => {
+      mockFetch.mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue({ success: true }),
+      });
+
+      await saveTTSSettings('elevenlabs', 'synthetic-key', undefined, undefined, undefined, 3);
+
+      const [, requestInit] = mockFetch.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(String(requestInit.body))).toMatchObject({
+        expectedGeneration: '3',
+      });
+    });
+
     it.each(['save', 'retention', 'remove'] as const)(
       'refuses redirects for TTS %s',
       async (operation) => {
@@ -802,7 +834,7 @@ describe('ttsService', () => {
                 undefined,
                 undefined,
                 undefined,
-                operation === 'save' ? null : undefined,
+                null,
               );
         const error = await result.catch((value) => value);
         expect(error).toBeInstanceOf(CredentialMutationOutcomeUnknown);
@@ -921,12 +953,20 @@ describe('ttsService', () => {
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('elevenlabs', undefined, 'voice-id-1', 'eleven_multilingual_v2');
+      await saveTTSSettings(
+        'elevenlabs',
+        undefined,
+        'voice-id-1',
+        'eleven_multilingual_v2',
+        undefined,
+        null,
+      );
 
       const [, requestInit] = mockFetch.mock.calls[0] as [string, RequestInit];
       const body = JSON.parse(String(requestInit.body)) as Record<string, unknown>;
       expect(body).toEqual({
         provider: 'elevenlabs',
+        expectedGeneration: null,
         voiceId: 'voice-id-1',
         model: 'eleven_multilingual_v2',
       });
@@ -940,7 +980,7 @@ describe('ttsService', () => {
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('elevenlabs', '   ', 'voice-id-1', 'eleven_v4');
+      await saveTTSSettings('elevenlabs', '   ', 'voice-id-1', 'eleven_v4', undefined, null);
 
       const [, requestInit] = mockFetch.mock.calls[0] as [string, RequestInit];
       const body = JSON.parse(String(requestInit.body)) as Record<string, unknown>;

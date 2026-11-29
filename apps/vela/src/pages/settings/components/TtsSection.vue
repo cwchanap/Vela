@@ -418,7 +418,7 @@ const saveSettingsHandler = async () => {
     ttsSettingsError.value ||
     ttsSettingsFetching?.value ||
     ttsSettingsStale?.value ||
-    (apiKey && !isRevocationGeneration(expectedGeneration)) ||
+    !isRevocationGeneration(expectedGeneration) ||
     (queryState &&
       (queryState.status !== 'success' ||
         queryState.isInvalidated ||
@@ -427,7 +427,7 @@ const saveSettingsHandler = async () => {
         queryState.data?.hasApiKey !== ttsSettingsData.value?.hasApiKey ||
         queryState.data?.model !== ttsSettingsData.value?.model ||
         queryState.data?.voiceId !== ttsSettingsData.value?.voiceId ||
-        (apiKey && queryState.data?.revocationGeneration !== expectedGeneration)))
+        queryState.data?.revocationGeneration !== expectedGeneration))
   ) {
     if (!queryState || queryState.fetchStatus === 'idle') {
       void queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
@@ -475,7 +475,7 @@ const saveSettingsHandler = async () => {
       submitted.voiceId || undefined,
       submitted.model || undefined,
       userId,
-      apiKey ? expectedGeneration : undefined,
+      expectedGeneration,
       () => sameSession() && isCurrent(),
     );
     if (credentialOperationHasConfirmedRemoval(opKey, operation) || (!apiKey && !isCurrent())) {
