@@ -181,7 +181,7 @@ describe('LlmProvidersSection', () => {
     expect(card!.text()).toContain('Key saved');
     expect(card!.find('[data-testid="llm-save-google"]').exists()).toBe(false);
     await card!.vm.removeKey();
-    expect(remove).toHaveBeenCalledWith('google', 'user-1');
+    expect(remove).toHaveBeenCalledWith('google', 'user-1', expect.any(Function));
     expect(update).not.toHaveBeenCalled();
   });
 

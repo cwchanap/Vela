@@ -39,8 +39,7 @@
         <q-badge v-else color="grey" outline>Key status unknown</q-badge>
       </div>
       <div v-if="uncertainKey" role="alert" class="text-warning">
-        The last credential change outcome is unknown and may still complete. Do not make further
-        changes on any device or reload this page; contact support.
+        The last change may still complete. Remove the saved key to fence an uncertain save.
       </div>
 
       <div class="row q-gutter-sm">
@@ -53,15 +52,17 @@
           @click="saveKey"
         />
         <q-btn
-          v-if="credentialState === 'saved'"
           color="negative"
           outline
           label="Remove key"
           :loading="removingKey"
-          :disable="!isAuthenticated || savingKey || uncertainKey"
+          :disable="!isAuthenticated || removingKey"
           :data-testid="`llm-remove-key-${provider}`"
           @click="removeKey"
         />
+      </div>
+      <div class="text-caption">
+        An uncertain removal may still erase a later save, even after retrying or reloading.
       </div>
 
       <template v-if="preferenceEditable">
@@ -111,6 +112,7 @@ import { Notify } from 'quasar';
 import { useQueryClient } from '@tanstack/vue-query';
 import {
   LLM_PROVIDER_REGISTRY,
+  isRevocationGeneration,
   llmKeys,
   type LlmEffort,
   type LlmModelInfo,
@@ -126,9 +128,11 @@ import {
   endCredentialOperation,
   llmCredentialOperationKey,
   markCredentialOperationUncertain,
+  isCurrentCredentialOperation,
 } from '@/utils/credentialOperations';
 import {
   CredentialMutationOutcomeUnknown,
+  CredentialMutationRejected,
   credentialMutationErrorMessage,
 } from '@/utils/httpClient';
 
@@ -136,6 +140,8 @@ const props = withDefaults(
   defineProps<{
     provider: LlmProvider;
     credentialState: 'unknown' | 'saved' | 'missing';
+    credentialGeneration?: unknown;
+    credentialMetadataReady?: boolean;
     preferenceEditable?: boolean;
   }>(),
   { preferenceEditable: true },
@@ -222,68 +228,148 @@ async function saveKey() {
     });
     return;
   }
-  const key = (draftKey.value ?? '').trim();
+  const draft = draftKey.value ?? '';
+  const key = draft.trim();
   if (!key) {
     Notify.create({ type: 'negative', message: 'Enter an API key before saving', position: 'top' });
     return;
   }
-  const opKey = llmCredentialOperationKey(userId, props.provider);
-  if (!beginCredentialOperation(opKey, 'save')) return;
+  const expectedGeneration = props.credentialGeneration;
+  if (!props.credentialMetadataReady || !isRevocationGeneration(expectedGeneration)) {
+    void queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
+    Notify.create({
+      type: 'negative',
+      message: 'Check saved key status, then click Save again.',
+      position: 'top',
+    });
+    return;
+  }
+  const provider = props.provider;
+  const sameProvider = () => props.provider === provider;
+  const opKey = llmCredentialOperationKey(userId, provider);
+  const operation = beginCredentialOperation(opKey, 'save');
+  if (!operation) return;
   const generation = authStore.sessionGeneration;
   let outcomeUnknown = false;
   try {
-    await llmClient.saveCredential(props.provider, key, userId);
     await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
+    if (
+      !isCurrentCredentialOperation(opKey, operation) ||
+      !sameSession(generation, userId) ||
+      !sameProvider()
+    )
+      return;
+    await llmClient.saveCredential(
+      provider,
+      key,
+      expectedGeneration,
+      userId,
+      () =>
+        sameProvider() &&
+        sameSession(generation, userId) &&
+        isCurrentCredentialOperation(opKey, operation),
+    );
+    if (!isCurrentCredentialOperation(opKey, operation)) return;
+    await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
+    if (!isCurrentCredentialOperation(opKey, operation)) return;
     await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
-    if (!sameSession(generation, userId)) return;
-    if ((draftKey.value ?? '').trim() === key) draftKey.value = '';
+    if (
+      !isCurrentCredentialOperation(opKey, operation) ||
+      !sameSession(generation, userId) ||
+      !sameProvider()
+    )
+      return;
+    if ((draftKey.value ?? '') === draft) draftKey.value = '';
     Notify.create({ type: 'positive', message: `${label.value} API key saved`, position: 'top' });
   } catch (error) {
+    if (!isCurrentCredentialOperation(opKey, operation)) return;
     if (error instanceof CredentialMutationOutcomeUnknown) {
       outcomeUnknown = true;
-      markCredentialOperationUncertain(opKey);
+      markCredentialOperationUncertain(opKey, operation);
+    }
+    if (
+      error instanceof CredentialMutationOutcomeUnknown ||
+      (error instanceof CredentialMutationRejected && error.status === 409)
+    ) {
       await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
+      if (!isCurrentCredentialOperation(opKey, operation)) return;
       await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
     }
-    if (!sameSession(generation, userId)) return;
+    if (
+      !isCurrentCredentialOperation(opKey, operation) ||
+      !sameSession(generation, userId) ||
+      !sameProvider()
+    )
+      return;
     Notify.create({
       type: 'negative',
       message: credentialMutationErrorMessage(error, `Failed to save ${label.value} API key`),
       position: 'top',
     });
   } finally {
-    if (!outcomeUnknown) endCredentialOperation(opKey);
+    if (!outcomeUnknown) endCredentialOperation(opKey, operation);
   }
 }
 
 async function removeKey() {
   const userId = currentUserId();
   if (!userId) return;
-  const opKey = llmCredentialOperationKey(userId, props.provider);
-  if (!beginCredentialOperation(opKey, 'remove')) return;
+  const provider = props.provider;
+  const sameProvider = () => props.provider === provider;
+  const opKey = llmCredentialOperationKey(userId, provider);
+  const operation = beginCredentialOperation(opKey, 'remove');
+  if (!operation) return;
   const generation = authStore.sessionGeneration;
   let outcomeUnknown = false;
   try {
-    await llmClient.removeCredential(props.provider, userId);
     await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
+    if (
+      !isCurrentCredentialOperation(opKey, operation) ||
+      !sameSession(generation, userId) ||
+      !sameProvider()
+    )
+      return;
+    await llmClient.removeCredential(
+      provider,
+      userId,
+      () =>
+        sameProvider() &&
+        sameSession(generation, userId) &&
+        isCurrentCredentialOperation(opKey, operation),
+    );
+    if (!isCurrentCredentialOperation(opKey, operation)) return;
+    await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
+    if (!isCurrentCredentialOperation(opKey, operation)) return;
     await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
-    if (!sameSession(generation, userId)) return;
+    if (
+      !isCurrentCredentialOperation(opKey, operation) ||
+      !sameSession(generation, userId) ||
+      !sameProvider()
+    )
+      return;
     Notify.create({ type: 'positive', message: `${label.value} API key removed`, position: 'top' });
   } catch (error) {
+    if (!isCurrentCredentialOperation(opKey, operation)) return;
     if (error instanceof CredentialMutationOutcomeUnknown) {
       outcomeUnknown = true;
-      markCredentialOperationUncertain(opKey);
+      markCredentialOperationUncertain(opKey, operation);
       await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
+      if (!isCurrentCredentialOperation(opKey, operation)) return;
       await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
     }
-    if (!sameSession(generation, userId)) return;
+    if (
+      !isCurrentCredentialOperation(opKey, operation) ||
+      !sameSession(generation, userId) ||
+      !sameProvider()
+    )
+      return;
     Notify.create({
       type: 'negative',
       message: credentialMutationErrorMessage(error, `Failed to remove ${label.value} API key`),
       position: 'top',
     });
   } finally {
-    if (!outcomeUnknown) endCredentialOperation(opKey);
+    if (!outcomeUnknown) endCredentialOperation(opKey, operation);
   }
 }
 

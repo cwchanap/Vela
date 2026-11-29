@@ -5,8 +5,7 @@
       Configure a TTS provider for pronunciation features. Audio is AI-generated.
     </div>
     <div v-if="uncertainTts" role="alert" class="text-warning">
-      The last credential change outcome is unknown and may still complete. Do not make further
-      changes on any device or reload this page; contact support.
+      The last change may still complete. Remove the saved TTS key to fence an uncertain save.
     </div>
 
     <div class="row q-col-gutter-md">
@@ -85,14 +84,21 @@
           data-testid="tts-save"
         />
       </div>
-      <div v-if="hasSavedKeyForSelectedProvider" class="col-12">
+      <div class="col-12">
+        <div class="text-caption">
+          Remove affects the saved TTS key regardless of the provider selected above.
+          <template v-if="ttsSettingsData?.hasApiKey">
+            Saved key provider: {{ TTS_PROVIDER_REGISTRY[ttsSettingsData.provider].label }}.
+          </template>
+          An uncertain removal may still erase a later save, even after retrying or reloading.
+        </div>
         <q-btn
           class="full-width"
           color="negative"
           outline
           label="Remove saved TTS key"
           :loading="removingTtsKey"
-          :disable="!canSaveTTS || savingTts || uncertainTts"
+          :disable="!canSaveTTS || removingTtsKey"
           data-testid="tts-remove-key"
           @click="removeKeyHandler"
         />
@@ -124,6 +130,7 @@ import { useAuthStore } from '../../../stores/auth';
 import { Notify } from 'quasar';
 import {
   resolveTtsSelection,
+  isRevocationGeneration,
   TTS_PROVIDER_REGISTRY,
   TTS_PROVIDERS,
   type TtsProvider,
@@ -139,9 +146,11 @@ import {
   endCredentialOperation,
   ttsCredentialOperationKey,
   markCredentialOperationUncertain,
+  isCurrentCredentialOperation,
 } from '@/utils/credentialOperations';
 import {
   CredentialMutationOutcomeUnknown,
+  CredentialMutationRejected,
   credentialMutationErrorMessage,
 } from '@/utils/httpClient';
 
@@ -164,6 +173,7 @@ const {
   data: ttsSettingsData,
   isPending: ttsSettingsPending,
   isError: ttsSettingsError,
+  isFetching: ttsSettingsFetching,
 } = useTTSSettingsQuery();
 const queryClient = useQueryClient();
 
@@ -339,14 +349,34 @@ const saveSettingsHandler = async () => {
     return;
   }
 
-  const apiKey = enteredApiKey.value;
+  const draft = ttsApiKeyInput.value ?? '';
+  const apiKey = draft.trim();
   if (!apiKey && !hasSavedKeyForSelectedProvider.value) {
     Notify.create({ type: 'negative', message: 'Please enter an API key', position: 'top' });
     return;
   }
 
+  const expectedGeneration = ttsSettingsData.value?.revocationGeneration;
+  const priorSettings = ttsSettingsData.value;
+  if (
+    apiKey &&
+    (ttsSettingsPending.value ||
+      ttsSettingsError.value ||
+      ttsSettingsFetching?.value ||
+      !isRevocationGeneration(expectedGeneration))
+  ) {
+    void queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
+    Notify.create({
+      type: 'negative',
+      message: 'Check saved TTS key status, then click Save again.',
+      position: 'top',
+    });
+    return;
+  }
+
   const opKey = ttsCredentialOperationKey(userId);
-  if (!beginCredentialOperation(opKey, 'save')) return;
+  const operation = beginCredentialOperation(opKey, 'save');
+  if (!operation) return;
 
   const generation = authStore.sessionGeneration;
   let outcomeUnknown = false;
@@ -355,19 +385,29 @@ const saveSettingsHandler = async () => {
     voiceId: ttsVoiceId.value,
     model: ttsModel.value,
     apiKey,
+    draft,
   };
+  const sameSession = () =>
+    authStore.sessionGeneration === generation && currentUserId.value === userId;
+  const isCurrent = () => isCurrentCredentialOperation(opKey, operation);
 
   try {
+    await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
+    if (!isCurrent() || !sameSession()) return;
     await saveTTSSettings(
       submitted.provider,
       submitted.apiKey || undefined,
       submitted.voiceId || undefined,
       submitted.model || undefined,
       userId,
+      apiKey ? expectedGeneration : undefined,
+      () => sameSession() && isCurrent(),
     );
+    if (!isCurrent()) return;
     await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
+    if (!isCurrent()) return;
     await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
-    if (authStore.sessionGeneration !== generation || currentUserId.value !== userId) return;
+    if (!isCurrent() || !sameSession()) return;
 
     const savedSelection = resolveTtsSelection(
       submitted.provider,
@@ -375,30 +415,41 @@ const saveSettingsHandler = async () => {
       submitted.voiceId,
     );
     appliedSettings = savedSelection;
-    lastSavedSelection = savedSelection;
-    if (enteredApiKey.value === submitted.apiKey) {
+    if (ttsSettingsData.value === priorSettings) lastSavedSelection = savedSelection;
+    if (
+      ttsProvider.value === submitted.provider &&
+      (ttsApiKeyInput.value ?? '') === submitted.draft
+    ) {
       ttsApiKeyInput.value = '';
     }
+    if (ttsProvider.value !== submitted.provider) return;
     Notify.create({
       type: 'positive',
       message: 'TTS settings saved successfully',
       position: 'top',
     });
   } catch (error) {
+    if (!isCurrent()) return;
     if (error instanceof CredentialMutationOutcomeUnknown) {
       outcomeUnknown = true;
-      markCredentialOperationUncertain(opKey);
+      markCredentialOperationUncertain(opKey, operation);
+    }
+    if (
+      error instanceof CredentialMutationOutcomeUnknown ||
+      (error instanceof CredentialMutationRejected && error.status === 409)
+    ) {
       await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
+      if (!isCurrent()) return;
       await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
     }
-    if (authStore.sessionGeneration !== generation || currentUserId.value !== userId) return;
+    if (!isCurrent() || !sameSession()) return;
     Notify.create({
       type: 'negative',
       message: credentialMutationErrorMessage(error, 'Failed to save TTS settings'),
       position: 'top',
     });
   } finally {
-    if (!outcomeUnknown) endCredentialOperation(opKey);
+    if (!outcomeUnknown) endCredentialOperation(opKey, operation);
   }
 };
 
@@ -406,30 +457,40 @@ const removeKeyHandler = async () => {
   const userId = currentUserId.value;
   if (!userId) return;
   const opKey = ttsCredentialOperationKey(userId);
-  if (!beginCredentialOperation(opKey, 'remove')) return;
+  const operation = beginCredentialOperation(opKey, 'remove');
+  if (!operation) return;
   const generation = authStore.sessionGeneration;
+  const sameSession = () =>
+    authStore.sessionGeneration === generation && currentUserId.value === userId;
+  const isCurrent = () => isCurrentCredentialOperation(opKey, operation);
   let outcomeUnknown = false;
   try {
-    await deleteTTSSettingsKey(userId);
     await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
+    if (!isCurrent() || !sameSession()) return;
+    await deleteTTSSettingsKey(userId, () => sameSession() && isCurrent());
+    if (!isCurrent()) return;
+    await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
+    if (!isCurrent()) return;
     await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
-    if (authStore.sessionGeneration !== generation || currentUserId.value !== userId) return;
+    if (!isCurrent() || !sameSession()) return;
     Notify.create({ type: 'positive', message: 'Saved TTS key removed', position: 'top' });
   } catch (error) {
+    if (!isCurrent()) return;
     if (error instanceof CredentialMutationOutcomeUnknown) {
       outcomeUnknown = true;
-      markCredentialOperationUncertain(opKey);
+      markCredentialOperationUncertain(opKey, operation);
       await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
+      if (!isCurrent()) return;
       await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
     }
-    if (authStore.sessionGeneration !== generation || currentUserId.value !== userId) return;
+    if (!isCurrent() || !sameSession()) return;
     Notify.create({
       type: 'negative',
       message: credentialMutationErrorMessage(error, 'Failed to remove TTS key'),
       position: 'top',
     });
   } finally {
-    if (!outcomeUnknown) endCredentialOperation(opKey);
+    if (!outcomeUnknown) endCredentialOperation(opKey, operation);
   }
 };
 </script>

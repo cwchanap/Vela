@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test';
+import type { BrowserContext, Page } from '@playwright/test';
 import {
   test,
   expect,
@@ -8,6 +8,7 @@ import {
 } from './fixtures/syntheticAuth';
 import { SYNTHETIC_USER_A, SYNTHETIC_USER_B } from './fixtures/syntheticEnv';
 import { waitForPageLoad } from './utils/helpers';
+import { startFenceServer } from './fixtures/fenceServer';
 
 /**
  * E2E tests for server-managed BYOK credentials: key drafts are submitted to
@@ -38,6 +39,43 @@ const gotoSettings = async (page: Page) => {
   await expect(page.getByTestId('settings-page')).toBeVisible();
   await expect(page.getByTestId('llm-card-google')).toBeVisible();
 };
+
+async function proxyFenceServer(
+  context: BrowserContext,
+  purpose: 'llm' | 'tts',
+  server: Awaited<ReturnType<typeof startFenceServer>>,
+) {
+  const pathPrefix = purpose === 'llm' ? '/api/credentials/llm' : '/api/tts/settings';
+  let closing = false;
+  const pending = new Set<Promise<void>>();
+  await context.route(`**${pathPrefix}**`, async (route) => {
+    if (closing) return route.abort().catch(() => {});
+    const work = (async () => {
+      const request = route.request();
+      const response = await fetch(`${server.url}${new URL(request.url()).pathname}`, {
+        method: request.method(),
+        headers: { 'content-type': 'application/json' },
+        ...(request.postData() ? { body: request.postData() } : {}),
+      });
+      const body = await response.text();
+      await route
+        .fulfill({ status: response.status, contentType: 'application/json', body })
+        .catch(() => {});
+    })();
+    pending.add(work);
+    try {
+      await work;
+    } finally {
+      pending.delete(work);
+    }
+  });
+  return async () => {
+    closing = true;
+    server.release();
+    await Promise.allSettled([...pending]);
+    await server.close();
+  };
+}
 
 const waitForProfilePut = (page: Page) =>
   page.waitForResponse(
@@ -177,7 +215,7 @@ test.describe('LLM Settings - Credential lifecycle', () => {
     ]);
 
     await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
-    await expect(page.getByTestId('llm-remove-key-google')).toHaveCount(0);
+    await expect(page.getByTestId('llm-remove-key-google')).toBeEnabled();
     // Removal never rewrites the non-secret selection; the saved default stays
     // visible as unavailable.
     await expect(page.getByText('Active: Google • gemini-4-argon')).toBeVisible();
@@ -210,9 +248,17 @@ test.describe('LLM Settings - Credential lifecycle', () => {
     await expect(
       page.getByTestId('llm-card-google').getByText('Key saved', { exact: true }),
     ).toHaveCount(0);
-    await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
+    await expect(
+      page.getByTestId('llm-card-google').getByText('Key outcome unknown'),
+    ).toBeVisible();
 
     apiMock.credentialWriteError = null;
+    const removeResponse = page.waitForResponse(
+      (r) => r.url().includes('/api/credentials/llm/google') && r.request().method() === 'DELETE',
+    );
+    await page.getByTestId('llm-remove-key-google').click();
+    expect((await removeResponse).status()).toBe(200);
+    await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
     const retryResponse = waitForCredentialPut(page, 'google');
     await page.getByTestId('llm-save-key-google').click();
     expect((await retryResponse).status()).toBe(200);
@@ -683,8 +729,7 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
 
     await expect(page.getByTestId('settings-page')).toBeVisible();
     await expect(page.getByTestId('llm-reload-required')).toBeVisible();
-    await expect(page.getByTestId('llm-card-google')).toHaveCount(0);
-    await expect(page.getByTestId('llm-key-input-google')).toHaveCount(0);
+    await expect(page.getByTestId('llm-card-google')).toHaveCount(1);
     await expect(page.getByTestId('llm-default-model-select')).toHaveCount(0);
     expect(apiMock.profilePuts).toHaveLength(0);
   });
@@ -976,6 +1021,183 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
     expect(storedLlm?.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
     await secondTab.close();
   });
+});
+
+test.describe('Credential revocation fence', () => {
+  for (const purpose of ['llm', 'tts'] as const) {
+    for (const mode of ['second client', 'reload'] as const) {
+      test(`${purpose} delayed save cannot commit after remove across ${mode}`, async ({
+        authedPage: page,
+        context,
+        apiMock,
+      }) => {
+        const server = await startFenceServer(purpose);
+        const closeServer = await proxyFenceServer(context, purpose, server);
+        try {
+          apiMock.seedProfile(SYNTHETIC_USER_A);
+          await gotoSettings(page);
+          if (purpose === 'llm') {
+            await openCard(page, 'google');
+            await expect(
+              page.getByTestId('llm-card-google').getByText('No key saved'),
+            ).toBeVisible();
+            await keyInput(page, 'google').fill('synthetic-delayed-key');
+          } else {
+            await expect(page.getByText('Not configured', { exact: true })).toBeVisible();
+            await page.getByTestId('tts-api-key-input').fill('synthetic-delayed-key');
+          }
+          server.hold();
+          const saveResponse =
+            mode === 'second client'
+              ? page.waitForResponse(
+                  (r) =>
+                    r.request().method() === (purpose === 'llm' ? 'PUT' : 'POST') &&
+                    r
+                      .url()
+                      .includes(
+                        purpose === 'llm' ? '/api/credentials/llm/google' : '/api/tts/settings',
+                      ),
+                )
+              : null;
+          await page.getByTestId(purpose === 'llm' ? 'llm-save-key-google' : 'tts-save').click();
+          await server.started;
+          const remover = mode === 'reload' ? page : await context.newPage();
+          if (mode === 'reload') await remover.reload();
+          else await gotoSettings(remover);
+          await expect(remover.getByTestId('settings-page')).toBeVisible();
+          if (purpose === 'llm') await openCard(remover, 'google');
+          const deletion = remover.waitForResponse(
+            (r) =>
+              r.request().method() === 'DELETE' &&
+              r
+                .url()
+                .includes(
+                  purpose === 'llm' ? '/api/credentials/llm/google' : '/api/tts/settings/key',
+                ),
+          );
+          await remover
+            .getByTestId(purpose === 'llm' ? 'llm-remove-key-google' : 'tts-remove-key')
+            .click();
+          expect((await deletion).status()).toBe(200);
+          server.release();
+          expect(await server.finished).toBe(409);
+          if (saveResponse) {
+            expect((await saveResponse).status()).toBe(409);
+            await expect(
+              page.getByTestId(purpose === 'llm' ? 'llm-key-input-google' : 'tts-api-key-input'),
+            ).toHaveValue('synthetic-delayed-key');
+          }
+          expect(server.key).toBeNull();
+          expect(server.generation).toBe(1);
+        } finally {
+          await closeServer();
+        }
+      });
+    }
+  }
+
+  for (const purpose of ['llm', 'tts'] as const) {
+    test(`${purpose} discards metadata read started before a confirmed removal`, async ({
+      authedPage: page,
+      context,
+      apiMock,
+    }) => {
+      const server = await startFenceServer(purpose, 'synthetic-old-key');
+      const closeServer = await proxyFenceServer(context, purpose, server);
+      try {
+        apiMock.seedProfile(SYNTHETIC_USER_A);
+        server.hold('read');
+        await page.goto('/settings', { waitUntil: 'domcontentloaded' });
+        await expect(page.getByTestId('settings-page')).toBeVisible();
+        await server.started;
+        if (purpose === 'llm') await openCard(page, 'google');
+        const deletion = page.waitForResponse(
+          (r) =>
+            r.request().method() === 'DELETE' &&
+            r
+              .url()
+              .includes(
+                purpose === 'llm' ? '/api/credentials/llm/google' : '/api/tts/settings/key',
+              ),
+        );
+        await page
+          .getByTestId(purpose === 'llm' ? 'llm-remove-key-google' : 'tts-remove-key')
+          .click();
+        expect((await deletion).status()).toBe(200);
+        server.release();
+        expect(await server.finished).toBe(200);
+        if (purpose === 'llm') {
+          await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
+        } else {
+          await expect(page.getByText('Not configured', { exact: true })).toBeVisible();
+        }
+        expect(server.key).toBeNull();
+        expect(server.generation).toBe(1);
+      } finally {
+        await closeServer();
+      }
+    });
+
+    test(`${purpose} late save acknowledgement cannot restore status after another client removes`, async ({
+      authedPage: page,
+      context,
+      apiMock,
+    }) => {
+      const server = await startFenceServer(purpose);
+      const closeServer = await proxyFenceServer(context, purpose, server);
+      try {
+        apiMock.seedProfile(SYNTHETIC_USER_A);
+        await gotoSettings(page);
+        if (purpose === 'llm') {
+          await openCard(page, 'google');
+          await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
+          await keyInput(page, 'google').fill('synthetic-key');
+        } else {
+          await expect(page.getByText('Not configured', { exact: true })).toBeVisible();
+          await page.getByTestId('tts-api-key-input').fill('synthetic-key');
+        }
+        server.hold('save-after');
+        const saveResponse = page.waitForResponse(
+          (r) =>
+            r.request().method() === (purpose === 'llm' ? 'PUT' : 'POST') &&
+            r
+              .url()
+              .includes(purpose === 'llm' ? '/api/credentials/llm/google' : '/api/tts/settings'),
+        );
+        await page.getByTestId(purpose === 'llm' ? 'llm-save-key-google' : 'tts-save').click();
+        await server.started;
+        expect(server.key).toBe('synthetic-key');
+        const remover = await context.newPage();
+        await gotoSettings(remover);
+        if (purpose === 'llm') await openCard(remover, 'google');
+        const deletion = remover.waitForResponse(
+          (r) =>
+            r.request().method() === 'DELETE' &&
+            r
+              .url()
+              .includes(
+                purpose === 'llm' ? '/api/credentials/llm/google' : '/api/tts/settings/key',
+              ),
+        );
+        await remover
+          .getByTestId(purpose === 'llm' ? 'llm-remove-key-google' : 'tts-remove-key')
+          .click();
+        expect((await deletion).status()).toBe(200);
+        server.release();
+        expect(await server.finished).toBe(200);
+        expect((await saveResponse).status()).toBe(200);
+        if (purpose === 'llm') {
+          await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
+        } else {
+          await expect(page.getByText('Not configured', { exact: true })).toBeVisible();
+        }
+        expect(server.key).toBeNull();
+        expect(server.generation).toBe(1);
+      } finally {
+        await closeServer();
+      }
+    });
+  }
 });
 
 test.describe('LLM Settings - Session and profile integrity', () => {
@@ -1350,6 +1572,7 @@ test.describe('Settings - Theme and TTS regression', () => {
       voiceId: 'ErXwobaYiN019PkySvjV',
       model: 'eleven_multilingual_v2',
       hasApiKey: true,
+      revocationGeneration: null,
     });
     await expect(page.getByTestId('tts-model-input')).toHaveValue('Eleven Multilingual v2');
     await expect(page.getByText('Configured', { exact: true })).toBeVisible();
@@ -1412,7 +1635,7 @@ test.describe('Settings - Theme and TTS regression', () => {
     await settingsRefetch;
 
     await expect(page.getByText('Not configured')).toBeVisible();
-    await expect(page.getByTestId('tts-remove-key')).toHaveCount(0);
+    await expect(page.getByTestId('tts-remove-key')).toBeEnabled();
     expect(apiMock.ttsKeyDeletes).toEqual([{ userId: SYNTHETIC_USER_A.userId }]);
     // The non-secret selection survives key removal.
     expect(apiMock.ttsSettingsFor(SYNTHETIC_USER_A)).toEqual({

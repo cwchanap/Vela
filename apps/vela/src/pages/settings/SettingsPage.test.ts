@@ -30,7 +30,15 @@ vi.mock('@/services/ttsService', () => ({
 // Mock TTS queries composable
 vi.mock('../../composables/queries/useTTSQueries', () => ({
   useTTSSettingsQuery: vi.fn(() => ({
-    data: { value: null },
+    data: {
+      value: {
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: false,
+        revocationGeneration: null,
+      },
+    },
     isPending: { value: false },
     isError: { value: false },
     isSuccess: { value: true },
@@ -40,7 +48,12 @@ vi.mock('../../composables/queries/useTTSQueries', () => ({
 vi.mock('../../composables/queries/useConfiguredLlmProviders', () => ({
   useConfiguredLlmProviders: vi.fn(() => ({
     credentialStatusQuery: {
-      data: { value: { configuredProviders: [] } },
+      data: {
+        value: {
+          configuredProviders: [],
+          revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+        },
+      },
       isError: { value: false },
       isPending: { value: false },
       isSuccess: { value: true },
@@ -185,7 +198,13 @@ describe('SettingsPage', () => {
       beforeCard!.vm.draftKey = 'user-a-key';
       const pendingSave = beforeCard!.vm.saveKey();
       await flushPromises();
-      expect(llmClient.saveCredential).toHaveBeenCalledWith('google', 'user-a-key', 'user-a');
+      expect(llmClient.saveCredential).toHaveBeenCalledWith(
+        'google',
+        'user-a-key',
+        null,
+        'user-a',
+        expect.any(Function),
+      );
       expect(beforeCard!.vm.savingKey).toBe(true);
 
       // Switch accounts while the replacement PUT is still in flight.
@@ -200,7 +219,13 @@ describe('SettingsPage', () => {
       afterCard!.vm.draftKey = 'user-b-draft';
       const newSave = afterCard!.vm.saveKey();
       await flushPromises();
-      expect(llmClient.saveCredential).toHaveBeenCalledWith('google', 'user-b-draft', 'user-b');
+      expect(llmClient.saveCredential).toHaveBeenCalledWith(
+        'google',
+        'user-b-draft',
+        null,
+        'user-b',
+        expect.any(Function),
+      );
       expect(afterCard!.vm.savingKey).toBe(true);
 
       resolveOldSave({ provider: 'google', configured: true });
@@ -240,6 +265,8 @@ describe('SettingsPage', () => {
         expect.anything(),
         expect.anything(),
         'user-a',
+        null,
+        expect.any(Function),
       );
       expect(beforeTts.vm.savingTts).toBe(true);
 
@@ -260,6 +287,8 @@ describe('SettingsPage', () => {
         expect.anything(),
         expect.anything(),
         'user-b',
+        null,
+        expect.any(Function),
       );
       expect(afterTts.vm.savingTts).toBe(true);
 

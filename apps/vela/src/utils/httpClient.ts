@@ -9,7 +9,7 @@ export interface HttpError extends Error {
 export class CredentialMutationOutcomeUnknown extends Error {
   constructor() {
     super(
-      'The credential change may still complete. Do not make further changes; contact support.',
+      'The credential change may still complete. Remove the saved key to fence an uncertain save; an uncertain removal may still erase a later save.',
     );
     this.name = 'CredentialMutationOutcomeUnknown';
   }
@@ -109,6 +109,7 @@ async function fetchJsonWithTimeout<T>(
   headers: Record<string, string>,
   timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
   credentialMutation = false,
+  dispatchGuard?: () => boolean,
 ): Promise<T> {
   const controller = new AbortController();
   // A Request input carries its own signal; an init signal overrides it per
@@ -144,6 +145,7 @@ async function fetchJsonWithTimeout<T>(
   }, timeoutMs);
 
   try {
+    if (dispatchGuard && !dispatchGuard()) throw new Error(ACCOUNT_CHANGED_MESSAGE);
     const res = await Promise.race([
       fetch(input, {
         ...init,
@@ -213,10 +215,8 @@ async function getAuthSession(): Promise<{
       },
       userId: typeof idToken?.payload?.sub === 'string' ? idToken?.payload?.sub : null,
     };
-  } catch (error) {
-    // Log only sanitized error info to avoid leaking sensitive session data
-    const errorName = error instanceof Error ? error.name : 'Unknown error';
-    console.error('Failed to get auth token:', errorName);
+  } catch {
+    console.error('Failed to get auth token');
     throw new Error('Authentication required. Please sign in.');
   }
 }
@@ -266,6 +266,7 @@ export async function httpJsonAuth<T = unknown>(
   init?: RequestInit,
   expectedUserId?: string,
   credentialMutation = false,
+  dispatchGuard?: () => boolean,
 ): Promise<T> {
   const { headers: authHeaders, userId } = await getAuthSession();
 
@@ -282,10 +283,12 @@ export async function httpJsonAuth<T = unknown>(
       { ...authHeaders, ...normalizedHeaders },
       DEFAULT_HTTP_TIMEOUT_MS,
       credentialMutation,
+      dispatchGuard,
     );
   } catch (error) {
     if (
       credentialMutation &&
+      !isAccountChangedError(error) &&
       !(error instanceof CredentialMutationRejected) &&
       !(error instanceof CredentialMutationOutcomeUnknown)
     ) {

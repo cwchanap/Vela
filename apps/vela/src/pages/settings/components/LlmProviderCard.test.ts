@@ -60,7 +60,12 @@ describe('LlmProviderCard', () => {
     credentialState: 'unknown' | 'saved' | 'missing' = 'missing',
   ) =>
     mount(LlmProviderCard, {
-      props: { provider, credentialState },
+      props: {
+        provider,
+        credentialState,
+        credentialGeneration: null,
+        credentialMetadataReady: true,
+      },
       global: { plugins: [Quasar, [VueQueryPlugin, { queryClient }]], stubs },
     });
 
@@ -114,6 +119,39 @@ describe('LlmProviderCard', () => {
     );
   });
 
+  it.each([undefined, -1, 0.5, Number.MAX_SAFE_INTEGER + 1, '1', {}])(
+    'does not save with missing or malformed LLM generation %s',
+    async (generation) => {
+      wrapper = mountCard();
+      await wrapper.setProps({ credentialGeneration: generation });
+      wrapper.vm.draftKey = 'synthetic-key';
+      const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
+      await wrapper.vm.saveKey();
+      expect(llmClient.saveCredential).not.toHaveBeenCalled();
+      expect(wrapper.vm.draftKey).toBe('synthetic-key');
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: llmKeys.credentials('user-1') });
+      await wrapper.setProps({ credentialGeneration: 2 });
+      expect(llmClient.saveCredential).not.toHaveBeenCalled();
+      await wrapper.vm.saveKey();
+      expect(llmClient.saveCredential).toHaveBeenCalledWith(
+        'google',
+        'synthetic-key',
+        2,
+        'user-1',
+        expect.any(Function),
+      );
+    },
+  );
+
+  it('does not start a key save while metadata is refreshing', async () => {
+    wrapper = mountCard();
+    await wrapper.setProps({ credentialMetadataReady: false });
+    wrapper.vm.draftKey = 'synthetic-key';
+    await wrapper.vm.saveKey();
+    expect(llmClient.saveCredential).not.toHaveBeenCalled();
+    expect(wrapper.vm.draftKey).toBe('synthetic-key');
+  });
+
   it('saves a typed credential for the captured user and clears only an unchanged draft', async () => {
     wrapper = mountCard();
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
@@ -121,7 +159,13 @@ describe('LlmProviderCard', () => {
     await wrapper.vm.saveKey();
     await flushPromises();
 
-    expect(llmClient.saveCredential).toHaveBeenCalledWith('google', 'sk-test-credential', 'user-1');
+    expect(llmClient.saveCredential).toHaveBeenCalledWith(
+      'google',
+      'sk-test-credential',
+      null,
+      'user-1',
+      expect.any(Function),
+    );
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: llmKeys.credentials('user-1') });
     expect(wrapper.vm.draftKey).toBe('');
     expect(Notify.create).toHaveBeenCalledWith(
@@ -158,6 +202,185 @@ describe('LlmProviderCard', () => {
     unsubscribe();
   });
 
+  it('captures the LLM generation on click before delayed auth resolves', async () => {
+    const userId = 'llm-captured-generation';
+    signIn(userId);
+    const actual = await vi.importActual<typeof import('@/services/llm')>('@/services/llm');
+    vi.mocked(llmClient.saveCredential).mockImplementationOnce(actual.llmClient.saveCredential);
+    let resolveAuth!: (_value: Awaited<ReturnType<typeof fetchAuthSession>>) => void;
+    vi.mocked(fetchAuthSession).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAuth = resolve;
+        }),
+    );
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ provider: 'google', configured: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    wrapper = mountCard('google', 'saved');
+    await wrapper.setProps({ credentialGeneration: 7 });
+    wrapper.vm.draftKey = 'synthetic-key';
+    const saving = wrapper.vm.saveKey();
+    await flushPromises();
+    await wrapper.setProps({ credentialGeneration: 8 });
+    resolveAuth({
+      tokens: { idToken: { toString: () => 'synthetic-token', payload: { sub: userId } } },
+    } as never);
+    await saving;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      apiKey: 'synthetic-key',
+      expectedGeneration: 7,
+    });
+  });
+
+  it.each(['save', 'remove'])(
+    'does not dispatch an LLM %s for a provider changed after the click',
+    async (operation) => {
+      let resume!: () => void;
+      vi.spyOn(queryClient, 'cancelQueries').mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resume = resolve;
+          }),
+      );
+      wrapper = mountCard('google', 'saved');
+      wrapper.vm.draftKey = 'synthetic-key';
+      const pending = operation === 'save' ? wrapper.vm.saveKey() : wrapper.vm.removeKey();
+      await wrapper.setProps({ provider: 'openai', credentialGeneration: 8 });
+      resume();
+      await pending;
+      expect(llmClient.saveCredential).not.toHaveBeenCalled();
+      expect(llmClient.removeCredential).not.toHaveBeenCalled();
+      expect(wrapper.vm.draftKey).toBe('synthetic-key');
+      expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
+    },
+  );
+
+  it.each(['save', 'remove'])(
+    'does not dispatch an LLM %s when its provider changes during token acquisition',
+    async (operation) => {
+      const userId = `llm-provider-switch-${operation}`;
+      signIn(userId);
+      const actual = await vi.importActual<typeof import('@/services/llm')>('@/services/llm');
+      let resolveAuth!: (_value: Awaited<ReturnType<typeof fetchAuthSession>>) => void;
+      vi.mocked(fetchAuthSession).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAuth = resolve;
+          }),
+      );
+      const fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+      wrapper = mountCard('google', 'saved');
+      wrapper.vm.draftKey = 'synthetic-key';
+      if (operation === 'save') {
+        vi.mocked(llmClient.saveCredential).mockImplementationOnce(actual.llmClient.saveCredential);
+      } else {
+        vi.mocked(llmClient.removeCredential).mockImplementationOnce(
+          actual.llmClient.removeCredential,
+        );
+      }
+      const pending = operation === 'save' ? wrapper.vm.saveKey() : wrapper.vm.removeKey();
+      await flushPromises();
+      expect(fetchAuthSession).toHaveBeenCalledTimes(1);
+      await wrapper.setProps({ provider: 'openai', credentialGeneration: 8 });
+      resolveAuth({
+        tokens: { idToken: { toString: () => 'synthetic-token', payload: { sub: userId } } },
+      } as never);
+      await pending;
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(wrapper.vm.draftKey).toBe('synthetic-key');
+      expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
+    },
+  );
+
+  it('an acknowledgement from an earlier LLM provider cannot clear a new provider draft', async () => {
+    let resolveSave!: (_value: { provider: 'google'; configured: true }) => void;
+    vi.mocked(llmClient.saveCredential).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    wrapper = mountCard('google', 'saved');
+    wrapper.vm.draftKey = 'synthetic-key';
+    const pending = wrapper.vm.saveKey();
+    await flushPromises();
+    await wrapper.setProps({ provider: 'openai', credentialGeneration: 8 });
+    resolveSave({ provider: 'google', configured: true });
+    await pending;
+    expect(wrapper.vm.draftKey).toBe('synthetic-key');
+    expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
+  });
+
+  it('does not clear an LLM draft edited only in whitespace while save is pending', async () => {
+    let resolveSave!: (_value: { provider: 'google'; configured: true }) => void;
+    vi.mocked(llmClient.saveCredential).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    wrapper = mountCard('google', 'saved');
+    wrapper.vm.draftKey = ' synthetic-key ';
+    const pending = wrapper.vm.saveKey();
+    await flushPromises();
+    wrapper.vm.draftKey = 'synthetic-key';
+    resolveSave({ provider: 'google', configured: true });
+    await pending;
+    expect(wrapper.vm.draftKey).toBe('synthetic-key');
+  });
+
+  it('a stale LLM save keeps the draft, refreshes status, and never retries itself', async () => {
+    vi.mocked(llmClient.saveCredential).mockRejectedValueOnce(new CredentialMutationRejected(409));
+    wrapper = mountCard();
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
+    wrapper.vm.draftKey = 'synthetic-draft';
+    await wrapper.vm.saveKey();
+    expect(llmClient.saveCredential).toHaveBeenCalledTimes(1);
+    expect(wrapper.vm.draftKey).toBe('synthetic-draft');
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: llmKeys.credentials('user-1') });
+  });
+
+  it('a pre-delete GET and old save acknowledgement cannot restore stale metadata', async () => {
+    let resolveOldGet!: (_value: unknown) => void;
+    const oldGet = new Promise((resolve) => {
+      resolveOldGet = resolve;
+    });
+    const fresh = { configuredProviders: [], revocationGenerations: { google: 1 } };
+    const fetchStatus = vi.fn().mockReturnValueOnce(oldGet).mockResolvedValue(fresh);
+    const observer = new QueryObserver(queryClient, {
+      queryKey: llmKeys.credentials('user-1'),
+      queryFn: fetchStatus,
+      retry: false,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    let resolveSave!: (_value: { provider: 'google'; configured: true }) => void;
+    vi.mocked(llmClient.saveCredential).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    wrapper = mountCard('google', 'saved');
+    wrapper.vm.draftKey = 'old-draft';
+    const oldSave = wrapper.vm.saveKey();
+    await flushPromises();
+    await wrapper.vm.removeKey();
+    resolveOldGet({ configuredProviders: ['google'], revocationGenerations: { google: null } });
+    resolveSave({ provider: 'google', configured: true });
+    await oldSave;
+    await flushPromises();
+    expect(queryClient.getQueryData(llmKeys.credentials('user-1'))).toEqual(fresh);
+    expect(wrapper.vm.draftKey).toBe('old-draft');
+    unsubscribe();
+  });
+
   it('keeps a newer draft typed while the credential save is in flight', async () => {
     let resolveSave!: (_value: { provider: 'google'; configured: true }) => void;
     vi.mocked(llmClient.saveCredential).mockImplementation(
@@ -166,6 +389,7 @@ describe('LlmProviderCard', () => {
     wrapper = mountCard();
     wrapper.vm.draftKey = 'submitted-key';
     const pending = wrapper.vm.saveKey();
+    await flushPromises();
     wrapper.vm.draftKey = 'newer-key';
     resolveSave({ provider: 'google', configured: true });
     await pending;
@@ -182,6 +406,7 @@ describe('LlmProviderCard', () => {
     wrapper = mountCard();
     wrapper.vm.draftKey = 'submitted-key';
     const pending = wrapper.vm.saveKey();
+    await flushPromises();
     authStore.clearAuth();
     resolveSave({ provider: 'google', configured: true });
     await pending;
@@ -190,13 +415,55 @@ describe('LlmProviderCard', () => {
     expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
   });
 
+  it.each(['save', 'remove'] as const)(
+    'does not dispatch LLM %s after A→B→A during authentication',
+    async (operation) => {
+      const userId = `llm-aba-${operation}`;
+      signIn(userId);
+      const actual = await vi.importActual<typeof import('@/services/llm')>('@/services/llm');
+      let resolveAuth!: (_value: Awaited<ReturnType<typeof fetchAuthSession>>) => void;
+      vi.mocked(fetchAuthSession).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAuth = resolve;
+          }),
+      );
+      const fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+      wrapper = mountCard('google', 'saved');
+      if (operation === 'save') {
+        vi.mocked(llmClient.saveCredential).mockImplementationOnce(actual.llmClient.saveCredential);
+        wrapper.vm.draftKey = 'synthetic-key';
+      } else {
+        vi.mocked(llmClient.removeCredential).mockImplementationOnce(
+          actual.llmClient.removeCredential,
+        );
+      }
+      const pending = operation === 'save' ? wrapper.vm.saveKey() : wrapper.vm.removeKey();
+      await flushPromises();
+      expect(fetchAuthSession).toHaveBeenCalledTimes(1);
+      signIn('other-user');
+      signIn(userId);
+      resolveAuth({
+        tokens: { idToken: { toString: () => 'synthetic-token', payload: { sub: userId } } },
+      } as never);
+      await pending;
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
+    },
+  );
+
   it('removes a credential for the captured user and invalidates only that user query', async () => {
     wrapper = mountCard('google', 'saved');
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
     await wrapper.vm.removeKey();
     await flushPromises();
 
-    expect(llmClient.removeCredential).toHaveBeenCalledWith('google', 'user-1');
+    expect(llmClient.removeCredential).toHaveBeenCalledWith(
+      'google',
+      'user-1',
+      expect.any(Function),
+    );
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: llmKeys.credentials('user-1') });
   });
 
@@ -263,7 +530,7 @@ describe('LlmProviderCard', () => {
     });
   });
 
-  it('makes save and remove mutually exclusive at handler entry', async () => {
+  it('allows removal to supersede a pending save without clearing its draft', async () => {
     let resolveSave!: (_value: { provider: 'google'; configured: true }) => void;
     vi.mocked(llmClient.saveCredential).mockImplementation(
       () => new Promise((resolve) => (resolveSave = resolve)),
@@ -274,12 +541,36 @@ describe('LlmProviderCard', () => {
     await flushPromises();
 
     await wrapper.vm.removeKey();
-    expect(llmClient.removeCredential).not.toHaveBeenCalled();
+    expect(llmClient.removeCredential).toHaveBeenCalledTimes(1);
 
     resolveSave({ provider: 'google', configured: true });
     await saving;
+    expect(wrapper.vm.draftKey).toBe('replacement-key');
+  });
+
+  it('an old save completion cannot clear a newer draft or release a newer save', async () => {
+    const completions: Array<(_value: { provider: 'google'; configured: true }) => void> = [];
+    vi.mocked(llmClient.saveCredential).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          completions.push(resolve);
+        }),
+    );
+    wrapper = mountCard('google', 'saved');
+    wrapper.vm.draftKey = 'first-key';
+    const oldSave = wrapper.vm.saveKey();
+    await flushPromises();
     await wrapper.vm.removeKey();
-    expect(llmClient.removeCredential).toHaveBeenCalledTimes(1);
+    wrapper.vm.draftKey = 'new-key';
+    const newSave = wrapper.vm.saveKey();
+    await flushPromises();
+    expect(completions).toHaveLength(2);
+    completions[0]!({ provider: 'google', configured: true });
+    await oldSave;
+    expect(wrapper.vm.draftKey).toBe('new-key');
+    expect(wrapper.vm.savingKey).toBe(true);
+    completions[1]!({ provider: 'google', configured: true });
+    await newSave;
   });
 
   it('allows revocation after a proven pre-write 503', async () => {
@@ -289,7 +580,11 @@ describe('LlmProviderCard', () => {
     wrapper.vm.draftKey = 'synthetic-key';
     await wrapper.vm.saveKey();
     await wrapper.vm.removeKey();
-    expect(llmClient.removeCredential).toHaveBeenCalledWith('google', 'llm-no-write-user');
+    expect(llmClient.removeCredential).toHaveBeenCalledWith(
+      'google',
+      'llm-no-write-user',
+      expect.any(Function),
+    );
     expect(Notify.create).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'negative',
@@ -329,26 +624,37 @@ describe('LlmProviderCard', () => {
       wrapper = mountCard('google', 'saved');
       await flushPromises();
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(wrapper.text()).toContain('outcome is unknown');
+      expect(wrapper.text()).toContain('may still complete');
       if (operation === 'save') {
         await wrapper.vm.removeKey();
-        expect(llmClient.removeCredential).not.toHaveBeenCalled();
+        expect(llmClient.removeCredential).toHaveBeenCalledTimes(1);
       } else {
         wrapper.vm.draftKey = 'synthetic-key';
         await wrapper.vm.saveKey();
         expect(llmClient.saveCredential).not.toHaveBeenCalled();
+        expect(wrapper.text()).toContain('uncertain removal may still erase a later save');
+        await wrapper.vm.removeKey();
+        expect(llmClient.removeCredential).toHaveBeenCalledTimes(2);
+        expect(wrapper.vm.uncertainKey).toBe(false);
+        expect(wrapper.text()).toContain('uncertain removal may still erase a later save');
       }
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
     },
   );
 
   it('keeps an unknown timed-out replacement guarded after remount and a late server commit', async () => {
     signIn('llm-timeout-user');
-    let serverKey = 'old';
+    let serverKey: string | undefined = 'old';
+    let serverGeneration = 0;
+    const capturedGeneration = serverGeneration;
     let finishServerWrite!: () => void;
     const serverWrite = new Promise<void>((resolve) => (finishServerWrite = resolve)).then(() => {
-      serverKey = 'replacement';
+      if (serverGeneration === capturedGeneration) serverKey = 'replacement';
+    });
+    vi.mocked(llmClient.removeCredential).mockImplementationOnce(async () => {
+      serverGeneration++;
+      serverKey = undefined;
+      return { provider: 'google', configured: false };
     });
     vi.mocked(llmClient.saveCredential).mockRejectedValueOnce(
       new CredentialMutationOutcomeUnknown(),
@@ -359,21 +665,19 @@ describe('LlmProviderCard', () => {
     wrapper.unmount();
     wrapper = mountCard('google', 'saved');
     await flushPromises();
-    expect(wrapper.text()).toContain('outcome is unknown');
+    expect(wrapper.text()).toContain('may still complete');
     expect(serverKey).toBe('old');
     await wrapper.vm.removeKey();
-    expect(llmClient.removeCredential).not.toHaveBeenCalled();
+    expect(llmClient.removeCredential).toHaveBeenCalledTimes(1);
     finishServerWrite();
     await serverWrite;
     vi.useFakeTimers();
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     vi.useRealTimers();
-    await wrapper.vm.removeKey();
-    expect(llmClient.removeCredential).not.toHaveBeenCalled();
-    expect(serverKey).toBe('replacement');
+    expect(serverKey).toBeUndefined();
   });
 
-  it('keeps a remove blocked across a remount while the replacement save is still in flight', async () => {
+  it('allows removal across a remount while the replacement save is still in flight', async () => {
     let resolveSave!: (_value: { provider: 'google'; configured: true }) => void;
     vi.mocked(llmClient.saveCredential).mockImplementation(
       () => new Promise((resolve) => (resolveSave = resolve)),
@@ -383,23 +687,19 @@ describe('LlmProviderCard', () => {
     const saving = wrapper.vm.saveKey();
     await flushPromises();
 
-    // Leaving and reopening Settings remounts the card while the replacement
-    // PUT is still encrypting; the fresh instance must not release a remove
-    // that the pending PUT would then resurrect.
     wrapper.unmount();
     wrapper = mountCard('google', 'saved');
     await flushPromises();
     expect(wrapper.vm.savingKey).toBe(true);
 
     await wrapper.vm.removeKey();
-    expect(llmClient.removeCredential).not.toHaveBeenCalled();
+    expect(llmClient.removeCredential).toHaveBeenCalledTimes(1);
 
     resolveSave({ provider: 'google', configured: true });
     await saving;
     await flushPromises();
     expect(wrapper.vm.savingKey).toBe(false);
 
-    await wrapper.vm.removeKey();
     expect(llmClient.removeCredential).toHaveBeenCalledTimes(1);
   });
 

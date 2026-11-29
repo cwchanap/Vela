@@ -254,6 +254,29 @@ describe('httpJsonAuth', () => {
     expect(fetchMock).toHaveBeenCalledTimes(before);
   });
 
+  it('does not log an untrusted auth error name before a credential dispatch', async () => {
+    const sentinel = 'synthetic-secret-in-error-name';
+    mockFetchAuthSession.mockRejectedValueOnce(
+      Object.assign(new Error('hidden'), { name: sentinel }),
+    );
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const error = await httpJsonAuth(
+        '/api/credentials/llm/google',
+        { method: 'PUT' },
+        'user-a',
+        true,
+      ).catch((value) => value);
+      expect(error.message).toBe('Authentication required. Please sign in.');
+      expect(JSON.stringify(log.mock.calls)).not.toContain(sentinel);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('treats a credential 503 as an unknown commit outcome', async () => {
     mockFetchAuthSession.mockResolvedValue({
       tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },

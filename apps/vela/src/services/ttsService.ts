@@ -2,16 +2,19 @@ import type { Vocabulary } from '../types/database';
 import { getApiUrl } from '../utils/api';
 import {
   CredentialMutationOutcomeUnknown,
+  CredentialMutationRejected,
   getAuthHeaders,
   httpJsonAuth,
 } from '../utils/httpClient';
 import {
   effectiveSettingsMatch,
+  isRevocationGeneration,
   parseGeneratePronunciationResponse,
   parseTtsAudioUrlResponse,
   parseTtsSettings,
   type GeneratePronunciationResponse,
   type TtsSettings,
+  type RevocationGeneration,
 } from '@vela/common';
 
 export type TTSResponse = GeneratePronunciationResponse;
@@ -261,8 +264,13 @@ export async function saveTTSSettings(
   voiceId?: string,
   model?: string,
   expectedUserId?: string,
+  expectedGeneration?: RevocationGeneration,
+  dispatchGuard?: () => boolean,
 ): Promise<void> {
   const key = apiKey?.trim();
+  if (key && !isRevocationGeneration(expectedGeneration)) {
+    throw new CredentialMutationRejected(400);
+  }
 
   const response = await httpJsonAuth<unknown>(
     getApiUrl('tts/settings'),
@@ -270,13 +278,14 @@ export async function saveTTSSettings(
       method: 'POST',
       body: JSON.stringify({
         provider,
-        ...(key ? { apiKey: key } : {}),
+        ...(key ? { apiKey: key, expectedGeneration } : {}),
         voiceId: voiceId || null,
         model: model || null,
       }),
     },
     expectedUserId,
     true,
+    dispatchGuard,
   );
   assertTtsMutationAcknowledged(response);
 
@@ -285,12 +294,16 @@ export async function saveTTSSettings(
 }
 
 /** Remove only the stored TTS credential; provider/model/voice metadata is retained. */
-export async function deleteTTSSettingsKey(expectedUserId?: string): Promise<void> {
+export async function deleteTTSSettingsKey(
+  expectedUserId?: string,
+  dispatchGuard?: () => boolean,
+): Promise<void> {
   const response = await httpJsonAuth<unknown>(
     getApiUrl('tts/settings/key'),
     { method: 'DELETE' },
     expectedUserId,
     true,
+    dispatchGuard,
   );
   assertTtsMutationAcknowledged(response);
 }

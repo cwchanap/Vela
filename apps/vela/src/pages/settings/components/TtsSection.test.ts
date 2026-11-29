@@ -4,7 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { Quasar, Notify } from 'quasar';
 import { QueryClient, QueryObserver, VueQueryPlugin } from '@tanstack/vue-query';
 import { ttsKeys } from '@vela/common';
-import { ref, type Ref } from 'vue';
+import { computed, ref, type Ref } from 'vue';
 import TtsSection from './TtsSection.vue';
 import { useAuthStore } from '@/stores/auth';
 import { useTTSSettingsQuery } from '@/composables/queries/useTTSQueries';
@@ -70,7 +70,14 @@ describe('TtsSection', () => {
     settingsData = ref<unknown>(null);
     vi.mocked(saveTTSSettings).mockResolvedValue({ success: true } as never);
     vi.mocked(useTTSSettingsQuery).mockReturnValue({
-      data: settingsData,
+      data: computed(() => ({
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: false,
+        revocationGeneration: null,
+        ...((settingsData.value ?? {}) as object),
+      })),
       isPending: ref(false),
       isError: ref(false),
       isSuccess: ref(true),
@@ -460,6 +467,8 @@ describe('TtsSection', () => {
         'ErXwobaYiN019PkySvjV',
         'eleven_multilingual_v2',
         'user-1',
+        undefined,
+        expect.any(Function),
       );
     });
 
@@ -655,6 +664,70 @@ describe('TtsSection', () => {
       expect(wrapper.vm.ttsApiKeyInput).toBe('newer-key');
     });
 
+    it('does not clear an identical key newly typed for a different TTS provider', async () => {
+      const pending: { resolve?: () => void } = {};
+      const mutate = vi.fn(
+        () =>
+          new Promise<{ success: boolean }>((resolve) => {
+            pending.resolve = () => resolve({ success: true });
+          }),
+      );
+      await seedSettings(SAVED_ELEVENLABS, mutate);
+      signIn();
+      wrapper.vm.ttsApiKeyInput = 'same-key';
+      const save = wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+      wrapper.vm.ttsProvider = 'openai';
+      wrapper.vm.ttsApiKeyInput = 'same-key';
+      pending.resolve?.();
+      await save;
+      expect(wrapper.vm.ttsProvider).toBe('openai');
+      expect(wrapper.vm.ttsApiKeyInput).toBe('same-key');
+      expect(Notify.create).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'positive' }));
+    });
+
+    it('does not clear a TTS draft edited only in whitespace while save is pending', async () => {
+      const pending: { resolve?: () => void } = {};
+      const mutate = vi.fn(
+        () =>
+          new Promise<{ success: boolean }>((resolve) => {
+            pending.resolve = () => resolve({ success: true });
+          }),
+      );
+      await seedSettings(SAVED_ELEVENLABS, mutate);
+      signIn();
+      wrapper.vm.ttsApiKeyInput = ' synthetic-key ';
+      const save = wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+      wrapper.vm.ttsApiKeyInput = 'synthetic-key';
+      pending.resolve?.();
+      await save;
+      expect(wrapper.vm.ttsApiKeyInput).toBe('synthetic-key');
+    });
+
+    it('keeps newer server selections from the post-save refresh instead of an older acknowledgement', async () => {
+      await seedSettings(SAVED_ELEVENLABS);
+      signIn();
+      await flushPromises();
+      wrapper.vm.ttsApiKeyInput = 'synthetic-key';
+      wrapper.vm.ttsModel = 'eleven_multilingual_v2';
+      vi.spyOn(queryClient, 'invalidateQueries').mockImplementationOnce(async () => {
+        settingsData.value = {
+          provider: 'openai',
+          voiceId: 'alloy',
+          model: 'gpt-realtime-2.1-mini',
+          hasApiKey: true,
+          revocationGeneration: null,
+        };
+        await flushPromises();
+      });
+      await wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+      expect(wrapper.vm.ttsApiKeyInput).toBe('');
+      expect(wrapper.vm.ttsProvider).toBe('openai');
+      expect(wrapper.vm.ttsModel).toBe('gpt-realtime-2.1-mini');
+    });
+
     it('clears an unchanged submitted key after success so later hydration applies', async () => {
       const mutate = vi.fn().mockResolvedValue({ success: true });
       await seedSettings(null, mutate);
@@ -725,7 +798,15 @@ describe('TtsSection', () => {
 
       await wrapper.vm.saveSettingsHandler();
 
-      expect(mutate).toHaveBeenCalledWith('elevenlabs', 'tts-key', undefined, undefined, 'user-1');
+      expect(mutate).toHaveBeenCalledWith(
+        'elevenlabs',
+        'tts-key',
+        undefined,
+        undefined,
+        'user-1',
+        null,
+        expect.any(Function),
+      );
       expect(Notify.create).toHaveBeenCalledWith({
         type: 'positive',
         message: 'TTS settings saved successfully',
@@ -828,6 +909,308 @@ describe('TtsSection', () => {
     });
   });
   describe('credential operation state', () => {
+    it('captures the TTS generation at click before delayed auth resolves', async () => {
+      const userId = 'tts-captured-generation';
+      authStore.user = {
+        id: userId,
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      authStore.setSession({ user: authStore.user });
+      settingsData.value = {
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: true,
+        revocationGeneration: 7,
+      };
+      await flushPromises();
+      const actual =
+        await vi.importActual<typeof import('@/services/ttsService')>('@/services/ttsService');
+      vi.mocked(saveTTSSettings).mockImplementationOnce(actual.saveTTSSettings);
+      let resolveAuth!: (_value: Awaited<ReturnType<typeof fetchAuthSession>>) => void;
+      vi.mocked(fetchAuthSession).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAuth = resolve;
+          }),
+      );
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      wrapper.vm.ttsApiKeyInput = 'synthetic-key';
+      const saving = wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+      settingsData.value = { ...(settingsData.value as object), revocationGeneration: 8 };
+      resolveAuth({
+        tokens: { idToken: { toString: () => 'synthetic-token', payload: { sub: userId } } },
+      } as never);
+      await saving;
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({
+        apiKey: 'synthetic-key',
+        expectedGeneration: 7,
+      });
+    });
+
+    it('a stale TTS save keeps its draft, refreshes settings, and does not retry', async () => {
+      const userId = 'tts-stale-save';
+      authStore.user = {
+        id: userId,
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      authStore.setSession({ user: authStore.user });
+      vi.mocked(saveTTSSettings).mockRejectedValueOnce(new CredentialMutationRejected(409));
+      wrapper.vm.ttsApiKeyInput = 'synthetic-draft';
+      const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
+      await wrapper.vm.saveSettingsHandler();
+      expect(saveTTSSettings).toHaveBeenCalledTimes(1);
+      expect(wrapper.vm.ttsApiKeyInput).toBe('synthetic-draft');
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ttsKeys.settings(userId) });
+    });
+
+    it('identifies the saved TTS slot separately from a different selected provider', async () => {
+      const userId = 'tts-different-selected-provider';
+      authStore.user = {
+        id: userId,
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      authStore.setSession({ user: authStore.user });
+      settingsData.value = {
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: true,
+      };
+      await flushPromises();
+      wrapper.vm.ttsProvider = 'openai';
+      await flushPromises();
+      expect(wrapper.text()).toContain(
+        'Remove affects the saved TTS key regardless of the provider selected above',
+      );
+      expect(wrapper.text()).toContain('Saved key provider: ElevenLabs');
+      await wrapper.vm.removeKeyHandler();
+      expect(deleteTTSSettingsKey).toHaveBeenCalledWith(userId, expect.any(Function));
+    });
+
+    it('offers provider-neutral TTS removal when saved provider is unknown', async () => {
+      const userId = 'tts-unknown-saved-provider';
+      authStore.user = {
+        id: userId,
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      authStore.setSession({ user: authStore.user });
+      wrapper.unmount();
+      vi.mocked(useTTSSettingsQuery).mockReturnValue({
+        data: ref(null),
+        isPending: ref(false),
+        isError: ref(true),
+        isSuccess: ref(false),
+        isFetching: ref(false),
+      } as never);
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper.text()).toContain(
+        'Remove affects the saved TTS key regardless of the provider selected above',
+      );
+      expect(wrapper.text()).not.toContain('Saved key provider:');
+      expect(wrapper.find('[data-testid="tts-remove-key"]').attributes('disabled')).toBeUndefined();
+      await wrapper.vm.removeKeyHandler();
+      expect(deleteTTSSettingsKey).toHaveBeenCalledWith(userId, expect.any(Function));
+    });
+
+    it('a pre-delete GET and old TTS save acknowledgement cannot restore stale metadata', async () => {
+      const userId = 'tts-stale-get';
+      authStore.user = {
+        id: userId,
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      authStore.setSession({ user: authStore.user });
+      let resolveOldGet!: (_value: unknown) => void;
+      const oldGet = new Promise((resolve) => {
+        resolveOldGet = resolve;
+      });
+      const fresh = {
+        provider: 'elevenlabs',
+        model: 'eleven_v4',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        hasApiKey: false,
+        revocationGeneration: 1,
+      };
+      const fetchSettings = vi.fn().mockReturnValueOnce(oldGet).mockResolvedValue(fresh);
+      const observer = new QueryObserver(queryClient, {
+        queryKey: ttsKeys.settings(userId),
+        queryFn: fetchSettings,
+        retry: false,
+      });
+      const unsubscribe = observer.subscribe(() => {});
+      let resolveSave!: () => void;
+      vi.mocked(saveTTSSettings).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSave = resolve;
+          }),
+      );
+      wrapper.vm.ttsApiKeyInput = 'old-draft';
+      const oldSave = wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+      await wrapper.vm.removeKeyHandler();
+      resolveOldGet({ ...fresh, hasApiKey: true, revocationGeneration: null });
+      resolveSave();
+      await oldSave;
+      await flushPromises();
+      expect(queryClient.getQueryData(ttsKeys.settings(userId))).toEqual(fresh);
+      expect(wrapper.vm.ttsApiKeyInput).toBe('old-draft');
+      unsubscribe();
+    });
+
+    it.each([undefined, -1, 0.5, Number.MAX_SAFE_INTEGER + 1, '1', {}])(
+      'does not send a key with missing or malformed TTS generation %s',
+      async (generation) => {
+        authStore.user = {
+          id: 'user-metadata',
+          email: 'test@example.com',
+          avatar_url: null,
+          preferences: null,
+        };
+        authStore.setSession({ user: authStore.user });
+        const rawData = ref({
+          provider: 'elevenlabs',
+          voiceId: 'ErXwobaYiN019PkySvjV',
+          model: 'eleven_v4',
+          hasApiKey: true,
+          revocationGeneration: generation,
+        });
+        wrapper.unmount();
+        vi.mocked(useTTSSettingsQuery).mockReturnValue({
+          data: rawData,
+          isPending: ref(false),
+          isError: ref(false),
+          isSuccess: ref(true),
+          isFetching: ref(false),
+        } as never);
+        wrapper = mountComponent();
+        await flushPromises();
+        wrapper.vm.ttsApiKeyInput = 'synthetic-key';
+        const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
+        await wrapper.vm.saveSettingsHandler();
+        expect(saveTTSSettings).not.toHaveBeenCalled();
+        expect(wrapper.vm.ttsApiKeyInput).toBe('synthetic-key');
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: ttsKeys.settings('user-metadata') });
+        rawData.value.revocationGeneration = 2;
+        await flushPromises();
+        expect(saveTTSSettings).not.toHaveBeenCalled();
+        await wrapper.vm.saveSettingsHandler();
+        expect(saveTTSSettings).toHaveBeenCalledWith(
+          'elevenlabs',
+          'synthetic-key',
+          expect.any(String),
+          expect.any(String),
+          'user-metadata',
+          2,
+          expect.any(Function),
+        );
+      },
+    );
+
+    it('retains a same-provider TTS key without generation metadata', async () => {
+      authStore.user = {
+        id: 'user-blank-metadata',
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      authStore.setSession({ user: authStore.user });
+      wrapper.unmount();
+      vi.mocked(useTTSSettingsQuery).mockReturnValue({
+        data: ref({
+          provider: 'elevenlabs',
+          voiceId: 'ErXwobaYiN019PkySvjV',
+          model: 'eleven_v4',
+          hasApiKey: true,
+        }),
+        isPending: ref(false),
+        isError: ref(false),
+        isSuccess: ref(true),
+        isFetching: ref(false),
+      } as never);
+      wrapper = mountComponent();
+      await flushPromises();
+      await wrapper.vm.saveSettingsHandler();
+      expect(saveTTSSettings).toHaveBeenCalledWith(
+        'elevenlabs',
+        undefined,
+        expect.any(String),
+        expect.any(String),
+        'user-blank-metadata',
+        undefined,
+        expect.any(Function),
+      );
+    });
+
+    it.each(['save', 'blank', 'remove'] as const)(
+      'does not dispatch TTS %s after A→B→A during authentication',
+      async (operation) => {
+        const userId = `tts-aba-${operation}`;
+        const signInAs = (id: string) => {
+          authStore.user = { id, email: `${id}@example.com`, avatar_url: null, preferences: null };
+          authStore.setSession({ user: authStore.user });
+        };
+        signInAs(userId);
+        settingsData.value = {
+          provider: 'elevenlabs',
+          voiceId: 'ErXwobaYiN019PkySvjV',
+          model: 'eleven_v4',
+          hasApiKey: true,
+        };
+        await flushPromises();
+        const actual =
+          await vi.importActual<typeof import('@/services/ttsService')>('@/services/ttsService');
+        let resolveAuth!: (_value: Awaited<ReturnType<typeof fetchAuthSession>>) => void;
+        vi.mocked(fetchAuthSession).mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveAuth = resolve;
+            }),
+        );
+        const fetchMock = vi.fn();
+        vi.stubGlobal('fetch', fetchMock);
+        if (operation === 'remove') {
+          vi.mocked(deleteTTSSettingsKey).mockImplementationOnce(actual.deleteTTSSettingsKey);
+        } else {
+          vi.mocked(saveTTSSettings).mockImplementationOnce(actual.saveTTSSettings);
+          wrapper.vm.ttsApiKeyInput = operation === 'save' ? 'synthetic-key' : '';
+        }
+        const pending =
+          operation === 'remove' ? wrapper.vm.removeKeyHandler() : wrapper.vm.saveSettingsHandler();
+        await flushPromises();
+        expect(fetchAuthSession).toHaveBeenCalledTimes(1);
+        signInAs('other-user');
+        signInAs(userId);
+        resolveAuth({
+          tokens: { idToken: { toString: () => 'synthetic-token', payload: { sub: userId } } },
+        } as never);
+        await pending;
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(Notify.create).not.toHaveBeenCalledWith(
+          expect.objectContaining({ type: 'positive' }),
+        );
+      },
+    );
+
     it('allows TTS revocation after a proven pre-write 503', async () => {
       authStore.user = {
         id: 'tts-no-write-user',
@@ -845,7 +1228,7 @@ describe('TtsSection', () => {
       wrapper.vm.ttsApiKeyInput = 'synthetic-key';
       await wrapper.vm.saveSettingsHandler();
       await wrapper.vm.removeKeyHandler();
-      expect(deleteTTSSettingsKey).toHaveBeenCalledWith('tts-no-write-user');
+      expect(deleteTTSSettingsKey).toHaveBeenCalledWith('tts-no-write-user', expect.any(Function));
       expect(Notify.create).toHaveBeenCalledWith(
         expect.objectContaining({
           type: 'negative',
@@ -895,19 +1278,21 @@ describe('TtsSection', () => {
         wrapper = mountComponent();
         await flushPromises();
         expect(fetchMock).toHaveBeenCalledTimes(1);
-        expect(wrapper.text()).toContain('outcome is unknown');
+        expect(wrapper.text()).toContain('may still complete');
         if (operation === 'save') {
           await wrapper.vm.removeKeyHandler();
-          expect(deleteTTSSettingsKey).not.toHaveBeenCalled();
+          expect(deleteTTSSettingsKey).toHaveBeenCalledTimes(1);
         } else {
           wrapper.vm.ttsApiKeyInput = 'synthetic-key';
           await wrapper.vm.saveSettingsHandler();
           expect(saveTTSSettings).not.toHaveBeenCalled();
+          expect(wrapper.text()).toContain('uncertain removal may still erase a later save');
+          await wrapper.vm.removeKeyHandler();
+          expect(deleteTTSSettingsKey).toHaveBeenCalledTimes(2);
+          expect(wrapper.vm.uncertainTts).toBe(false);
+          expect(wrapper.text()).toContain('uncertain removal may still erase a later save');
         }
         expect(fetchMock).toHaveBeenCalledTimes(1);
-        expect(Notify.create).not.toHaveBeenCalledWith(
-          expect.objectContaining({ type: 'positive' }),
-        );
       },
     );
 
@@ -924,10 +1309,16 @@ describe('TtsSection', () => {
         model: 'eleven_v4',
         hasApiKey: true,
       };
-      let serverKey = 'old';
+      let serverKey: string | undefined = 'old';
+      let serverGeneration = 0;
+      const capturedGeneration = serverGeneration;
       let finishServerWrite!: () => void;
       const serverWrite = new Promise<void>((resolve) => (finishServerWrite = resolve)).then(() => {
-        serverKey = 'replacement';
+        if (serverGeneration === capturedGeneration) serverKey = 'replacement';
+      });
+      vi.mocked(deleteTTSSettingsKey).mockImplementationOnce(async () => {
+        serverGeneration++;
+        serverKey = undefined;
       });
       vi.mocked(saveTTSSettings).mockRejectedValueOnce(new CredentialMutationOutcomeUnknown());
       wrapper.vm.ttsApiKeyInput = 'replacement';
@@ -935,18 +1326,16 @@ describe('TtsSection', () => {
       wrapper.unmount();
       wrapper = mountComponent();
       await flushPromises();
-      expect(wrapper.text()).toContain('outcome is unknown');
+      expect(wrapper.text()).toContain('may still complete');
       expect(serverKey).toBe('old');
       await wrapper.vm.removeKeyHandler();
-      expect(deleteTTSSettingsKey).not.toHaveBeenCalled();
+      expect(deleteTTSSettingsKey).toHaveBeenCalledTimes(1);
       finishServerWrite();
       await serverWrite;
       vi.useFakeTimers();
       await vi.advanceTimersByTimeAsync(10 * 60_000);
       vi.useRealTimers();
-      await wrapper.vm.removeKeyHandler();
-      expect(deleteTTSSettingsKey).not.toHaveBeenCalled();
-      expect(serverKey).toBe('replacement');
+      expect(serverKey).toBeUndefined();
     });
 
     it('renders unknown status while the settings lookup is pending or failed', async () => {
@@ -984,7 +1373,7 @@ describe('TtsSection', () => {
       expect(wrapper.text()).not.toContain('Not configured');
     });
 
-    it('makes save and remove mutually exclusive at handler entry', async () => {
+    it('allows removal to supersede a pending TTS save', async () => {
       authStore.user = {
         id: 'user-1',
         email: 'test@example.com',
@@ -1007,15 +1396,53 @@ describe('TtsSection', () => {
       const saving = wrapper.vm.saveSettingsHandler();
       await flushPromises();
       await wrapper.vm.removeKeyHandler();
-      expect(deleteTTSSettingsKey).not.toHaveBeenCalled();
+      expect(deleteTTSSettingsKey).toHaveBeenCalledTimes(1);
 
       resolveSave({ success: true });
       await saving;
-      await wrapper.vm.removeKeyHandler();
       expect(deleteTTSSettingsKey).toHaveBeenCalledTimes(1);
+      expect(wrapper.vm.ttsApiKeyInput).toBe('replacement-key');
     });
 
-    it('keeps a remove blocked across a remount while the TTS save is still in flight', async () => {
+    it('an old TTS save cannot clear a newer draft or release a newer operation', async () => {
+      authStore.user = {
+        id: 'tts-operation-identity',
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      authStore.setSession({ user: authStore.user });
+      settingsData.value = {
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: true,
+      };
+      await flushPromises();
+      const completions: Array<() => void> = [];
+      vi.mocked(saveTTSSettings).mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            completions.push(resolve);
+          }),
+      );
+      wrapper.vm.ttsApiKeyInput = 'old-key';
+      const oldSave = wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+      await wrapper.vm.removeKeyHandler();
+      wrapper.vm.ttsApiKeyInput = 'new-key';
+      const newSave = wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+      expect(completions).toHaveLength(2);
+      completions[0]!();
+      await oldSave;
+      expect(wrapper.vm.ttsApiKeyInput).toBe('new-key');
+      expect(wrapper.vm.savingTts).toBe(true);
+      completions[1]!();
+      await newSave;
+    });
+
+    it('allows removal across a remount while the TTS save is still in flight', async () => {
       authStore.user = {
         id: 'user-1',
         email: 'test@example.com',
@@ -1038,23 +1465,19 @@ describe('TtsSection', () => {
       const saving = wrapper.vm.saveSettingsHandler();
       await flushPromises();
 
-      // Leaving and reopening Settings remounts the section while the
-      // replacement PUT is still encrypting; the fresh instance must not
-      // release a remove that the pending PUT would then resurrect.
       wrapper.unmount();
       wrapper = mountComponent();
       await flushPromises();
       expect(wrapper.vm.savingTts).toBe(true);
 
       await wrapper.vm.removeKeyHandler();
-      expect(deleteTTSSettingsKey).not.toHaveBeenCalled();
+      expect(deleteTTSSettingsKey).toHaveBeenCalledTimes(1);
 
       resolveSave({ success: true });
       await saving;
       await flushPromises();
       expect(wrapper.vm.savingTts).toBe(false);
 
-      await wrapper.vm.removeKeyHandler();
       expect(deleteTTSSettingsKey).toHaveBeenCalledTimes(1);
     });
 
