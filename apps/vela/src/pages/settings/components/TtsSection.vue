@@ -410,7 +410,7 @@ const saveSettingsHandler = async () => {
       apiKey ? expectedGeneration : undefined,
       () => sameSession() && isCurrent(),
     );
-    if (!isCurrent()) return;
+    // A settled save can change cached truth even when Remove owns the form.
     const refreshed = await refreshCredentialMetadata<TtsSettings>(
       queryClient,
       ttsKeys.settings(userId),
@@ -454,7 +454,6 @@ const saveSettingsHandler = async () => {
       outcomeUnknown = true;
       markCredentialOperationUncertain(opKey, operation);
     }
-    if (!isCurrent()) return;
     if (
       error instanceof CredentialMutationOutcomeUnknown ||
       (error instanceof CredentialMutationRejected && error.status === 409)

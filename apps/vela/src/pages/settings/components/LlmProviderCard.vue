@@ -281,7 +281,7 @@ async function saveKey() {
         sameSession(generation, userId) &&
         isCurrentCredentialOperation(opKey, operation),
     );
-    if (!isCurrentCredentialOperation(opKey, operation)) return;
+    // A settled save can change cached truth even when Remove owns the form.
     const refreshed = await refreshCredentialMetadata<LlmCredentialStatus>(
       queryClient,
       llmKeys.credentials(userId),
@@ -317,7 +317,6 @@ async function saveKey() {
       outcomeUnknown = true;
       markCredentialOperationUncertain(opKey, operation);
     }
-    if (!isCurrentCredentialOperation(opKey, operation)) return;
     if (
       error instanceof CredentialMutationOutcomeUnknown ||
       (error instanceof CredentialMutationRejected && error.status === 409)

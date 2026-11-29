@@ -1,4 +1,5 @@
 import type { BrowserContext, Page } from '@playwright/test';
+import type { QueryClient } from '@tanstack/vue-query';
 import {
   test,
   expect,
@@ -22,6 +23,14 @@ import { startFenceServer } from './fixtures/fenceServer';
 const GOOGLE_KEY = 'e2e-google-key-0001';
 const OPENAI_KEY = 'e2e-openai-key-0001';
 const TTS_OPENAI_KEY = 'e2e-tts-openai-key-0001';
+
+type FenceReadWitness = {
+  client: QueryClient;
+  raw?: Promise<unknown>;
+  settled: Promise<string>;
+  staleStates: unknown[];
+  staleViews: string[];
+};
 
 const cardHeader = (page: Page, provider: string) =>
   page.getByTestId(`llm-card-${provider}`).locator('.q-expansion-item__container > .q-item');
@@ -1204,6 +1213,13 @@ test.describe('Credential revocation fence', () => {
       const closeServer = await proxyFenceServer(context, purpose, server);
       try {
         apiMock.seedProfile(SYNTHETIC_USER_A);
+        await gotoSettings(page);
+        if (purpose === 'llm') {
+          await openCard(page, 'google');
+          await expect(page.getByTestId('llm-card-google').getByText('Key saved')).toBeVisible();
+        } else {
+          await expect(page.getByText('Configured', { exact: true })).toBeVisible();
+        }
         server.hold('read');
         const oldRequestPromise = page.waitForRequest(
           (request) =>
@@ -1212,15 +1228,42 @@ test.describe('Credential revocation fence', () => {
               .url()
               .includes(purpose === 'llm' ? '/api/credentials/llm' : '/api/tts/settings'),
         );
-        await page.goto('/settings', { waitUntil: 'domcontentloaded' });
-        await expect(page.getByTestId('settings-page')).toBeVisible();
+        await page.evaluate(
+          async ({ purpose, userId }) => {
+            const modulePath = '/src/boot/query.ts';
+            const { queryClient } = (await import(
+              /* @vite-ignore */ modulePath
+            )) as typeof import('../src/boot/query');
+            const queryKey = [purpose, purpose === 'llm' ? 'credentials' : 'settings', userId];
+            const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+            if (!query || typeof query.options.queryFn !== 'function')
+              throw new Error('Missing query');
+            const queryFn = query.options.queryFn;
+            const witness: FenceReadWitness = {
+              client: queryClient,
+              settled: Promise.resolve('not started'),
+              staleStates: [],
+              staleViews: [],
+            };
+            Object.assign(window, { __fenceReadWitness: witness });
+            const pending = query.fetch({
+              ...query.options,
+              queryFn: (context) => {
+                const raw = Promise.resolve(queryFn(context));
+                witness.raw ??= raw;
+                return raw;
+              },
+            });
+            witness.settled = pending.then(
+              () => 'completed',
+              () => 'cancelled',
+            );
+          },
+          { purpose, userId: SYNTHETIC_USER_A.userId },
+        );
         const oldRequest = await oldRequestPromise;
-        const browserSettled = Promise.race([
-          page.waitForEvent('requestfinished', { predicate: (request) => request === oldRequest }),
-          page.waitForEvent('requestfailed', { predicate: (request) => request === oldRequest }),
-        ]);
         await server.started;
-        if (purpose === 'llm') await openCard(page, 'google');
+        expect(oldRequest.method()).toBe('GET');
         const deletion = page.waitForResponse(
           (r) =>
             r.request().method() === 'DELETE' &&
@@ -1234,10 +1277,95 @@ test.describe('Credential revocation fence', () => {
           .getByTestId(purpose === 'llm' ? 'llm-remove-key-google' : 'tts-remove-key')
           .click();
         expect((await deletion).status()).toBe(200);
+        if (purpose === 'llm') {
+          await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
+        } else {
+          await expect(page.getByText('Not configured', { exact: true })).toBeVisible();
+        }
+        const beforeRelease = await page.evaluate(
+          async ({ purpose, userId }) => {
+            const witness = (window as unknown as { __fenceReadWitness: FenceReadWitness })
+              .__fenceReadWitness;
+            const key = [purpose, purpose === 'llm' ? 'credentials' : 'settings', userId];
+            const state = witness.client.getQueryState(key);
+            const target =
+              purpose === 'llm'
+                ? document.querySelector('[data-testid="llm-card-google"]')
+                : document.querySelector('[data-testid="tts-remove-key"]')?.closest('.q-card');
+            if (!target) throw new Error('Missing credential view');
+            const viewObserver = new MutationObserver(() => {
+              for (const badge of target.querySelectorAll('.q-badge')) {
+                const text = badge.textContent?.trim();
+                if (text === (purpose === 'llm' ? 'Key saved' : 'Configured')) {
+                  witness.staleViews.push(text);
+                }
+              }
+            });
+            viewObserver.observe(target, { subtree: true, childList: true, characterData: true });
+            witness.client.getQueryCache().subscribe((event) => {
+              if (JSON.stringify(event.query.queryKey) !== JSON.stringify(key)) return;
+              const data = event.query.state.data as
+                | {
+                    configuredProviders?: string[];
+                    hasApiKey?: boolean;
+                    revocationGenerations?: { google?: number | null };
+                    revocationGeneration?: number | null;
+                  }
+                | undefined;
+              if (
+                data &&
+                (purpose === 'llm'
+                  ? data.configuredProviders?.includes('google') ||
+                    data.revocationGenerations?.google !== 1
+                  : data.hasApiKey || data.revocationGeneration !== 1)
+              ) {
+                witness.staleStates.push(data);
+              }
+            });
+            return {
+              data: state?.data,
+              fetchStatus: state?.fetchStatus,
+              settled: await witness.settled,
+            };
+          },
+          { purpose, userId: SYNTHETIC_USER_A.userId },
+        );
+        expect(beforeRelease.settled).toBe('cancelled');
+        expect(beforeRelease.fetchStatus).toBe('idle');
+        expect(beforeRelease.data).toMatchObject(
+          purpose === 'llm'
+            ? { configuredProviders: [], revocationGenerations: { google: 1 } }
+            : { hasApiKey: false, revocationGeneration: 1 },
+        );
         server.release();
         expect(await server.finished).toBe(200);
-        await browserSettled;
-        expect(['delivered', 'cancelled']).toContain(await closeServer.heldReadSettled);
+        const delivered = await closeServer.heldReadSettled;
+        const observation = await page.evaluate(async () => {
+          const witness = (window as unknown as { __fenceReadWitness: FenceReadWitness })
+            .__fenceReadWitness;
+          if (!witness.raw) throw new Error('Held query did not start');
+          const raw = await witness.raw.then(
+            (data) => ({ outcome: 'completed', data }),
+            () => ({ outcome: 'cancelled' }),
+          );
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          await new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          );
+          return { raw, staleStates: witness.staleStates, staleViews: witness.staleViews };
+        });
+        expect(['delivered', 'cancelled']).toContain(delivered);
+        if (observation.raw.outcome === 'completed') {
+          expect(observation.raw.data).toMatchObject(
+            purpose === 'llm'
+              ? { configuredProviders: ['google'], revocationGenerations: { google: null } }
+              : { hasApiKey: true, revocationGeneration: null },
+          );
+        } else {
+          expect(observation.raw.outcome).toBe('cancelled');
+        }
+        expect(observation.staleStates).toEqual([]);
+        expect(observation.staleViews).toEqual([]);
         if (purpose === 'llm') {
           await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
         } else {
