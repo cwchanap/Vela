@@ -102,6 +102,14 @@ behavior, not a claim about the deployed service.
   in-progress cancellation is disabled, and a rerun retains the original SHA/ref. The concurrency setting
   therefore is not a release interlock: pending-run replacement, original-SHA reruns, stale artifacts,
   direct deployers, and actual rollback behavior all require separate controls.
+- **Test-invoke permission source.** Both the pinned and current CDK source construct
+  `LambdaIntegration(apiLambda)` without overriding `allowTestInvoke`. Installed `aws-cdk-lib`
+  `2.277.0` defaults that option to `true`. An offline synthetic template generated a test-invoke
+  Lambda permission by default; explicitly setting it to `false` omitted that permission while
+  retaining a deployment-stage permission. This does not disable all invocation paths or settle
+  writes. An older CDK deployment or rollback could recreate the permission, so a one-time manual
+  removal is not a durable release interlock. The synthetic template is not proof of deployed
+  CloudFormation state or effective permissions, and no change to the integration is authorized here.
 - **Profile plaintext reinsertion.** At `0fe3a4e0`, `preserveStoredLlm()` copies the raw stored `llm`
   subtree into a preference write that omits it, so an unrelated profile preference save can preserve or
   reinsert legacy plaintext. The pinned write that replaces the preferences map is version-conditioned
