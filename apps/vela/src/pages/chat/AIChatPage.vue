@@ -172,6 +172,7 @@ const queryClient = useQueryClient();
 const {
   credentialStatusQuery,
   configuredProviders,
+  ensureProviderConfigured,
   refetch: refetchCredentialStatus,
   isPending: credentialsPending,
   isError: credentialsError,
@@ -606,8 +607,14 @@ const activeProviderConfigured = computed(() =>
 // Availability must hold on the current snapshot both before saving and
 // again immediately before generate: the awaited save gives Settings time to
 // change (e.g. a removed key), and there is no silent shared-server-key
-// fallback when the user's credential status is unconfirmed or missing.
-const ensureSendable = (pair: LlmModelPair, selection: LlmSelection): boolean => {
+// fallback when the user's credential status is unconfirmed or missing. A
+// missing provider on an otherwise successful snapshot gets one fresh read
+// before the send is declined — the key may postdate the cached status.
+const ensureSendable = async (
+  pair: LlmModelPair,
+  selection: LlmSelection,
+  refreshOnMiss = true,
+): Promise<boolean> => {
   if (credentialsPending.value) {
     $q.notify({
       type: 'info',
@@ -622,12 +629,19 @@ const ensureSendable = (pair: LlmModelPair, selection: LlmSelection): boolean =>
     });
     return false;
   }
-  if (!configuredProviders.value.includes(selection.provider)) {
+  // Callers that just awaited a status refetch pass refreshOnMiss=false: the
+  // snapshot is already fresh and a missing provider is confirmed.
+  const providerReady = refreshOnMiss
+    ? await ensureProviderConfigured(selection.provider)
+    : configuredProviders.value.includes(selection.provider);
+  if (!providerReady) {
     $q.notify({
       type: 'warning',
-      message: `No API key saved for ${
-        LLM_PROVIDER_REGISTRY[selection.provider].label
-      }. Add one in Settings.`,
+      message: credentialsError.value
+        ? 'API key status could not be checked. Retry the check before sending.'
+        : `No API key saved for ${
+            LLM_PROVIDER_REGISTRY[selection.provider].label
+          }. Add one in Settings.`,
     });
     return false;
   }
@@ -658,11 +672,14 @@ const onSend = async (draft: string) => {
   const activePair: LlmModelPair = chat.activeModel ?? { ...llmSettings.llm.defaultModel };
   const thinkingOverride = chat.thinkingOverride;
   const activeSelection = llmSettings.selectionFor(activePair);
-  if (!ensureSendable(activePair, activeSelection)) return;
-
+  // The credential refresh inside ensureSendable awaits, so the operation
+  // identity is claimed before it: a racing send or session change must not
+  // let this continuation persist or generate for a superseded context.
   const opGen = chat.nextGeneration();
   const sessionGen = auth.sessionGeneration;
   const isStale = () => isStaleOperation(opGen, sessionGen);
+  if (!(await ensureSendable(activePair, activeSelection))) return;
+  if (isStale()) return;
   chat.addMessage({ type: 'user', content });
   input.value = '';
   chat.setLoading(true);
@@ -709,7 +726,7 @@ const onSend = async (draft: string) => {
     // must not start paid generation or surface guidance in the replacement
     // session merely because the subject string matches again.
     if (isStale()) return;
-    if (!ensureSendable(activePair, requestSelection)) return;
+    if (!(await ensureSendable(activePair, requestSelection, false))) return;
     const thinking = thinkingOverride ?? requestSelection.thinking;
     // Snapshot immediately before generate: cache evidence is dated from
     // request start, not response completion.

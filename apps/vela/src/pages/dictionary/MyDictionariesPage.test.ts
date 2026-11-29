@@ -700,6 +700,50 @@ describe('MyDictionariesPage', () => {
       expect(analyzeInput).not.toHaveProperty('thinking');
     });
 
+    it('refreshes credential status once before analyzing when the cached snapshot misses the provider', async () => {
+      const { llmClient } = await import('@/services/llm');
+      vi.mocked(llmClient.credentialStatus)
+        .mockResolvedValueOnce({ configuredProviders: [] })
+        .mockResolvedValue({ configuredProviders: ['google'] });
+      await streamFrames([
+        {
+          type: 'metadata',
+          sentence: '日本語を勉強しています',
+          provider: 'google',
+          model: 'gemini-3.8-flash',
+        },
+        { type: 'chunk', text: 'fresh key found' },
+      ]);
+      wrapper = mountComponent();
+      await flushPromises();
+
+      await wrapper.vm.handleAskAI(mockEntry);
+      await flushPromises();
+
+      // Mount read plus exactly one refresh-on-miss; the stream then runs.
+      expect(llmClient.credentialStatus).toHaveBeenCalledTimes(2);
+      expect(llmClient.analyzeSentenceStream).toHaveBeenCalledTimes(1);
+      expect(wrapper.vm.analysisResult?.analysis).toBe('fresh key found');
+    });
+
+    it('declines analysis when the refreshed credential status still misses the provider', async () => {
+      const { llmClient } = await import('@/services/llm');
+      vi.mocked(llmClient.credentialStatus).mockResolvedValue({ configuredProviders: [] });
+      wrapper = mountComponent();
+      await flushPromises();
+
+      await wrapper.vm.handleAskAI(mockEntry);
+      await flushPromises();
+
+      expect(llmClient.credentialStatus).toHaveBeenCalledTimes(2);
+      expect(llmClient.analyzeSentenceStream).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith({
+        type: 'warning',
+        message: 'No API key saved for this provider. Add one in Settings.',
+        position: 'top',
+      });
+    });
+
     it('keeps partial text visible but flags an error when the stream ends without done', async () => {
       const { llmClient } = await import('@/services/llm');
       vi.mocked(llmClient.analyzeSentenceStream).mockImplementation(async (_input, onEvent) => {
@@ -785,6 +829,8 @@ describe('MyDictionariesPage', () => {
 
       const first = wrapper.vm.handleAskAI(mockEntry);
       const second = wrapper.vm.handleAskAI({ ...mockEntry, sentence: '違う文' });
+      // The credential check awaits before streaming starts.
+      await flushPromises();
 
       expect(calls).toHaveLength(2);
       expect(calls[0].input.signal.aborted).toBe(true);
@@ -831,6 +877,8 @@ describe('MyDictionariesPage', () => {
       await flushPromises();
 
       void wrapper.vm.handleAskAI(mockEntry);
+      // The credential check awaits before the stream (and its signal) exists.
+      await flushPromises();
       expect(signals[0].aborted).toBe(false);
 
       // Leaving the page abandons the result — the upstream stream must not
