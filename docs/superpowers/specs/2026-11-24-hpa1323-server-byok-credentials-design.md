@@ -1,246 +1,181 @@
-# HPA-1323 — Server-side BYOK credentials
+# HPA-1323 — secure server-side BYOK credentials
 
-**Date:** 2026-11-24
+**Status:** implementation design, simplified for the current hobby-project stage  
+**Delivery:** one PR, [#106](https://github.com/cwchanap/Vela/pull/106)
 
-**Status:** Design and implementation plan, revised after [pass 1](https://github.com/cwchanap/Vela/pull/106#pullrequestreview-6067727709), [pass 2](https://github.com/cwchanap/Vela/pull/106#pullrequestreview-6068231886), and the user-approved Task 8 revocation fence. The fence is not implemented; product implementation and acceptance are pending. Production cutover is blocked pending the separately reviewed design described in §7.
+This document replaces the earlier exhaustive version. Detailed historical analysis remains in Git history. The implementation keeps the security boundaries that matter while using a much simpler maintenance-window cutover.
 
-**Linear:** [HPA-1323](https://linear.app/cwchanap/issue/HPA-1323)
+## 1. Goals
 
-**Implementation plan:** [Single-PR plan](../plans/2026-11-24-hpa1323-server-byok-credentials.md)
+- Store user-supplied LLM and TTS provider keys encrypted on the server.
+- Never return a saved key to a client after submission.
+- Keep LLM and TTS credentials independent, even when they use the same provider.
+- Resolve keys only in the authenticated backend immediately before provider use.
+- Remove legacy plaintext fields without migrating them into ciphertext; users re-enter rotated keys.
+- Preserve model/thinking/voice preferences, history, dictionaries, and cached audio.
 
-**Base inspected:** `main` at `0fe3a4e0b9a8c404b5673490f88fcbfccadc5372`
+## 2. Non-goals
 
-**Delivery:** Keep this design, implementation, infrastructure, tests and acceptance evidence in the same draft PR. Do not merge the documentation separately or open another implementation PR for this ticket.
+- App-funded shared provider keys or billing/quota infrastructure.
+- A standalone credential service, per-user KMS keys, Secrets Manager resources, or custom envelope encryption.
+- Backward compatibility with raw-key profile/inference contracts.
+- Zero-downtime migration, replacement serving tables, GSI type guards, or formal proof of every historical write.
+- New providers/models, a broad Settings redesign, or unrelated security hardening.
 
-## 1. Goal and scope
+## 3. Storage and encryption
 
-Store each user's provider API keys encrypted on the server, then resolve them inside the existing authenticated backend when a feature needs them. After submission, the browser receives configuration status instead of the saved key. LLM and TTS credentials stay independent even when both use the same provider.
+### LLM
 
-The product shape stays small:
+Use `vela-llm-credentials`, keyed by:
 
-- LLM has one saved key per supported provider. Chat and sentence analysis use that provider's LLM key.
-- TTS has one selected provider and one saved TTS key per user. A provider switch requires a replacement TTS key.
-- Model, thinking and voice preferences remain non-secret settings. Credential operations do not participate in profile-preference reconciliation.
-- A saved key is persisted, not provider-validated. Provider authentication or permission failures appear when a feature is used.
-- This is BYOK throughout the affected paths. A missing or rejected user key must never select an app-funded credential.
+- partition key: `user_id` — verified Cognito subject;
+- sort key: `provider`.
 
-This ticket includes the server storage/API, existing feature integrations, Settings controls, infrastructure, removal of active legacy plaintext fields, and automated/MCP acceptance. It does not add providers, billing, a standalone secrets service, a per-provider TTS key library, a new Settings layout, or native-specific work. It introduces no art or SFX.
+Each item stores KMS ciphertext, timestamps, and revocation-generation metadata. Status reads return only configured-provider metadata and generation values.
 
-## 2. Current behavior and related work
+### TTS
 
-The inspected code has three different credential paths:
+Keep one independent encrypted credential in the existing `vela-tts-settings` row beside provider, model, and voice. This keeps replacement of provider/key/model/voice in one atomic DynamoDB update without a cross-table transaction.
 
-| Area                         | Current behavior                                                                                                                          | Change                                                                                                                      |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| LLM preferences              | `preferences.llm.keys` is stored in profiles, returned to the client and loaded into Pinia.                                               | Remove keys from preferences and all profile responses; keep thinking/default-model choices.                                |
-| Chat and dictionary analysis | The client sends `apiKey` with inference requests. Chat also has shared Google/OpenRouter key fallback and `/capabilities`.               | Resolve the authenticated user's saved LLM credential on the server; replace fallback capabilities with user-scoped status. |
-| TTS                          | The server already loads the user's saved key and returns `hasApiKey`, but stores plaintext `api_key` alongside its provider/model/voice. | Replace the plaintext field with KMS ciphertext in the same row; add explicit key removal.                                  |
+### KMS
 
-The existing profile path also has two traps: `preserveStoredLlm()` copies raw stored LLM data, and successful profile PUT can return the raw committed record when sanitization fails. Both paths must become secret-free before the cleanup runs. Removing a TypeScript field alone does not fix them.
+Use one customer-managed symmetric KMS key for the environment. Encrypt and decrypt with the exact non-secret context:
 
-[HPA-755](https://linear.app/cwchanap/issue/HPA-755) established the current provider cards and separate TTS settings. [HPA-824](https://linear.app/cwchanap/issue/HPA-824) / [draft PR #103](https://github.com/cwchanap/Vela/pull/103) covers remaining profile reconciliation work. Preserve `preferences_version` CAS, the complete-read/write contract and current session protections for non-secret preferences. Adapt key-based fixtures to thinking/default-model changes. Recheck that PR before implementation; this ticket neither depends on its documentation merging nor implements its unrelated reconciliation changes.
-
-## 3. Major decisions
-
-| Decision            | Chosen approach                                                                                                                                                                          | Reason                                                                                                                                                   |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Storage layout      | Add an LLM credentials table; keep TTS ciphertext in the existing TTS settings row.                                                                                                      | LLM secrets leave profiles, while TTS provider/key/model/voice remain one atomic record. No cross-table transaction or TTS settings migration is needed. |
-| Encryption          | Direct symmetric AWS KMS encryption with one customer-managed KMS key per environment.                                                                                                   | Fits short provider keys and avoids managing an application master secret or a custom envelope format.                                                   |
-| Purpose separation  | Separate LLM/TTS records plus KMS encryption context containing application, user, purpose and provider.                                                                                 | The same provider can have different credentials for each purpose.                                                                                       |
-| Runtime             | One small backend helper module plus the existing DynamoDB repositories and provider adapters.                                                                                           | No extra service, queue, cache or generic credential framework.                                                                                          |
-| Client reads        | LLM configured-provider IDs and per-provider revocation generations; TTS `hasApiKey`, selections and its generation.                                                                     | Clients need availability and a non-secret removal fence, not a key value or fingerprint.                                                                |
-| Replacement/removal | Nonblank explicit replacement conditioned on its captured generation; explicit deletion atomically advances the per-slot generation. Saves at the same generation remain last-committed. | A blank field cannot erase a key; a pre-removal save cannot restore it after a committed removal across clients.                                         |
-| Cutover             | Remove legacy plaintext and require key re-entry.                                                                                                                                        | There are no production-user compatibility requirements; dual reads/writes and secret migration add unnecessary work.                                    |
-| Delivery            | One draft PR for design, implementation and evidence.                                                                                                                                    | Keeps the cross-layer change reviewable as one task.                                                                                                     |
-
-The physical layout refines the ticket's original “dedicated credential store” wording: both purposes are outside profile preferences, but they need not share a table. Putting every credential in a new table would require either moving TTS settings or coordinating two writes; neither helps this feature. Per-user KMS/Secrets Manager resources and application-managed AES keys are also unnecessary for the agreed scope.
-
-### Protection boundary and cost
-
-Application-level ciphertext protects keys in database reads/exports that do not also have KMS decryption access. DynamoDB's own at-rest encryption is transparent to an authorized table read, so it does not provide this boundary by itself. The running backend must be able to recover keys for outbound provider calls; compromise of that runtime or its permitted identity remains outside this protection. See [DynamoDB encryption at rest](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/EncryptionAtRest.html).
-
-Direct KMS adds one Encrypt call per nonblank save and one Decrypt call per uncached provider invocation. Status reads and ordinary settings edits do not call KMS. There is a fixed customer-managed-key charge plus request charges; use [current AWS KMS pricing](https://aws.amazon.com/kms/pricing/) when provisioning. Do not add a plaintext cache to save requests. Automatic key rotation, a credential audit product and additional hardening are deferred.
-
-## 4. Data and encryption contract
-
-| Store                       | Primary key                          | Stored fields                                                                                                                              |
-| --------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| New LLM credentials table   | Partition `user_id`; sort `provider` | Optional Binary `encrypted_api_key`, numeric `revocation_generation` after a removal, `created_at`, `updated_at`                           |
-| Existing TTS settings table | Partition `user_id`                  | Existing `provider`, `model`, `voice_id`, timestamps; optional Binary `encrypted_api_key`, numeric `revocation_generation` after a removal |
-
-Only supported provider enums may be written. LLM provider `google` and TTS provider `gemini` retain their existing identifiers; do not create a new shared provider registry. Metadata reports a configured credential when the relevant ciphertext exists. It makes no claim about provider validity or current KMS availability.
-
-The helper in `apps/vela-api/src/credentials.ts` exposes a small server-only interface:
-
-```ts
-type CredentialContext =
-  | { userId: string; purpose: 'llm'; provider: LlmProvider }
-  | { userId: string; purpose: 'tts'; provider: TtsProvider };
-
-encryptApiKey(context: CredentialContext, apiKey: string): Promise<Uint8Array>;
-decryptApiKey(context: CredentialContext, ciphertext: Uint8Array): Promise<string>;
-resolveLlmApiKey(userId: string, provider: LlmProvider): Promise<string | null>;
+```text
+app=vela
+userId=<cognito-sub>
+purpose=llm|tts
+provider=<provider-id>
 ```
 
-Implementation rules:
+Trim submissions and enforce KMS's 4,096-byte plaintext limit. No plaintext cache, custom ciphertext format, shared fallback, or browser AWS permission is allowed. The backend fails closed when the KMS key configuration is absent.
 
-- Trim the submitted string, then validate **1–4,096 UTF-8 bytes**, using byte length rather than JavaScript character count. Direct symmetric KMS Encrypt has this limit; see the [Encrypt API](https://docs.aws.amazon.com/kms/latest/APIReference/API_Encrypt.html).
-- Use `EncryptionContext: { app: 'vela', userId, purpose, provider }` for both Encrypt and Decrypt. Derive user identity from verified Cognito authentication, never request data. Context is logged by AWS, so it must contain no API key or email; see [KMS encryption context](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html).
-- Store the SDK ciphertext bytes directly. Do not add a custom encryption envelope, application master key or client-side encryption layer.
-- Use the backend AWS identity and lazy KMS client; read `CREDENTIALS_KMS_KEY_ARN` at call time and fail safely if absent. Add the LLM table to existing `TABLE_NAMES`, defaulting to `vela-llm-credentials` (same CDK name). Export nondefault resource names/region/endpoint before importing local Hono, because static imports precede its manual dotenv loading. Do not rely on development-only `c.env` in Lambda.
-- Keep raw keys transient in credential submission handling and the outbound provider invocation. Do not put them in logs, normal API responses, profile objects, query caches or a process-wide decrypted-key cache.
-- Metadata queries use strongly consistent reads without decryption and return `Cache-Control: private, no-store`. The per-slot removal fence below replaces the former unrestricted last-committed-write decision; saves with the same generation still use last-committed-write semantics.
+## 4. Authentication and API boundary
 
-Add the LLM repository alongside the existing repositories in `dynamodb.ts`: metadata list, `get`, conditional `put`, and fenced removal, all scoped by user. Follow the existing table-name convention above. Preserve the existing TTS repository rather than adding a second persistence abstraction.
+All credential operations require Cognito authentication and derive ownership from `c.get('userId')`. No endpoint accepts a caller-supplied user ID.
 
-### Revocation generation and atomic writes
+### LLM operations
 
-The slot is `(verified Cognito sub, LLM provider)` for LLM and `(verified Cognito sub, TTS purpose)` for TTS, independent of the selected TTS provider. Its initial generation is `null` only when the `revocation_generation` attribute is absent, even if the row and ciphertext already exist. Persisted generations are non-negative safe integers up to `Number.MAX_SAFE_INTEGER`; `null` is never stored. Stored strings, null attributes, fractions, negative values, non-finite or unsafe numbers and overflow are errors, never a fallback to `null`. Preserve exact DynamoDB numeric validation before conversion so a rounded unsafe value cannot be accepted. Do not echo invalid values. A DELETE at the maximum or against corrupt storage fails closed with a sanitized service error and does not remove ciphertext or alter settings.
+- status: list configured providers and revocation generations;
+- save/replace: submit a new key plus the already loaded expected generation;
+- remove: remove ciphertext and advance the generation, including for an absent slot.
 
-Each DELETE, even for an absent key/row, atomically sets generation to 1 from absence or increments the validated numeric value by one, and removes ciphertext in the **same** `UpdateItem`; TTS also removes legacy `api_key`, leaving provider/model/voice untouched. Keep the resulting non-secret tombstone permanently: no TTL, cleanup or physical row deletion. This explicitly supersedes the former TTS no-placeholder rule. A generation-only TTS row is an **internal fence-only tombstone**, not configured settings: GET returns the same defaults and `hasApiKey: false` as an absent row, plus the numeric generation; generation and audio lookup take the same absent-settings path without extra S3 or provider calls. Rows with real selections remain real settings after key removal and preserve their cached-audio behavior.
+### TTS operations
 
-Use a strongly consistent read of the exact generation followed by a single conditional update matching either attribute absence or the validated previous value. Only after an unambiguous conditional failure may removal re-read and retry with a bounded safe policy. Every committed removal attempt, including a later explicit retry after an unknown outcome, advances the current value. Never issue an unconditional absolute counter assignment, reset a counter or reuse a request token: a delayed retry cannot restore an older generation (no ABA). If retries cannot complete, return a sanitized failure without claiming removal succeeded. Reads and the conditional update are on the existing same item; no cross-item transaction or resource is added.
+- settings/status: provider, model, voice, `hasApiKey`, and generation only;
+- selection read: non-secret provider/model/voice metadata for playback/settings fallback;
+- key-bearing save: expected generation is required and provider/key/model/voice are updated atomically;
+- settings-only save with blank key: retain only an existing ciphertext for the same provider;
+- remove: advance generation and remove ciphertext while retaining provider/model/voice.
 
-A key-bearing save requires a valid captured `expectedGeneration` before KMS. Metadata and storage use `number | null`, but on write the non-null value must be a canonical unsigned decimal string with exact numeric roundtrip and `Number.isSafeInteger`; `null` remains null. Reject all numeric JSON values, missing values, leading zeros, fractions, exponents, unsafe and malformed strings. JSON numeric decoding may round before validation; the string representation prevents that ambiguity. After encryption, one conditional `UpdateItem` writes ciphertext (and TTS settings) only when the stored generation equals that value; `null` matches **attribute absence only**. It never changes the generation. An unambiguous condition mismatch is a fixed sanitized `409`; that attempt changed no ciphertext or settings. Thus a save whose captured generation predates a committed DELETE cannot commit afterward, whether its submission or KMS work was delayed. A save that commits first is removed by the DELETE. Saves sharing a generation can both commit normally; the last committed save wins. A DELETE is not click-order serialization: a delayed unconditional DELETE may erase a newer save, including one submitted after the user clicked Remove.
+Credentials are submitted only through explicit save/replace actions. Saved keys are never returned, revealed, exported, or included in ordinary profile, chat, dictionary, or TTS requests.
 
-**Conditional-update retry boundary:** Configure all conditional credential `UpdateItem`s for a single wire attempt (`maxAttempts: 1`), including LLM/TTS key saves, fenced removals and blank-key TTS retention updates; use a suitably configured DynamoDB client or equivalent supported SDK configuration, without a new AWS resource. Do not transparently replay them in the SDK, application, client or intermediary. A read may be retried safely. Classify a timeout, transport failure, lost acknowledgement or otherwise ambiguous write as **outcome unknown**, not a no-write 409 or `mutationOutcome: 'not_started'`; do not automatically repeat it. A 409/no-change claim is valid only for a definitive conditional rejection with no earlier ambiguous attempt in that logical operation. This matters when a save commits, loses its acknowledgement and a DELETE then commits: an SDK replay could conflict even though the save changed TTS provider/model/voice, which removal retains. A later explicit removal retry starts a fresh operation and advances the generation if it commits; no GET or timer proves the first operation settled.
+## 5. Revocation and concurrency semantics
 
-Prove the single-wire-attempt configuration with a real, unmocked DynamoDB SDK/document client on the actual production client-construction path and an injected fake request handler **below the SDK retry middleware**. Count handler dispatches, not calls to `send`; exercise retryable service/transport failures, a lost acknowledgement, key saves/removals for both purposes and TTS metadata-only retention. Each conditional `UpdateItem` attempt must produce exactly one handler dispatch; a new DELETE attempt after a definitive conditional rejection is separately counted. An isolated test-only control with retries enabled must demonstrate that the handler can observe multiple dispatches. No real network or credential discovery is permitted in these tests.
+The server-side generation is a small revocation fence:
 
-### Infrastructure
+- a key-bearing save succeeds only when its expected generation still matches;
+- a confirmed remove advances the generation, so an earlier-generation save cannot later commit;
+- a stale save returns conflict and is never auto-replayed;
+- same-generation concurrent saves remain last-commit-wins;
+- ambiguous network outcomes remain unknown to the client;
+- a provider request that already acquired plaintext may finish after removal.
 
-Add the on-demand LLM table and symmetric KMS key through the current CDK stacks. Follow existing table backup/removal conventions; set the KMS key to retain on stack removal so a routine stack change cannot schedule loss of decryption access. Pass `LLM_CREDENTIALS_TABLE_NAME` and `CREDENTIALS_KMS_KEY_ARN` to the API Lambda and grant only the table operations and KMS Encrypt/Decrypt it needs. Remove the now-unused LLM `dynamodb:DeleteItem` permission; fenced removal uses `UpdateItem`. Replace the broad runtime TTS table grant with scoped `dynamodb:GetItem` and `dynamodb:UpdateItem`, with no whole-item put/delete permission. The browser receives neither KMS permissions nor key material. Existing deployment/test operator access remains operational infrastructure.
+The client captures user, session generation, slot generation, and draft synchronously for each key-bearing click. It must not fetch a generation and later bind it to an earlier click. Pending callbacks from an old account/session cannot clear a newer draft or report a misleading result.
 
-Add `@aws-sdk/client-kms` using the existing AWS SDK dependency convention. Keep the Lambda build pattern and verify its runtime KMS import resolves. Remove obsolete provider-key environment wiring from the affected backend and frontend examples, including `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `ELEVENLABS_API_KEY` and the old `VITE_*_API_KEY` entries. Remove the unused `ELEVENLABS_API_KEY` Lambda environment entry as well as obsolete backend Env/buildEnv and config/example references. Google OAuth client configuration is unrelated and stays intact.
+This fence protects normal application races. It is not used as formal proof for the one-time production maintenance cutover.
 
-### Pre-merge resource bootstrap (implementation only)
+## 6. Feature integration
 
-Vela has one deployed environment with fixed table names; local live E2E uses the deployed resources under a dedicated test Cognito account. Provision **only DatabaseStack** during implementation. Use the authorized deploy identity, explicit intended account/region, and deployment configuration (including existing DSQL protection settings). Build the Lambda asset and use a real built SPA directory (or an explicit existing local synth-only asset directory); `app.ts` constructs AuthStack and StaticWebStack even for a database-only selection. `AuthStack` requires `GOOGLE_OAUTH_CLIENT_ID` or `ALLOW_LOCAL_OAUTH_PLACEHOLDERS=true`. The placeholder is safe only because these commands select DatabaseStack exclusively and do not deploy AuthStack. From the repository root, build Lambda first with `bun --cwd=packages/cdk run lambda:build`; from `packages/cdk` run:
+- Chat and dictionary analysis resolve the selected LLM provider key using the Cognito subject before any upstream request; analysis resolves it before opening SSE.
+- TTS checks the existing S3 cache before decrypting. Uncached generation decrypts immediately before the provider request.
+- Cached audio retrieval remains available after key removal.
+- Missing credentials produce actionable configuration errors and no shared paid fallback.
+- Provider adapters keep their existing internal key arguments; raw keys disappear only from public/client contracts.
 
-```bash
-# Set SPA_DIST_PATH to an existing absolute SPA/synth asset directory.
-ALLOW_LOCAL_OAUTH_PLACEHOLDERS=true CDK_SPA_DIST_PATH="$SPA_DIST_PATH" bunx aws-cdk diff DatabaseStack --exclusively
-# Proceed only after inspecting the additive-only diff and serializing with main deploys.
-ALLOW_LOCAL_OAUTH_PLACEHOLDERS=true CDK_SPA_DIST_PATH="$SPA_DIST_PATH" bunx aws-cdk deploy DatabaseStack --exclusively
-```
+## 7. Profile and validation boundary
 
-Proceed only if the diff adds the new LLM table, retained KMS key and expected additive outputs/policies, with no modification, replacement or deletion of existing resources/exports. Never use the placeholder for an AuthStack or full-app deployment. Add explicit non-secret `CfnOutput`s named `CredentialsKmsKeyArn` and `DynamoDBLlmCredentialsTableName` to DatabaseStack and assert them in `database-stack.test.ts`. Read the values from the deployed stack outputs (e.g. `aws cloudformation describe-stacks --stack-name DatabaseStack --region "$AWS_REGION" --query 'Stacks[0].Outputs'`); map them to `CREDENTIALS_KMS_KEY_ARN` and `LLM_CREDENTIALS_TABLE_NAME` for the local runner. The Lambda IAM grants/runtime changes go live only in the normal main deployment. These resources are permanent, not disposable test resources. Missing permissions, unexpected diff or unavailable resources block live acceptance. No provisioning is performed during the docs-only revision.
+- Remove `keys` from shared/client `LlmPreferences`.
+- Reject `preferences.llm.keys`, `preferences.llm_keys`, and inference-body `apiKey` explicitly with fixed safe errors.
+- Read old profile rows leniently but project only non-secret thinking/default-model preferences.
+- Profile GET/PUT responses must never return raw malformed stored preferences or secret fields.
+- If a committed profile update cannot be fully sanitized, return a safe incomplete projection and make the client refetch before another preference write.
+- Do not log raw Zod errors, submitted keys, request bodies, SDK/provider messages, ciphertext, or stored provider sentinels.
 
-## 5. Public API and feature behavior
+## 8. Client and Settings behavior
 
-All credential routes require authentication and use `c.get('userId')`. No credential endpoint accepts a user ID or offers raw-key retrieval.
+- Keep separate LLM provider cards and the existing TTS section.
+- Show configured, missing, loading, and retry/error states.
+- Inputs are empty replacement drafts; an eye toggle reveals only the unsaved draft.
+- Save/replace and remove are explicit.
+- A failed save keeps the draft; a successful save clears it only if the user has not typed a newer value.
+- Model selection remains visible when its credential is missing or status is temporarily unknown; the UI does not silently switch defaults.
+- Key Settings sections by user/session generation so account changes drop drafts while retaining signed-out guidance.
+- Raw keys stay in component-local variables and short-lived service calls, not profile state or retained query-mutation variables.
 
-| Route                                   | Input                                                                                                   | Success response/behavior                                                                                                                                            |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/credentials/llm`              | None                                                                                                    | `200 { configuredProviders: LlmProvider[], revocationGenerations: Record<LlmProvider, number \| null> }`; includes every supported provider even when absent/deleted |
-| `PUT /api/credentials/llm/:provider`    | `{ apiKey: string, expectedGeneration: string \| null }`                                                | `200 { provider, configured: true }`; conditional encrypted replacement                                                                                              |
-| `DELETE /api/credentials/llm/:provider` | None                                                                                                    | `200 { provider, configured: false }`; advance generation and remove ciphertext even if absent                                                                       |
-| `GET /api/tts/settings`                 | None                                                                                                    | Preserve `{ hasApiKey, provider, model, voiceId }` and add `revocationGeneration: number \| null`; status is derived only from ciphertext                            |
-| `GET /api/tts/settings/selection`       | None                                                                                                    | `{ hasApiKey, provider, model, voiceId }` only; no generation, secret, or ciphertext                                                                                  |
-| `POST /api/tts/settings`                | Existing provider/model/voice fields; a nonblank `apiKey` requires `expectedGeneration: string \| null` | Preserve the existing success response; apply the atomic rules below                                                                                                 |
-| `DELETE /api/tts/settings/key`          | None                                                                                                    | `200 { success: true }`; advance generation and remove credential, retaining provider/model/voice                                                                    |
+## 9. Legacy cleanup
 
-All metadata GETs are authenticated, strongly consistent and `Cache-Control: private, no-store`; a corrupted stored generation makes the status read fail closed rather than emit a guessed token. Playback reads only selection metadata. If the TTS status read fails, Settings may read fresh selection metadata for same-provider blank-key retention, but must show status unknown and must not use it as a generation for key saves. Missing or malformed `expectedGeneration` on a key-bearing write returns fixed `400` before KMS, with no fallback for old clients. For unambiguous stale key-save conditions, LLM returns `409 { error: 'Credential changed. Refresh and try again.' }` and TTS returns `409 { error: 'TTS settings changed. Refresh and try again.', code: 'tts_settings_conflict' }`. An ambiguous write instead reports an unknown outcome, not a definitive conflict. Credential mutations must refuse Fetch redirects, including settings-only writes and removals; redirect/network failures are outcome unknown. Blank LLM PUT is invalid (`400`); the UI makes no credential request for an empty replacement field. Blank/omitted TTS key retains its current same-provider key under the existing save contract without requiring a generation. Unsupported providers or oversized keys return `400`, signed-out access `401`, unambiguous stale TTS retention `409`, and KMS/storage unavailability a sanitized `503`. Missing LLM configuration returns `400` with `code: 'llm_not_configured'`; retain the existing `tts_not_configured` behavior for TTS. Use `tts_credential_service_unavailable` for credential-store/KMS 503s, distinct from S3 failures. Add the shared error code and the exhaustive `STABLE_ERROR_CODE_MAP` entry (`tts_credential_service_unavailable: 'service_unavailable'`) in `apps/vela-mobile/src/services/mobile-tts.ts`, plus its table-driven regression, together in Task 1. This is shared-contract plumbing only; no native-specific feature or device acceptance. Errors and validation output must never echo submitted keys or raw SDK/provider exceptions.
+Provide a dry-run-by-default, idempotent script that requires explicit region, account, profile table, and TTS table. It performs only conditional targeted `REMOVE` operations for:
 
-LLM status obtains presence and generation from the same strongly read item image; the repository discards ciphertext before returning metadata. A corrupt TTS generation still fails closed for status and DELETE, but cached-audio lookup, generation and blank-key retention read the settings fields without decoding the fence, and retention keeps its existing provider/ciphertext condition.
+- `preferences.llm.keys`;
+- `preferences.llm_keys`;
+- TTS `api_key`.
 
-### LLM consumers
+It preserves unrelated data, timestamps, `preferences_version`, new ciphertext, and revocation tombstones. Before merge, exercise the complete round trip only against uniquely named DynamoDB Local fixture tables.
 
-Remove usable `apiKey` from client request types and replace the existing `apiKey` entry in both server schemas (`LLMBridgeRequestSchema`, `AnalyzeSentenceRequestSchema`) with `apiKey: z.never({ error: 'API keys must be configured in Settings' }).optional()`. This is a rejection-only field, not an accepted credential. Keep the surrounding object schemas non-strict so arbitrary unknown field names are not echoed; retain fixed safe validation messages, including an allowlisted/fixed unsupported-provider error rather than echoing untrusted input. No key reaches adapter resolution from request data. Resolve the saved credential using `c.get('userId')` (Cognito sub) and selected provider before any upstream call or analysis SSE. The existing email-first `dictionaryUserId = authenticatedUserEmail || authenticatedUserId` is only for dictionary ownership; never use it for credentials or KMS context. Test `resolveLlmApiKey('test-user-id', ...)`, not `test@example.com`, using the existing distinct auth fixture. Keep the existing adapters' internal `apiKey` argument, normalization, model/thinking choices and streaming behavior.
+## 10. Simplified production cutover
 
-Delete the server-key fallback, its Env fields and `/api/llm-chat/capabilities`; test missing credentials with no upstream call, not removed env branches. Extract existing TTS `sanitizeError`/allowlisted error names into a small `src/utils/sanitize-error.ts` helper and add relevant KMS names. Reuse it in credential, chat, analysis and TTS routes and changed credential-related repository catches (including raw DynamoDB errors). Keep existing adapter sanitization; use fixed safe validation/error messages and no raw SDK/provider exceptions or request bodies.
+The owner approves a bounded-risk maintenance window because Vela is a personal hobby project with no real users.
 
-When TTS GET encounters an invalid stored provider, log a fixed category only, not the unvalidated stored value; do not reflect it in the response. Test with a synthetic secret sentinel in the stored provider field.
+Assumptions:
 
-### TTS atomicity
+- one operator;
+- no intentional direct DynamoDB writer outside the application and cleanup tool;
+- no intentional asynchronous Lambda source;
+- brief downtime and fix-forward are acceptable;
+- provider keys can be rotated and re-entered.
 
-1. **Nonblank key:** Validate the required captured generation before KMS, then encrypt and conditionally update provider, ciphertext, model and voice on the same row. Remove legacy `api_key` in that write. A stale generation returns 409; KMS failure leaves the old credential and settings intact.
-2. **Blank/omitted key:** Confirm the saved row is configured for the selected provider. Adapt `putRetainingKey` to condition on `#provider = :provider AND attribute_exists(encrypted_api_key)` and update only non-secret settings. No ciphertext equality or legacy no-provider/ElevenLabs condition. Concurrent removal or provider mismatch at write time returns `409`; a same-provider rotation succeeds while retaining the current new key. A metadata write never rewrites or decrypts the key.
-3. **Provider switch:** Require a nonblank replacement key. Never borrow an LLM key or silently retain the previous TTS provider's key.
-4. **Removal:** Atomically advance `revocation_generation` and remove `encrypted_api_key` and residual legacy `api_key`, retaining other settings. An absent key still creates/advances the internal fence-only tombstone as specified above.
-5. **Generation:** A fence-only row follows the absent-settings path. Otherwise retain existing S3 cache behavior and require configured ciphertext for an uncached upstream request; decrypt just before that request using the provider from the same row. Existing `/tts/audio/:vocabularyId` retrieval remains independent of credential decryption. Removing a key blocks new provider requests without deleting cached audio. A request that already acquired a credential may finish; later credential reads must observe removal.
+Procedure:
 
-## 6. Client state and Settings
+1. record the current `vela-api` reserved-concurrency state;
+2. set reserved concurrency to `0` and verify;
+3. stop known clients and wait 120 seconds;
+4. merge/deploy the strict implementation while concurrency remains `0`;
+5. verify the new table/KMS/runtime configuration;
+6. cleanup dry-run → apply → dry-run;
+7. restore concurrency, rotate/re-enter keys, and run deployed acceptance.
 
-Keep the existing LLM cards and TTS section. Each saved credential has an empty replacement input, a configured/missing state, and explicit replace/remove actions. An eye toggle may reveal only the newly typed draft; it can never retrieve a stored key. Clear a successfully submitted draft unless a newer edit has replaced it in the meantime. Key the existing `LlmProvidersSection` and `TtsSection` in `SettingsPage.vue` by `${authStore.user?.id ?? 'signed-out'}:${authStore.sessionGeneration}`; keep both sections mounted in the signed-out view (preserve guidance). Capture initiating user and existing `authStore.sessionGeneration` before each async mutation. Reuse the existing generation guard for local completion/notification updates, including A→B→A; invalidate only the captured user's metadata after a committed write. No new disposal flag or session-generation mechanism.
+The wait is an operational margin, not formal distributed-settlement proof. The owner accepts that residual risk. Do not pursue GSI type guards, replacement tables, or AWS Support clarification for this ticket.
 
-For **every** LLM/TTS Save and Remove, including blank-key settings writes, pass the captured subject and session generation through authentication. After token acquisition, immediately before dispatch and without another await in between, verify both the subject associated with the acquired token/current subject and the current session generation still match that capture. The backend still verifies Cognito authentication. Subject equality alone is insufficient for A→B→A. If either differs, do not dispatch or replay; treat it as a known no-dispatch outcome. Keep the existing completion guards as well.
+Never roll back to plaintext-reading or plaintext-writing code. Keep the API throttled and fix forward if deployment or cleanup fails.
 
-For each explicit **key-bearing** Save click—an LLM replacement or a TTS save with a nonblank key—synchronously capture the **already loaded and validated** generation for the initiating subject and exact slot, alongside the draft and session, before token acquisition or any other await. Do not start a GET and bind its later result to that click. If generation metadata is missing, malformed or not ready, do not send or queue that key save; refresh/show feedback and require a new click. Cached metadata may be stale across clients: the server condition is authoritative. TTS playback and mobile may continue parsing additive metadata compatibly, but the key-bearing Settings writer must validate the generation separately and must never interpret missing/malformed as `null`. Blank/omitted-key TTS settings writes do not capture or require a generation and retain the existing provider/key-presence conditions; the subject/session dispatch guard still applies to them.
+## 11. Acceptance criteria
 
-On a stale-save 409, keep the draft, invalidate/refresh the initiating slot's metadata and require a new explicit click; never auto-replay. A timeout, aborted request, malformed acknowledgement or other unknown outcome is not settled by a GET, timer, page-local lock or reload. Allow an explicit Remove even when status is missing/unknown or an earlier save is pending/unknown: once its DELETE commits it fences that earlier generation. If the DELETE outcome itself is unknown, do not claim removal; permit an explicit retry, which advances again if it commits. Distinguish overlapping operation identities so an old save's delayed success/failure cannot end a newer remove, clear a newer draft, overwrite newer metadata or show a misleading notification. Cancel/discard pre-mutation metadata reads and guard against cached/delayed responses and acknowledgements regressing the local slot; after a confirmed mutation refresh with a post-commit read. None of these local guards replaces the server fence.
+### Before merge
 
-Starting Remove does not settle an unresolved Save: preserve the Save through rejected or undispatched removal, and retire it only on its own definitive result or confirmed DELETE. Since LLM cards share a query, a different card awaiting authentication must not cancel an already-committed refresh; invalidated data is ineligible for key writes until a successful post-commit read. TTS derives saved selections from that authoritative read even when TanStack structurally shares an equal object. A late acknowledgement followed by metadata showing removal or changed selections is reported as superseded, not as a currently saved key.
+- focused common/API/web/mobile/CDK tests pass;
+- API compile, root typecheck, lint, and production builds pass;
+- mocked browser E2E covers save/replace/remove, account/session changes, Chat/dictionary availability, secret-free requests, cached audio, and failure recovery;
+- DynamoDB Local cleanup dry-run/apply/dry-run reports zero remaining legacy fields and preserves unrelated data;
+- MCP inspects Settings/model-picker screenshots at desktop and narrow widths. No mockup is attached, so use screenshot visual checks against the existing UI.
 
-TTS has one saved slot per user, not one slot per form provider. Label the action unambiguously as removing the **saved TTS key regardless of the provider selected in the form**; if known, show the last-reported saved provider separately, and if unknown use a provider-neutral label. Never imply that Remove affects only an unsaved selected provider. It remains available when saved status is unknown.
+### After deployment
 
-Repoint and rename the existing `useLlmCapabilitiesQuery` instead of adding a parallel query. Reuse the existing LLM service for status/save/remove with `httpJsonAuth` and export `llmKeys.credentials(userId)` from the shared query-key factory. Reads retain the expected-user check; credential writes must also pass the captured session generation for the dispatch check above. Disable signed-out queries, derive expected user from the query key, and invalidate only the initiating user's status. Keep raw keys in local drafts and short-lived service calls, not retained TanStack mutation variables (also for TTS).
+On one web platform through MCP:
 
-`llmSettings` retains only model and thinking preferences. Separate thinking saves from credential writes. Rename/repoint `useServerKeyProviders` and `confirmedServerKeyProviders` or simplify the existing helper. `buildLlmModelOptions(configuredProviders)` takes only provider IDs; remove raw-key parameter and server-key suffixes. Expose pending/error/ready (and refetch) through the renamed query/composable. Propagate the state to Settings, `AIChatPage.vue`, `ChatModelPicker.vue`, and dictionary-analysis availability checks. Keep the selected model visible and prevent sends before persistence and before generation while status is unknown; show checking or retry feedback, not a false missing-key warning. Only a successful status response can establish a missing provider credential; distinguish a configured provider's retired/unsupported model from missing credentials. Do not silently change the saved selection.
+- save and use one LLM key in Chat or dictionary analysis;
+- save and use a separate TTS key for uncached generation/playback;
+- reload and verify metadata-only configured state and empty inputs;
+- replace/remove each purpose independently;
+- verify normal profile/settings/inference traffic never returns a saved key;
+- verify the final cleanup dry-run reports zero active legacy fields;
+- inspect saved, missing, replace, remove, loading, and error visuals.
 
-Reuse `httpJsonAuth` in `ttsService.ts` for `getTTSSettings`, `saveTTSSettings`, and `deleteTTSSettingsKey`, retaining `parseTtsSettings` and cache behavior; pass captured subject and session generation for mutation dispatch checks. In `useTTSSettingsQuery`, derive expected user from its query key; pass the existing userId to settings reads in `generatePronunciation` and `getAudioUrl`. Delete `useUpdateTTSSettingsMutation` and stale barrel/test references; `TtsSection.vue` calls the service directly, uses the captured user's query key for invalidation, and existing session-generation guard for local settlement. Avoid raw keys in TanStack mutation variables. Remove duplicate `getAuthHeader()`; remaining audio fetches may use the shared `getAuthHeaders` with the existing expected-user check factored into it (optional argument, shared by `httpJsonAuth`) to preserve current generation timeout and cached-audio 404 behavior without a new transport. Key removal preserves provider/model/voice.
+One platform is sufficient. No native-device or human acceptance gate is required.
 
-## 7. Profile boundary and breaking cutover
+## 12. References
 
-Remove `keys` from the shared `LlmPreferences` contract and all frontend persistent/profile-derived state. Keep `thinking`, `defaultModel`, non-secret reconciliation and current read/write contract metadata. Credential status is a separate response type in the existing common LLM contract, with no AWS dependency.
-
-Reject retired fields before Zod strips them: remove `keys` from `LlmPreferencesSchema` and make it `.strict()`; add `llm_keys: z.never().optional()` to the write-only `PreferencesSchema`, not `PreferencesShape` or the read schema. Use the explicit `z.never(...).optional()` inference fields in §5. Add a `zValidator('json', UpdateProfileSchema, ...)` failure hook on profile PUT returning fixed `400 { error: 'Invalid profile update' }`; otherwise `.strict()` issues can expose arbitrary property names in the raw Zod error response. Remove raw `parsedPreferences.error` logging and sanitize affected profile GET/PUT error branches and malformed preference logs. Assert a synthetic secret used as an unknown property name or rejected input is not present in any validation response/log, including nested LLM keys. Reuse existing lenient `LlmPreferencesReadSchema` to project only thinking/defaultModel, including in `preserveStoredLlm()`. Delete `hasUnrecognizedLlmKey` and its obsolete tests; the marker now depends on successful safe sanitization. Keep preference CAS and read/write fence.
-
-Profile reads and successful update responses must be secret-free before cleanup. If a committed update cannot be sanitized, return success with a safe projection omitting malformed preferences and the complete-read marker, never the raw record or a false failure. The current client cannot consume this omission unchanged: `normalizeProfileRecord` in `authService.ts` defaults missing preferences to `{}`, and `registerAcknowledgedProfile` in `auth.ts` then records preference removals in `fingerprintFromPatch`, causing `loadUserProfile` to reject an equal-timestamp authoritative GET. In the PUT path detect absent `preferences` before normalization and carry an explicit incomplete-response signal (e.g. optional `preferencesOmitted` on `AuthResponse`; complete GET contract remains unchanged). Keep the current non-secret preference snapshot for display, update committed non-preference metadata/version, clear the read marker and do not acknowledge or retain any preference fingerprint from the omitted subtree. Do not allow another preference save to use the preserved display-only preferences with the newly committed version: require the existing invalidation/authoritative GET to recover first (block with reload feedback if it fails). Preserve existing session/version/superseded-version guards; accept a successful authoritative same-version/same-timestamp post-PUT GET without false REMOVED_VALUE entries. A real empty preferences object is not an omission. Add service and store regressions for omission vs `{}`, failed refresh retaining prior display with marker cleared/no unsafe subsequent write, equal-timestamp GET recovery, and account switch during the refresh. No broad HPA-824 rewrite.
-
-Add one bounded, idempotent cleanup script for explicitly named profile and TTS tables in the selected environment:
-
-- Default to dry-run, require explicit apply mode, paginate all records and report counts only.
-- Remove `preferences.llm.keys`, `preferences.llm_keys` and TTS `api_key` with targeted updates. Do not copy plaintext into the new encrypted store.
-- Preserve all non-secret preferences, TTS selections, history, dictionaries and S3 objects. Conditionally REMOVE only existing retired attributes. Do not bump `preferences_version` or timestamps: the strict backend rejects retired secret-bearing writes and cannot preserve old keys; the cleanup changes no client-visible preference.
-- Do not overwrite newly saved ciphertext or whole preference records. Re-running the script makes no further changes when legacy fields are absent.
-- Before merge verify full-table cleanup only against fresh, uniquely named DynamoDB Local fixture tables, using `packages/cdk/docker-compose.yml`, explicit loopback endpoint and dummy credentials. Never run the cleanup against shared AWS tables before deployment (including as part of the live suite). The real AWS dry-run/apply/dry-run is post-deployment. Cleanup covers active records; historical backups retain their existing retention. Previously exposed keys may remain in old backups/client caches/logs; recommend rotation at re-entry.
-
-**Production cutover is blocked:** No complete evidence source or completeness procedure is established here for all old dispatched writes, including lost acknowledgements. Before any production cutover, a **separately reviewed, complete settlement or storage-isolation design** must demonstrate how every such attempt is accounted for and cannot later alter the serving credential slots, including existing TTS settings and legacy writers. Separately, before cleanup can be declared complete or the gate opened, it must prove no old write can reintroduce `preferences.llm.keys` or `preferences.llm_keys` in the named profile table, or `api_key` in the named TTS settings table, even after the final zero-count scan. Isolating serving credential slots alone is insufficient. This document does not invent or approve either proof or an isolation implementation. If that design requires an exception to this ticket's resource constraints, it needs separate approval. Until the design is reviewed and its safety conditions can be met, do not start the production cutover; if the gate has been closed, it stays closed. Merely stopping traffic, a successful GET/scan, elapsed time or the 60-second Lambda timeout does **not** prove a dispatched DynamoDB write cannot still commit.
-
-**Pre-update gate:** Before the **first production backend update**, close and verify an enforced, fail-closed mutation traffic gate across every route/version and writer path that can save or remove LLM/TTS credentials, including blank-key TTS settings writes and legacy profile writes carrying plaintext credentials (or block all profile writes). While closed it rejects new mutations without success or dispatch to KMS/storage; previously dispatched old writes may still complete. A checklist or client-only flag is not a gate. Block and retire all old unfenced plaintext **and ciphertext** writers, including alternate API versions, background/direct writers and their retry sources.
-
-The current `.github/workflows/deploy.yml` automatically deploys on a push to `main`, also permits `workflow_dispatch`, and runs `cdk deploy --all`. It does **not** establish this gate. Do not merge/push a backend update to `main`, dispatch the workflow, or use another backend deployment path until the separately reviewed design is approved and gate closure is independently verified **before** that first update. A future reviewed deployment control must fail closed when verification is unavailable and preserve the closed gate through queued/concurrent deploys, stack updates, failures, cancellation, rollback and retries; neither an update nor rollback may silently replace or reopen it. This docs revision changes no workflow or deployment.
-
-For example, the existing API Gateway `ANY /api/{proxy+}` integration may be switched to a fail-closed maintenance `503` for the cutover, blocking all API traffic including reads, without adding a resource. This is a proposed control, not a claim that it already exists: verify the effective stage and direct URLs, deny direct Lambda/other writer bypasses and disable background/retry sources. A gate affecting only the new backend or CloudFront is insufficient if the old API or another writer remains reachable. If this control cannot be enforced and verified for every writer path, keep the gate closed and stop.
-
-Once the separately reviewed design and safe deployment controls exist and are authorized, keep the gate closed while deploying the strict backend and performing the design's complete settlement or isolation verification; do not claim or rely on the fence before its conditions hold. Run the authorized cleanup and verify zero legacy fields behind the gate. Verify the strict secret-free backend, reject old key-bearing clients without unfenced fallback, then open the gate only when the reviewed design permits it and verify the new client with re-entered test credentials. The serialized deployment flow or its documented equivalent must enforce this order even if the frontend is already available. No dual-write or zero-downtime migration framework is needed.
-
-Rollback must retain the ciphertext/KMS key and tombstones and keep the strict secret boundary; fix forward or temporarily disable affected features. A gate already closed for cutover must remain closed through failure and rollback. Before any later rollback could expose unfenced writers, close and verify the gate first, quiesce previously admitted fenced mutations, and do not reopen until the separately reviewed design's conditions are re-established. Do not restore a plaintext-reading/writing or unfenced backend after cleanup. Deployment and cleanup are future implementation work, not actions performed by this documentation PR.
-
-## 8. Validation and end-to-end acceptance
-
-Focused backend, store/component and CDK regressions cover exact context passed to both Encrypt and Decrypt, UTF-8 limits, failed replacement preserving prior value, purpose separation, dictionary sub rather than email, TTS removal/provider mismatch and same-provider rotation, safe profile PUT fallback, missing-key no-upstream behavior, and unchanged profile CAS. Task 8's explicit matrix also tests absent/configured slots, delayed saves and retries, isolation, cached/delayed metadata and acknowledgements, a real page reload/second-client race under mocks, fail-closed tokens and tombstone defaults/audio. Use two synthetic authenticated subjects for route-level list/save/remove/use isolation and mocked browser account switches for client isolation. No second live account or standalone wrong-context test of AWS itself. Add deterministic regressions for the exhaustive mobile TTS error mapping, fixed validation redaction, omitted-preferences acknowledgment and equal-timestamp recovery, Chat status pending/error/retry, and signed-out/remount behavior. Mobile unit/typecheck coverage is required for the shared-contract change; no native acceptance gate.
-
-### Real integration path
-
-The live suite is currently disabled by an unconditional preflight gate after safety review; it is not acceptance evidence and Task 8 must not enable or run it. Its future implementation requires explicit authorization and a separately reviewed design that proves resource identity, isolated ownership of writes and cleanup under races, pre-start fail-closed gating and secret containment; clean reads or the outline below alone are insufficient.
-
-After §4's authorized DatabaseStack-only bootstrap and the safety blockers are resolved, the intended opt-in one-worker Chromium suite (`playwright.byok.config.ts` / `e2e/byok-live.spec.ts`) uses no retries. Reuse real Cognito fixture and local web/Hono servers, the actual deployed DynamoDB tables, new LLM table/KMS key, existing S3 and provider APIs. This environment is shared with production: only the dedicated disposable test account's rows and uniquely test-created artifacts may be touched. Verify target AWS account/region/resource names and authenticated test subject, and fail preflight if pre-existing non-test credential state would be overwritten. No shared-table scans/cleanup; test cleanup is scoped to provably test-owned IDs without deleting retained fence tombstones. Verify the full-table script separately on DynamoDB Local. Local Hono proves the backend integration, not deployed Lambda IAM.
-
-Use one test account and two distinct valid same-provider LLM/TTS keys (OpenAI is suitable); test a second LLM provider slot synthetically. Fail preflight with missing variable names only; skipped tests are not acceptance. Exclude the paid suite from normal/mocked discovery. Use Node `fetch` with real auth for key submission; keys remain in runner env and out of frontend build env and Playwright steps. Disable trace/video/HAR/automatic screenshots and request-body logging. Inspect only safe Boolean assertions and reports; take selected screenshots with empty/synthetic inputs.
-
-Inspect actual reports and screenshots through MCP (GitHub MCP for CI or Browser MCP for sanitized local results). Mocked UI alone is insufficient. Missing resources, permissions, credentials or MCP evidence leave the live gate pending and PR draft. Deployed Lambda IAM smoke and real shared-table cleanup are after normal main deployment.
-
-### Acceptance checklist
-
-- [ ] **Save and use:** Save distinct same-provider LLM/TTS keys, reload with empty inputs and configured status, then complete real chat, sentence-analysis SSE and uncached TTS generation/playback. Verify a second LLM slot is independent.
-- [ ] **Encryption:** Inspect test rows without printing their values; credential material exists only as ciphertext, alongside non-secret settings and generations. Successful real feature calls prove decrypt/use. Focused tests assert the exact context passed to both KMS commands; no redundant standalone live wrong-context call.
-- [ ] **Client boundary:** Profile GET/PUT, settings/status responses and normal chat/dictionary/TTS requests contain no saved key. Only explicit credential submissions carry a newly entered key.
-- [ ] **Purpose separation:** Replace/remove each purpose independently. The other still works. Invalid/missing keys produce configuration/provider errors without fallback; removal stops new upstream work and retains cached audio.
-- [ ] **Revocation fence:** Across reloads/clients, an earlier save cannot commit after a successful removal; same-generation saves still resolve by commit order. Absent-slot removal, retries/no ABA, fail-closed invalid/overflow generations and conflict/draft recovery pass Task 8's matrix. A later-arriving DELETE can still erase a newer save.
-- [ ] **Ownership:** Two-subject backend route tests prove B cannot see/use/change A's credentials; signed-out calls fail. Mocked browser account switches verify draft/metadata isolation; the live suite uses one actual authenticated test account.
-- [ ] **Preferences:** Model/thinking/voice edits preserve credentials; an unrelated profile save cannot resurrect removed keys. Keep non-secret preference CAS and session regressions passing.
-- [ ] **Cutover:** DynamoDB Local representative legacy records lose plaintext fields, require re-entry, preserve non-secret data, ciphertext and CAS version, and remain clean on rerun. Shared-table cleanup is post-deployment only.
-- [ ] **Visuals:** MCP inspection of Settings and model-picker screenshots covers configured, missing, replacement, removal and error states, with no clipping or overflow at the existing desktop and narrow web layouts. No mockup is attached; if one is added, check visual parity with it. One web platform is sufficient; no native or human acceptance gate.
-- [ ] **Implementation evidence:** Affected tests/build/lint/CDK checks, the actual E2E report and safe screenshots are recorded on this same PR before it becomes ready. Documentation alone does not complete HPA-1323.
-
-After the existing main-branch deployment, verify the deployed Lambda's credential save/decrypt/use path and the completed plaintext cleanup. Record that release verification on the same PR/ticket; it is a post-deployment check, not a prerequisite for making the implementation PR ready.
-
-## 9. Source references
-
-Code observations above are from the pinned base, not assumptions about unmerged work:
-
-- [Profile sanitization and preservation](https://github.com/cwchanap/Vela/blob/0fe3a4e0b9a8c404b5673490f88fcbfccadc5372/apps/vela-api/src/profile-preferences.ts) and [profile routes](https://github.com/cwchanap/Vela/blob/0fe3a4e0b9a8c404b5673490f88fcbfccadc5372/apps/vela-api/src/routes/profiles.ts).
-- [DynamoDB repositories](https://github.com/cwchanap/Vela/blob/0fe3a4e0b9a8c404b5673490f88fcbfccadc5372/apps/vela-api/src/dynamodb.ts), [TTS route](https://github.com/cwchanap/Vela/blob/0fe3a4e0b9a8c404b5673490f88fcbfccadc5372/apps/vela-api/src/routes/tts.ts), [LLM route](https://github.com/cwchanap/Vela/blob/0fe3a4e0b9a8c404b5673490f88fcbfccadc5372/apps/vela-api/src/routes/llm-chat.ts) and [client LLM service](https://github.com/cwchanap/Vela/blob/0fe3a4e0b9a8c404b5673490f88fcbfccadc5372/apps/vela/src/services/llm/index.ts).
-- [Real browser configuration](https://github.com/cwchanap/Vela/blob/0fe3a4e0b9a8c404b5673490f88fcbfccadc5372/apps/vela/playwright.config.ts), [Cognito fixture](https://github.com/cwchanap/Vela/blob/0fe3a4e0b9a8c404b5673490f88fcbfccadc5372/apps/vela/e2e/fixtures/auth.ts) and [existing E2E workflow](https://github.com/cwchanap/Vela/blob/0fe3a4e0b9a8c404b5673490f88fcbfccadc5372/.github/workflows/e2e.yml).
+- [Remaining delivery plan](../plans/2026-11-24-hpa1323-server-byok-credentials.md)
+- [Maintenance cutover decision](../2026-11-29-hpa1323-cutover-feasibility.md)
+- [Cutover and cleanup runbook](../runbooks/2026-11-24-hpa1323-legacy-api-key-cleanup.md)
+- [Implementation handoff](../2026-11-27-hpa1323-implementation-handoff.md)
