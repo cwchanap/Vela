@@ -454,6 +454,231 @@ describe('TtsSection', () => {
     unsubscribe();
   });
 
+  it.each([
+    ['both removed', 'removed', 'removed', false, false],
+    ['follow-up removed', 'saved', 'removed', false, false],
+    ['follow-up newer generation', 'saved', 'newer', false, false],
+    ['follow-up verifies save', 'removed', 'saved', false, false],
+    ['follow-up failed', 'saved', 'failed', false, false],
+    ['follow-up paused', 'saved', 'paused', false, false],
+    ['follow-up missing generation', 'saved', 'missing-generation', false, false],
+    ['follow-up missing query', 'saved', 'missing-query', false, false],
+    ['edited draft and verified save', 'saved', 'saved', true, false],
+    ['edited draft and superseded save', 'saved', 'removed', true, false],
+    ['changed session', 'saved', 'saved', true, true],
+    ['confirmed removal during follow-up', 'saved', 'saved', true, false, true],
+  ] as const)(
+    'reconciles replacement after queued retention read: %s',
+    async (name, firstResult, followUp, editDraft, changeSession, removeDuring = false) => {
+      const userId = `round5-${name}`;
+      const signInAs = (id: string) => {
+        authStore.user = { id, email: 'test@example.com', avatar_url: null, preferences: null };
+        authStore.setSession({ user: authStore.user });
+      };
+      signInAs(userId);
+      const key = ttsKeys.settings(userId);
+      const before = {
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: true,
+        revocationGeneration: 0 as number | undefined,
+      };
+      const saved = {
+        ...before,
+        provider: 'openai',
+        voiceId: 'alloy',
+        model: 'gpt-realtime-2.1-mini',
+      };
+      const removed = { ...saved, hasApiKey: false, revocationGeneration: 1 };
+      queryClient.setQueryData(key, before);
+      const reads: Array<{
+        resolve: (_value: typeof before) => void;
+        reject: (_error: Error) => void;
+        signal: AbortSignal;
+      }> = [];
+      const observer = new QueryObserver(queryClient, {
+        queryKey: key,
+        queryFn: ({ signal }) =>
+          new Promise<typeof before>((resolve, reject) => reads.push({ resolve, reject, signal })),
+        staleTime: Infinity,
+        retry: false,
+      });
+      const data = ref(observer.getCurrentResult().data);
+      const unsubscribe = observer.subscribe((result) => (data.value = result.data));
+      wrapper.unmount();
+      vi.mocked(useTTSSettingsQuery).mockReturnValue({
+        data,
+        isPending: ref(false),
+        isError: ref(false),
+        isFetching: ref(false),
+        isStale: ref(false),
+      } as never);
+      wrapper = mountComponent();
+      await flushPromises();
+      let finishRetention!: () => void;
+      vi.mocked(saveTTSSettings).mockImplementationOnce(
+        () => new Promise((resolve) => (finishRetention = resolve)),
+      );
+      const retention = wrapper.vm.saveSettingsHandler();
+      await flushPromises();
+      wrapper.vm.ttsProvider = 'openai';
+      wrapper.vm.ttsApiKeyInput = 'synthetic-submitted-draft';
+      const replacement = wrapper.vm.saveSettingsHandler();
+      let replacementSettled = false;
+      void replacement.then(() => (replacementSettled = true));
+      await flushPromises();
+      expect(reads).toHaveLength(1);
+      finishRetention();
+      await flushPromises();
+      expect(credentialMetadataRefreshQueued(queryClient, key)).toBe(true);
+      expect(reads[0].signal.aborted).toBe(false);
+      if (followUp === 'paused') onlineManager.setOnline(false);
+      reads[0].resolve(firstResult === 'removed' ? removed : saved);
+      await flushPromises();
+      const settledBeforeFollowUp = replacementSettled;
+      const noticeBeforeFollowUp = vi.mocked(Notify.create).mock.calls.length;
+      const draftBeforeFollowUp = wrapper.vm.ttsApiKeyInput;
+      if (followUp !== 'paused') {
+        expect(reads).toHaveLength(2);
+        expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+      }
+      if (editDraft) {
+        wrapper.vm.ttsApiKeyInput = 'synthetic-edited-draft';
+        wrapper.vm.ttsVoiceId = 'echo';
+      }
+      if (changeSession) {
+        signInAs('round5-other-subject');
+        signInAs(userId);
+      }
+      if (removeDuring) {
+        vi.mocked(deleteTTSSettingsKey).mockResolvedValueOnce({ success: true } as never);
+        const removal = wrapper.vm.removeKeyHandler();
+        await flushPromises();
+        expect(reads[1].signal.aborted).toBe(true);
+        expect(reads).toHaveLength(3);
+        reads[2].resolve(removed);
+        await removal;
+      } else if (followUp === 'failed') reads[1].reject(new Error('synthetic read failure'));
+      else if (followUp === 'missing-query') queryClient.removeQueries({ queryKey: key });
+      else if (followUp !== 'paused') {
+        reads[1].resolve(
+          followUp === 'removed'
+            ? removed
+            : followUp === 'newer'
+              ? { ...saved, revocationGeneration: 1 }
+              : followUp === 'missing-generation'
+                ? { ...saved, revocationGeneration: undefined }
+                : saved,
+        );
+      }
+      await Promise.all([retention, replacement]);
+      await flushPromises();
+      const queryState = queryClient.getQueryState(key);
+      const finalDraft = wrapper.vm.ttsApiKeyInput;
+      const finalVoice = wrapper.vm.ttsVoiceId;
+      const notices = vi.mocked(Notify.create).mock.calls;
+      onlineManager.setOnline(true);
+      await queryClient.cancelQueries({ queryKey: key });
+      unsubscribe();
+
+      if (followUp !== 'paused') {
+        expect(settledBeforeFollowUp).toBe(false);
+        expect(noticeBeforeFollowUp).toBe(0);
+        expect(draftBeforeFollowUp).toBe('synthetic-submitted-draft');
+      }
+      expect(saveTTSSettings).toHaveBeenCalledTimes(2);
+      expect(saveTTSSettings).toHaveBeenLastCalledWith(
+        'openai',
+        'synthetic-submitted-draft',
+        'alloy',
+        'gpt-realtime-2.1-mini',
+        userId,
+        0,
+        expect.any(Function),
+      );
+      if (followUp === 'failed') expect(queryState?.status).toBe('error');
+      if (followUp === 'paused') expect(queryState?.fetchStatus).toBe('paused');
+      if (followUp === 'missing-query') expect(queryState).toBeUndefined();
+      const superseded = followUp === 'removed' || followUp === 'newer';
+      const verified = followUp === 'saved';
+      expect(finalDraft).toBe(
+        editDraft ? 'synthetic-edited-draft' : verified ? '' : 'synthetic-submitted-draft',
+      );
+      if (editDraft) expect(finalVoice).toBe('echo');
+      if (changeSession) expect(notices).toHaveLength(0);
+      else if (removeDuring) {
+        expect(notices).toHaveLength(1);
+        expect(notices[0][0]).toEqual(
+          expect.objectContaining({ type: 'positive', message: 'Saved TTS key removed' }),
+        );
+      } else {
+        expect(notices).toHaveLength(1);
+        expect(notices[0][0]).toEqual(
+          expect.objectContaining({
+            type: superseded || !verified ? 'warning' : 'positive',
+            message: superseded
+              ? 'The TTS save was superseded by a later change.'
+              : verified
+                ? 'TTS settings saved successfully'
+                : 'The TTS save was acknowledged, but current settings could not be checked.',
+          }),
+        );
+      }
+      expect(JSON.stringify(notices)).not.toContain('synthetic-submitted-draft');
+      expect(JSON.stringify(notices)).not.toContain('synthetic-edited-draft');
+    },
+  );
+
+  it('reconciles a normal replacement without a queued retention read', async () => {
+    const userId = 'round5-normal-replacement';
+    authStore.user = { id: userId, email: 'test@example.com', avatar_url: null, preferences: null };
+    authStore.setSession({ user: authStore.user });
+    const key = ttsKeys.settings(userId);
+    const before = {
+      provider: 'elevenlabs',
+      voiceId: 'ErXwobaYiN019PkySvjV',
+      model: 'eleven_v4',
+      hasApiKey: true,
+      revocationGeneration: 0,
+    };
+    const saved = {
+      ...before,
+      provider: 'openai',
+      voiceId: 'alloy',
+      model: 'gpt-realtime-2.1-mini',
+    };
+    queryClient.setQueryData(key, before);
+    const fetchSettings = vi.fn().mockResolvedValue(saved);
+    const observer = new QueryObserver(queryClient, {
+      queryKey: key,
+      queryFn: fetchSettings,
+      staleTime: Infinity,
+      retry: false,
+    });
+    const data = ref(observer.getCurrentResult().data);
+    const unsubscribe = observer.subscribe((result) => (data.value = result.data));
+    wrapper.unmount();
+    vi.mocked(useTTSSettingsQuery).mockReturnValue({
+      data,
+      isPending: ref(false),
+      isError: ref(false),
+      isFetching: ref(false),
+      isStale: ref(false),
+    } as never);
+    wrapper = mountComponent();
+    await flushPromises();
+    wrapper.vm.ttsProvider = 'openai';
+    wrapper.vm.ttsApiKeyInput = 'synthetic-submitted-draft';
+    await wrapper.vm.saveSettingsHandler();
+    expect(fetchSettings).toHaveBeenCalledTimes(1);
+    expect(wrapper.vm.ttsApiKeyInput).toBe('');
+    expect(Notify.create).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'positive', message: 'TTS settings saved successfully' }),
+    );
+    unsubscribe();
+  });
+
   it('cancels a pre-save settings GET before refetching a first save', async () => {
     authStore.user = {
       id: 'user-1',
@@ -1001,8 +1226,7 @@ describe('TtsSection', () => {
       void wrapper.vm.saveSettingsHandler();
       await flushPromises();
 
-      // The invalidation refetch is still in flight, so the query snapshot
-      // still holds the pre-save selection when the key is cleared.
+      // The unverified refresh must not clobber the submitted selection.
       pending.resolve?.();
       await flushPromises();
 
@@ -1132,7 +1356,7 @@ describe('TtsSection', () => {
       expect(wrapper.vm.ttsApiKeyInput).toBe('synthetic-key');
     });
 
-    it('keeps newer server selections from the post-save refresh instead of an older acknowledgement', async () => {
+    it('retains the draft when the post-save refresh has no verified query', async () => {
       await seedSettings(SAVED_ELEVENLABS);
       signIn();
       await flushPromises();
@@ -1150,9 +1374,14 @@ describe('TtsSection', () => {
       });
       await wrapper.vm.saveSettingsHandler();
       await flushPromises();
-      expect(wrapper.vm.ttsApiKeyInput).toBe('');
-      // With no real active query in this test, the submitted form stays a
-      // draft, but switching providers must still restore the refreshed choice.
+      expect(wrapper.vm.ttsApiKeyInput).toBe('synthetic-key');
+      expect(Notify.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: 'The TTS save was acknowledged, but current settings could not be checked.',
+        }),
+      );
+      // The display snapshot still supplies the saved selection when switching.
       wrapper.vm.ttsProvider = 'openai';
       await wrapper.vm.$nextTick();
       expect(wrapper.vm.ttsProvider).toBe('openai');
@@ -1164,10 +1393,21 @@ describe('TtsSection', () => {
       await seedSettings(null, mutate);
       signIn();
 
+      const key = ttsKeys.settings('user-1');
+      const saved = { ...SAVED_ELEVENLABS, revocationGeneration: null };
+      queryClient.setQueryData(key, { ...saved, hasApiKey: false });
+      const observer = new QueryObserver(queryClient, {
+        queryKey: key,
+        queryFn: async () => saved,
+        staleTime: Infinity,
+        retry: false,
+      });
+      const unsubscribe = observer.subscribe(() => {});
       wrapper.vm.ttsApiKeyInput = 'first-key';
       await wrapper.vm.saveSettingsHandler();
 
       expect(wrapper.vm.ttsApiKeyInput).toBe('');
+      unsubscribe();
 
       settingsData.value = { ...SAVED_ELEVENLABS, model: 'eleven_multilingual_v2' };
       await flushPromises();
@@ -1209,7 +1449,7 @@ describe('TtsSection', () => {
       });
     });
 
-    it('passes the save payload to the mutation and shows success feedback', async () => {
+    it('passes the save payload and retains the draft when status cannot be checked', async () => {
       const mutate = vi.fn().mockResolvedValue({ success: true });
 
       wrapper.unmount();
@@ -1243,6 +1483,7 @@ describe('TtsSection', () => {
         message: 'The TTS save was acknowledged, but current settings could not be checked.',
         position: 'top',
       });
+      expect(wrapper.vm.ttsApiKeyInput).toBe('tts-key');
     });
 
     it('shows a fallback error when the mutation fails with a non-Error value', async () => {

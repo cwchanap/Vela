@@ -179,11 +179,31 @@ export const credentialOperationInFlight = (key: string): CredentialOperation | 
   return inFlightOperations.get(key)?.operation;
 };
 
-const queuedRefreshes = new WeakMap<QueryClient, Map<string, number>>();
+type QueuedRefresh = { count: number; settled: Promise<void>; resolve: () => void };
+const queuedRefreshes = new WeakMap<QueryClient, Map<string, QueuedRefresh>>();
 const activeRefreshes = new WeakMap<QueryClient, Map<string, Set<Promise<unknown>>>>();
 
 export const credentialMetadataRefreshQueued = (client: QueryClient, key: QueryKey): boolean =>
-  (queuedRefreshes.get(client)?.get(hashKey(key)) ?? 0) > 0;
+  queuedRefreshes.get(client)?.has(hashKey(key)) ?? false;
+
+/** Wait outside a tracked refresh: queued reads themselves wait for that refresh. */
+export async function reconcileQueuedCredentialMetadata<T>(
+  client: QueryClient,
+  queryKey: QueryKey,
+  refreshed: T | undefined,
+): Promise<T | undefined> {
+  const hash = hashKey(queryKey);
+  let queued = queuedRefreshes.get(client)?.get(hash);
+  if (!queued) return refreshed;
+  while (queued) {
+    await queued.settled;
+    queued = queuedRefreshes.get(client)?.get(hash);
+  }
+  const state = client.getQueryState<T>(queryKey);
+  return state?.status === 'success' && !state.isInvalidated && state.fetchStatus === 'idle'
+    ? state.data
+    : undefined;
+}
 
 /** Retention can commit after DELETE, so wait for its newer read before refetching. */
 export async function refreshCredentialMetadataAfterCurrent<T>(
@@ -196,7 +216,14 @@ export async function refreshCredentialMetadataAfterCurrent<T>(
     queuedRefreshes.set(client, pending);
   }
   const hash = hashKey(queryKey);
-  pending.set(hash, (pending.get(hash) ?? 0) + 1);
+  let queued = pending.get(hash);
+  if (!queued) {
+    let resolve!: () => void;
+    const settled = new Promise<void>((done) => (resolve = done));
+    queued = { count: 0, settled, resolve };
+    pending.set(hash, queued);
+  }
+  queued.count++;
   // An earlier read may succeed while a later retention refresh is still owed.
   const unsubscribe = client.getQueryCache().subscribe((event) => {
     if (
@@ -223,9 +250,11 @@ export async function refreshCredentialMetadataAfterCurrent<T>(
     return await refreshCredentialMetadata<T>(client, queryKey);
   } finally {
     unsubscribe();
-    const remaining = (pending.get(hash) ?? 1) - 1;
-    if (remaining) pending.set(hash, remaining);
-    else pending.delete(hash);
+    queued.count--;
+    if (!queued.count) {
+      pending.delete(hash);
+      queued.resolve();
+    }
   }
 }
 
