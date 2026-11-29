@@ -135,6 +135,7 @@ import {
   TTS_PROVIDERS,
   type TtsProvider,
   type TtsSelection,
+  type TtsSettings,
 } from '@vela/common';
 import { useTTSSettingsQuery } from '../../../composables/queries/useTTSQueries';
 import { deleteTTSSettingsKey, saveTTSSettings } from '../../../services/ttsService';
@@ -142,11 +143,13 @@ import { ttsKeys } from '@vela/common';
 import { useQueryClient } from '@tanstack/vue-query';
 import {
   beginCredentialOperation,
+  confirmCredentialRemoval,
   credentialOperationInFlight,
   endCredentialOperation,
   ttsCredentialOperationKey,
   markCredentialOperationUncertain,
   isCurrentCredentialOperation,
+  refreshCredentialMetadata,
 } from '@/utils/credentialOperations';
 import {
   CredentialMutationOutcomeUnknown,
@@ -174,6 +177,7 @@ const {
   isPending: ttsSettingsPending,
   isError: ttsSettingsError,
   isFetching: ttsSettingsFetching,
+  isStale: ttsSettingsStale,
 } = useTTSSettingsQuery();
 const queryClient = useQueryClient();
 
@@ -299,9 +303,7 @@ watch(
 // Sync local form state with query data when it loads/changes. The form refs
 // are tracked too: hydration skipped over unsaved edits runs again once the
 // edits are reverted, and the live query data is the deferred selection.
-// Hydrate from lastSavedSelection, not the query snapshot: onSuccess sets it
-// to the submitted selection, while ttsSettingsData still holds the pre-save
-// snapshot until the invalidation refetch lands.
+// Hydrate from the authoritative saved selection without clobbering edits.
 watch(
   () => [
     ttsSettingsData.value,
@@ -357,13 +359,18 @@ const saveSettingsHandler = async () => {
   }
 
   const expectedGeneration = ttsSettingsData.value?.revocationGeneration;
-  const priorSettings = ttsSettingsData.value;
+  const queryState = queryClient.getQueryState<TtsSettings>(ttsKeys.settings(userId));
   if (
     apiKey &&
     (ttsSettingsPending.value ||
       ttsSettingsError.value ||
       ttsSettingsFetching?.value ||
-      !isRevocationGeneration(expectedGeneration))
+      ttsSettingsStale?.value ||
+      !isRevocationGeneration(expectedGeneration) ||
+      (queryState &&
+        (queryState.isInvalidated ||
+          queryState.fetchStatus !== 'idle' ||
+          queryState.data?.revocationGeneration !== expectedGeneration)))
   ) {
     void queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
     Notify.create({
@@ -392,7 +399,7 @@ const saveSettingsHandler = async () => {
   const isCurrent = () => isCurrentCredentialOperation(opKey, operation);
 
   try {
-    await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
+    await Promise.resolve();
     if (!isCurrent() || !sameSession()) return;
     await saveTTSSettings(
       submitted.provider,
@@ -404,9 +411,10 @@ const saveSettingsHandler = async () => {
       () => sameSession() && isCurrent(),
     );
     if (!isCurrent()) return;
-    await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
-    if (!isCurrent()) return;
-    await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
+    const refreshed = await refreshCredentialMetadata<TtsSettings>(
+      queryClient,
+      ttsKeys.settings(userId),
+    );
     if (!isCurrent() || !sameSession()) return;
 
     const savedSelection = resolveTtsSelection(
@@ -414,9 +422,18 @@ const saveSettingsHandler = async () => {
       submitted.model,
       submitted.voiceId,
     );
-    appliedSettings = savedSelection;
-    if (ttsSettingsData.value === priorSettings) lastSavedSelection = savedSelection;
+    const status =
+      apiKey && !isRevocationGeneration(refreshed?.revocationGeneration) ? undefined : refreshed;
+    if (status) lastSavedSelection = resolveSavedSelection(status);
+    const superseded =
+      status &&
+      ((apiKey && (!status.hasApiKey || status.revocationGeneration !== expectedGeneration)) ||
+        status.provider !== savedSelection.provider ||
+        status.model !== savedSelection.model ||
+        status.voiceId !== savedSelection.voiceId);
+    if (status && !superseded) appliedSettings = savedSelection;
     if (
+      !superseded &&
       ttsProvider.value === submitted.provider &&
       (ttsApiKeyInput.value ?? '') === submitted.draft
     ) {
@@ -424,23 +441,25 @@ const saveSettingsHandler = async () => {
     }
     if (ttsProvider.value !== submitted.provider) return;
     Notify.create({
-      type: 'positive',
-      message: 'TTS settings saved successfully',
+      type: superseded || !status ? 'warning' : 'positive',
+      message: superseded
+        ? 'The TTS save was superseded by a later change.'
+        : status
+          ? 'TTS settings saved successfully'
+          : 'The TTS save was acknowledged, but current settings could not be checked.',
       position: 'top',
     });
   } catch (error) {
-    if (!isCurrent()) return;
     if (error instanceof CredentialMutationOutcomeUnknown) {
       outcomeUnknown = true;
       markCredentialOperationUncertain(opKey, operation);
     }
+    if (!isCurrent()) return;
     if (
       error instanceof CredentialMutationOutcomeUnknown ||
       (error instanceof CredentialMutationRejected && error.status === 409)
     ) {
-      await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
-      if (!isCurrent()) return;
-      await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
+      await refreshCredentialMetadata(queryClient, ttsKeys.settings(userId));
     }
     if (!isCurrent() || !sameSession()) return;
     Notify.create({
@@ -465,13 +484,12 @@ const removeKeyHandler = async () => {
   const isCurrent = () => isCurrentCredentialOperation(opKey, operation);
   let outcomeUnknown = false;
   try {
-    await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
+    await Promise.resolve();
     if (!isCurrent() || !sameSession()) return;
     await deleteTTSSettingsKey(userId, () => sameSession() && isCurrent());
+    confirmCredentialRemoval(opKey, operation);
     if (!isCurrent()) return;
-    await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
-    if (!isCurrent()) return;
-    await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
+    await refreshCredentialMetadata(queryClient, ttsKeys.settings(userId));
     if (!isCurrent() || !sameSession()) return;
     Notify.create({ type: 'positive', message: 'Saved TTS key removed', position: 'top' });
   } catch (error) {
@@ -479,9 +497,7 @@ const removeKeyHandler = async () => {
     if (error instanceof CredentialMutationOutcomeUnknown) {
       outcomeUnknown = true;
       markCredentialOperationUncertain(opKey, operation);
-      await queryClient.cancelQueries({ queryKey: ttsKeys.settings(userId), exact: true });
-      if (!isCurrent()) return;
-      await queryClient.invalidateQueries({ queryKey: ttsKeys.settings(userId) });
+      await refreshCredentialMetadata(queryClient, ttsKeys.settings(userId));
     }
     if (!isCurrent() || !sameSession()) return;
     Notify.create({

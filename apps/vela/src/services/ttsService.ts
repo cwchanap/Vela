@@ -278,7 +278,12 @@ export async function saveTTSSettings(
       method: 'POST',
       body: JSON.stringify({
         provider,
-        ...(key ? { apiKey: key, expectedGeneration } : {}),
+        ...(key
+          ? {
+              apiKey: key,
+              expectedGeneration: expectedGeneration === null ? null : String(expectedGeneration),
+            }
+          : {}),
         voiceId: voiceId || null,
         model: model || null,
       }),

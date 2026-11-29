@@ -1,12 +1,29 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
+import { parseExpectedGeneration } from '@vela/common/contracts/llm';
+import { SYNTHETIC_USER_A, SYNTHETIC_USER_B } from './syntheticEnv';
 
 type Purpose = 'llm' | 'tts';
+type Slot = { generation: number | null; key: string | null };
+const providers = ['google', 'openai', 'anthropic', 'openrouter'] as const;
+const users = [SYNTHETIC_USER_A.userId, SYNTHETIC_USER_B.userId];
 
-/** Local HTTP endpoint keeps processing a held save after browser cancellation. */
+/** Local endpoint keeps processing held work after browser cancellation. */
 export async function startFenceServer(purpose: Purpose, initialKey: string | null = null) {
-  let generation: number | null = null;
-  let key: string | null = initialKey;
+  const slots = new Map<string, Slot>();
+  const slot = (subject: string, provider = 'google'): Slot => {
+    const key = `${subject}:${purpose === 'tts' ? 'tts' : provider}`;
+    let value = slots.get(key);
+    if (!value) {
+      value = {
+        generation: null,
+        key: subject === SYNTHETIC_USER_A.userId && provider === 'google' ? initialKey : null,
+      };
+      slots.set(key, value);
+    }
+    return value;
+  };
+  const requests: Array<{ subject: string; provider: string; method: string }> = [];
   let start!: () => void;
   let release!: () => void;
   let finish!: (_status: number) => void;
@@ -20,72 +37,96 @@ export async function startFenceServer(purpose: Purpose, initialKey: string | nu
     finish = resolve;
   });
   let holdMode: 'save-before' | 'save-after' | 'read' | null = null;
-  const send = (res: ServerResponse, status: number, value: unknown) => {
-    res.writeHead(status, { 'content-type': 'application/json' });
+  const send = (res: ServerResponse, status: number, value: unknown, heldRead = false) => {
+    res.writeHead(status, {
+      'content-type': 'application/json',
+      ...(heldRead ? { 'x-fence-held-read': 'true' } : {}),
+    });
     res.end(JSON.stringify(value));
   };
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
+      const subject = req.headers['x-synthetic-subject'];
+      if (typeof subject !== 'string' || !users.includes(subject)) {
+        return send(res, 401, { error: 'Unauthorized' });
+      }
+      const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      const provider = purpose === 'llm' ? (pathname.split('/').at(-1) ?? '') : 'google';
+      if (
+        purpose === 'llm' &&
+        req.method !== 'GET' &&
+        !providers.includes(provider as (typeof providers)[number])
+      ) {
+        return send(res, 400, { error: 'Unsupported provider' });
+      }
+      const current = slot(subject, provider);
+      const focused =
+        subject === SYNTHETIC_USER_A.userId && (purpose === 'tts' || provider === 'google');
+      requests.push({
+        subject,
+        provider: req.method === 'GET' ? '*' : provider,
+        method: req.method ?? '',
+      });
       if (req.method === 'GET') {
         const snapshot =
           purpose === 'llm'
             ? {
-                configuredProviders: key ? ['google'] : [],
-                revocationGenerations: {
-                  google: generation,
-                  openai: null,
-                  anthropic: null,
-                  openrouter: null,
-                },
+                configuredProviders: providers.filter((name) => slot(subject, name).key !== null),
+                revocationGenerations: Object.fromEntries(
+                  providers.map((name) => [name, slot(subject, name).generation]),
+                ),
               }
             : {
                 provider: 'elevenlabs',
                 voiceId: 'ErXwobaYiN019PkySvjV',
                 model: 'eleven_v4',
-                hasApiKey: key !== null,
-                revocationGeneration: generation,
+                hasApiKey: current.key !== null,
+                revocationGeneration: current.generation,
               };
-        if (holdMode === 'read') {
+        const held = subject === SYNTHETIC_USER_A.userId && holdMode === 'read';
+        if (held) {
           holdMode = null;
           start();
           await released;
           finish(200);
         }
-        return send(res, 200, snapshot);
+        return send(res, 200, snapshot, held);
       }
       if (req.method === 'DELETE') {
-        generation = (generation ?? 0) + 1;
-        key = null;
+        current.generation = (current.generation ?? 0) + 1;
+        current.key = null;
         return send(
           res,
           200,
-          purpose === 'llm' ? { provider: 'google', configured: false } : { success: true },
+          purpose === 'llm' ? { provider, configured: false } : { success: true },
         );
       }
       if (req.method === 'PUT' || req.method === 'POST') {
         let text = '';
         for await (const chunk of req) text += chunk;
-        const body = JSON.parse(text) as { apiKey: string; expectedGeneration: number | null };
-        if (holdMode === 'save-before') {
+        const body = JSON.parse(text) as { apiKey: string; expectedGeneration: unknown };
+        const expected = parseExpectedGeneration(body.expectedGeneration);
+        if (expected === undefined) return send(res, 400, { error: 'Invalid generation' });
+        if (focused && holdMode === 'save-before') {
           holdMode = null;
           start();
           await released;
         }
-        if (body.expectedGeneration !== generation) {
-          finish(409);
+        if (expected !== current.generation) {
+          if (focused) finish(409);
           return send(res, 409, { error: 'Credential changed. Refresh and try again.' });
         }
-        key = body.apiKey;
-        if (holdMode === 'save-after') {
+        current.key = body.apiKey;
+        if (focused && holdMode === 'save-after') {
           holdMode = null;
           start();
           await released;
         }
-        finish(200);
+        if (focused) finish(200);
         return send(
           res,
           200,
-          purpose === 'llm' ? { provider: 'google', configured: true } : { success: true },
+          purpose === 'llm' ? { provider, configured: true } : { success: true },
         );
       }
       return send(res, 404, {});
@@ -103,11 +144,15 @@ export async function startFenceServer(purpose: Purpose, initialKey: string | nu
     started,
     release,
     finished,
+    requests,
+    slot(subject: string, provider = 'google') {
+      return { ...slot(subject, provider) };
+    },
     get key() {
-      return key;
+      return slot(SYNTHETIC_USER_A.userId).key;
     },
     get generation() {
-      return generation;
+      return slot(SYNTHETIC_USER_A.userId).generation;
     },
     async close() {
       server.close();

@@ -66,7 +66,10 @@ export const llmClient = {
       getApiUrl(`credentials/llm/${provider}`),
       {
         method: 'PUT',
-        body: JSON.stringify({ apiKey, expectedGeneration }),
+        body: JSON.stringify({
+          apiKey,
+          expectedGeneration: expectedGeneration === null ? null : String(expectedGeneration),
+        }),
       },
       expectedUserId,
       true,
