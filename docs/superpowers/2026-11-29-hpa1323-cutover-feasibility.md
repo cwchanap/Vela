@@ -2,238 +2,216 @@
 
 **Date:** 2026-11-29
 
-**Status:** PRELIMINARY / UNAPPROVED. This is a decision-support memo, **not** a complete
-cutover design, not the "separately reviewed, complete settlement or storage-isolation design"
-the [design](specs/2026-11-24-hpa1323-server-byok-credentials-design.md) §7 requires, and not an
-approval of any candidate, exception, migration, deletion, or data loss. It changes no
-specification, plan, runbook, handoff, workflow, or product code.
+**Status:** PRELIMINARY / UNAPPROVED. This is decision support only, not the separately reviewed,
+complete settlement or storage-isolation design required by the
+[design](specs/2026-11-24-hpa1323-server-byok-credentials-design.md) §7, and not approval of any
+candidate, exception, migration, deletion, deployment, cleanup, data loss, or live acceptance. It
+changes no specification, plan, runbook, handoff, workflow, or product code.
 
-**Evidence boundary:** read-only inspection of this repository at local HEAD `61f98f58`, with
-pre-fence writer behavior taken from the pinned baseline `0fe3a4e0`. No AWS account, deployment
-state, IAM policy, credential, log, or live data was inspected. Repository evidence does not
-prove what is actually deployed or that no additional writers exist. The prior test-scope
-incident and the exact status of real acceptance evidence are cited only through the
-[implementation handoff](2026-11-27-hpa1323-implementation-handoff.md) (see its "Evidence and
-incident" and "Ordered release gates" sections); nothing here strengthens or weakens that
-evidence, and all local test evidence remains synthetic, mocked, or local — not live acceptance.
+**Evidence boundary:** the underlying read-only repository inspection was performed at local HEAD
+`61f98f58`, with pre-fence writer behavior pinned to `0fe3a4e0`. No AWS account, deployed resource or
+state, IAM policy, credential, log, GitHub environment, or live data was inspected. Repository evidence
+does not prove what is actually deployed or that no additional writers exist; absence from source is not
+absence in AWS. The prior incident and evidence limits remain those recorded in the
+[implementation handoff](2026-11-27-hpa1323-implementation-handoff.md); all local test evidence is
+synthetic, mocked, or local, and live acceptance remains disabled.
 
-## 1. Question
+## 1. Question and bottom line
 
-Production cutover is blocked. Three candidates exist: **(A)** in-place gated settlement in the
-existing tables, **(B)** distinct replacement serving tables plus retirement of the original
-tables, or **(C)** keeping the cutover blocked. This memo compares what each candidate must
-prove, what each actually isolates, and what each costs. **No candidate is ready.**
+Production release and cutover remain blocked. The candidates are **(A)** in-place gated settlement,
+**(B)** distinct replacement serving tables plus retirement of the original tables, or **(C)** keeping
+cutover blocked. **No candidate is ready.** The absence of an identified settlement proof is not proof
+that settlement is impossible; equally, no candidate may advance on unverified assumption, elapsed time,
+or a clean scan.
 
-## 2. Approved constraints this memo may not weaken
+## 2. Binding constraints and non-authorizations
 
-- **No TTS migration.** The approved storage layout keeps TTS ciphertext in the existing
-  per-user TTS settings row; only LLM credentials move to the new `vela-llm-credentials` table
-  (design §3, [plan constraints](plans/2026-11-24-hpa1323-server-byok-credentials.md)). Any
-  distinct replacement TTS or profile serving table is an exception requiring separate approval.
-- **Named cleanup targets.** The original tables are `vela-profiles` and `vela-tts-settings`
-  (hardcoded in [packages/cdk/lib/database-stack.ts](../../packages/cdk/lib/database-stack.ts)).
-  The retired plaintext fields are `preferences.llm.keys` and `preferences.llm_keys` in profile
-  rows and `api_key` in TTS rows, per the
-  [cleanup runbook](runbooks/2026-11-24-hpa1323-legacy-api-key-cleanup.md). Cleanup uses targeted
-  conditional `REMOVE`s only; users re-enter keys; plaintext is never copied into ciphertext
-  storage. Replacement serving tables alone do not keep these originals clean.
-- **Cutover stays blocked** until both proof obligations in §3 below are satisfied, and the
-  fail-closed gate is enforced before the first backend update. No destructive table deletion
-  is authorized anywhere in the current design, plan, or runbook.
+- **Approved storage layout.** TTS ciphertext remains in the existing per-user TTS settings row; only
+  LLM credentials move to the approved `vela-llm-credentials` table. The current approval does not
+  include a different TTS/profile serving layout; this memo neither approves one nor decides what
+  exception a future proposal would require.
+- **Named cleanup targets.** The original tables are `vela-profiles` and `vela-tts-settings`. Retired
+  plaintext fields are `preferences.llm.keys` and `preferences.llm_keys` in profiles and `api_key` in
+  TTS rows. Replacement serving tables alone do not keep those originals clean.
+- **Cleanup contract.** The [cleanup runbook](runbooks/2026-11-24-hpa1323-legacy-api-key-cleanup.md)
+  permits only targeted conditional `REMOVE`s. It preserves non-secret preferences, TTS selections,
+  history, dictionaries, cached audio, S3 objects, ciphertext, revocation generations/tombstones,
+  timestamps, and `preferences_version`; it never copies plaintext into ciphertext storage. Users
+  re-enter keys, and rotation remains recommended because old backups, caches, and logs may retain
+  exposed keys.
+- **Gate before update.** An enforced fail-closed gate across every mutation route, version, direct or
+  background writer, and retry path is required before the first production backend update, including
+  blank-key TTS writes and legacy credential-bearing profile writes (or all profile writes). It must
+  stay closed through deployment failure, cancellation, rollback, and retries until the reviewed design
+  permits opening.
+- **No action is authorized here.** This memo does not authorize changing the running API or shared AWS
+  state, deploying, scanning or cleaning shared tables, deleting anything, enabling or running live
+  acceptance, or accepting data loss. Each requires explicit action-specific authorization.
 
-## 3. Proof obligations any cutover candidate must satisfy
+## 3. Proof obligations
 
-1. **Settlement/isolation for serving slots.** Account for every old dispatched credential
-   write — including lost or ambiguous acknowledgements, retries, and legacy TTS writers — and
-   demonstrate each cannot later alter the serving credential slots.
-2. **No reintroduction in cleanup targets.** Separately prove no old write can reintroduce
-   `preferences.llm.keys` or `preferences.llm_keys` in `vela-profiles`, or `api_key` in
-   `vela-tts-settings`, even after the final zero-count scan. Serving-slot isolation alone is
-   explicitly insufficient.
-3. **Enforced fail-closed gate before the first backend update.** The gate must cover every
-   route, version, direct or background writer, and retry path. Its safety must be **independent
-   of deployment outcomes**: closure and continued closure may not depend on any deployment
-   succeeding, failing, being cancelled, or rolling back, and neither an update nor a rollback
-   may silently replace or reopen it.
-4. **(Migration candidates only) copy fidelity.** Prove a complete copy of all non-secret data
-   despite in-flight writes, before any serving switch.
-5. **(Migration candidates only) retirement integrity.** Prove retired tables cannot be written,
-   recreated under the same name, restored, or re-exposed through rollback in a way that
-   reintroduces old writers or plaintext.
+1. **Serving-slot settlement or isolation.** Account for every old dispatched credential write —
+   including lost or ambiguous acknowledgements, retries, and legacy TTS writers — and demonstrate each
+   cannot later alter serving credential slots.
+2. **Cleanup-target non-reintroduction.** Separately prove no old write can reintroduce the retired
+   plaintext fields in `vela-profiles` or `vela-tts-settings`, even after the final zero-count scan.
+   Serving-slot isolation alone is insufficient.
+3. **Release/gate integrity.** The pre-update gate and release interlock must cover replacement of
+   pending workflow runs, reruns retaining the original SHA/ref, stale build artifacts, manual dispatch
+   of non-main refs, direct deployers, CloudFormation failure/cancellation/rollback, and every bypass.
+   When verification is unavailable they must fail closed; neither an update nor rollback may silently
+   replace or reopen the gate.
+4. **Migration candidates only: copy fidelity.** Prove a complete copy of all non-secret data despite
+   in-flight writes before any serving switch.
+5. **Migration candidates only: retirement integrity.** Prove retired tables cannot be written,
+   recreated under the same name, restored, or re-exposed through rollback in a way that reintroduces
+   old writers or plaintext.
 
-A clean scan, a successful GET, elapsed time, the configured 60-second Lambda timeout, IAM
-propagation delay, CloudTrail observation, or a repeated scan is **not** a proof of settlement:
-none of them fences a write that commits afterwards. This memo makes **no blanket claim that AWS
-can or cannot guarantee the fate of unknown in-flight requests**; no authoritative evidence
-source or service-side settlement fence either way has been identified in this read-only pass.
+A clean scan, successful GET, elapsed time, the configured 60-second Lambda timeout, IAM propagation
+delay, CloudTrail observation, or repeated scan is not settlement proof: none fences a later commit.
+No complete evidence source or authoritative service-side settlement fence was identified in this
+read-only pass. That is a narrow negative result, not impossibility: an authorized inventory might
+prove no relevant old dispatch was possible, or a complete settlement/isolation guarantee might be
+established and independently reviewed. Neither has happened here.
 
-## 4. Repository-known old writers and failure examples
+## 4. Repository-known writer and release facts
 
-From the pinned baseline `0fe3a4e0` (paths below resolve to the current tree; the cited
-behavior is the pre-fence baseline behavior):
+Links below resolve to the current tree; writer behavior described at `0fe3a4e0` is pinned baseline
+behavior, not a claim about the deployed service.
 
-- **Profile plaintext reinsertion.** `preserveStoredLlm()` in
-  [apps/vela-api/src/profile-preferences.ts](../../apps/vela-api/src/profile-preferences.ts)
-  copies the raw stored `llm` subtree into any preference write that omits it, so an unrelated
-  preference save through
-  [apps/vela-api/src/routes/profiles.ts](../../apps/vela-api/src/routes/profiles.ts) can preserve
-  and reinsert legacy plaintext keys after they were removed. The preference CAS helps only if
-  all writers and profile-creation paths are accounted for.
-- **Unconditional TTS plaintext writes.** `ttsSettings.put` in
-  [apps/vela-api/src/dynamodb.ts](../../apps/vela-api/src/dynamodb.ts) issues an unconditional
-  `UpdateItem` setting plaintext `api_key` together with provider/model/voice on the original
-  TTS row — the same row the approved design keeps serving from. A late write can restore
-  plaintext, and can also overwrite non-secret selections while leaving newer ciphertext in
-  place.
-- **Retries were not disabled.** The baseline DynamoDB client construction sets no single-attempt
-  configuration, so SDK-level transparent replays apply; browser retries, Lambda asynchronous
-  retry sources, direct IAM writers, and older still-reachable deployed versions are additional
-  write paths that source inspection cannot enumerate.
-- **Deployment path is not a gate.**
-  [.github/workflows/deploy.yml](../../.github/workflows/deploy.yml) deploys `cdk deploy --all`
-  on push to `main` or `workflow_dispatch`. Its concurrency group serializes workflow runs but
-  does not gate direct deployments, and its own comment notes a cancelled in-flight deploy can
-  leave a server-side stack update racing the next run — cancellation is not synchronous
-  server-side.
-- **Single serving surface in source.**
-  [packages/cdk/lib/api-stack.ts](../../packages/cdk/lib/api-stack.ts) defines one 60-second
-  Lambda behind a REST API `ANY /api/{proxy+}` proxy, with no aliases, extra stages, or function
-  URLs in source. Absence from this source does not establish absence in the actual AWS account.
+- **Deployment workflow.** [.github/workflows/deploy.yml](../../.github/workflows/deploy.yml) deploys
+  `cdk deploy --all` on pushes to `main` and on `workflow_dispatch`; manual dispatch can therefore deploy
+  a selected non-main ref. Its concurrency group does not gate direct deployers, and cancelling a
+  workflow does not synchronously stop or roll back a server-side CloudFormation update. GitHub's
+  documented default concurrency behavior can replace a pending run in the same group even when
+  in-progress cancellation is disabled, and a rerun retains the original SHA/ref. The concurrency setting
+  therefore is not a release interlock: pending-run replacement, original-SHA reruns, stale artifacts,
+  direct deployers, and actual rollback behavior all require separate controls.
+- **Profile plaintext reinsertion.** At `0fe3a4e0`, `preserveStoredLlm()` copies the raw stored `llm`
+  subtree into a preference write that omits it, so an unrelated profile preference save can preserve or
+  reinsert legacy plaintext. The pinned write that replaces the preferences map is version-conditioned
+  (CAS), but the approved cleanup deliberately preserves `preferences_version`; that CAS does not by
+  itself fence an old write across the cleanup boundary and cannot silently be given a different version
+  contract. Default-only profile creation does not itself introduce plaintext. Any proposed CAS fence
+  requires an exact old/direct writer inventory.
+- **TTS writes differ by key input.** At `0fe3a4e0`, a nonblank key-bearing TTS save is an unconditional
+  update to the original row that sets plaintext `api_key` together with provider/model/voice. A
+  blank-key retention write is conditional on the provider and on equality with the previous plaintext
+  key; it does not recreate an absent key by itself, so removal defeats that predicate only if plaintext
+  cannot be reintroduced. A late nonblank write can restore plaintext and can alter non-secret selections
+  while leaving newer ciphertext in place.
+- **Known and unknown retries.** The old web query defaults configure one mutation retry, and the old
+  TTS settings mutations do not override it. The baseline DynamoDB client also did not disable SDK
+  retries. Those are facts about old source, not proof about deployed behavior: actual shipped clients,
+  effective SDK settings, Lambda asynchronous sources, direct IAM writers, and older reachable versions
+  remain uninventoryed. Source defines one 60-second Lambda behind a REST API proxy with no aliases,
+  extra stages, or function URLs, but that does not establish the actual AWS surface.
 
 ## 5. Candidates compared
 
 ### A. In-place gated settlement
 
-Keep serving in the existing tables; close the gate; prove every in-flight old write settled;
-clean; open.
+This candidate stays inside the approved storage layout. It also carries the full proof burden on the
+original tables: under that layout the serving TTS ciphertext row would remain the row old key-bearing
+writers target with unconditional writes, and profiles would remain in `vela-profiles`.
 
-- **Isolates nothing new.** In the approved design, LLM serving is already assigned to the
-  separate credentials table, but TTS ciphertext keeps serving from the original TTS row — the
-  exact row old unconditional writers target — and profiles keep serving from `vela-profiles`.
-  Both proof obligations 1 and 2 must be met in full, on the original tables.
-- **Open proof gap.** No complete source of already-dispatched and unknown-outcome requests and
-  no authoritative service-side settlement fence is identified. IAM attribute conditions cannot
-  selectively forbid the nested legacy keys while allowing the containing `preferences` map,
-  because DynamoDB fine-grained attribute conditions enumerate only top-level attribute names
-  (references §9).
-- **Constraint fit:** the only candidate fully inside the approved layout — no migration or new
-  resource exception needed.
+The open gap is not a declared impossibility. No complete source of already-dispatched or
+unknown-outcome requests and no authoritative service-side settlement fence has been identified. A
+remains potentially viable if an authorized inventory proves no relevant old dispatch was possible or a
+complete settlement/isolation guarantee is established and independently reviewed; neither is currently
+available. Principal-scoped denies may block future attempts if they are actually applied to every
+relevant principal and resource, but IAM/resource-policy propagation is eventually consistent and no
+cancellation of already-admitted writes is established. DynamoDB attribute conditions enumerate
+top-level attributes, so they cannot selectively forbid nested legacy keys while allowing the containing
+`preferences` map. A blanket `api_key` control must also account for the strict runtime's legitimate
+removal of that attribute.
 
 ### B. Distinct serving tables plus retirement
 
-Serve profiles/TTS settings from new tables; retire `vela-profiles` and `vela-tts-settings`.
+Distinct serving tables could isolate new serving state only if inventory and enforcement prove every
+old writer — including direct IAM writers and older deployed versions — is actually unable to target the
+replacement tables. Source inspection alone cannot prove that. While the original tables exist,
+unresolved old writes can still land in `vela-profiles` and `vela-tts-settings`; those remain named
+cleanup targets, so moving serving state does not itself reduce cleanup-target non-reintroduction.
+Retirement would need its own proof.
 
-- **What it isolates:** new serving state — including the TTS ciphertext row — moves to tables
-  old writers do not target, so serving-slot correctness no longer depends on settling unknown
-  in-flight writes to the old tables (obligation 1 for serving slots).
-- **What it does not isolate or resolve:** unresolved late writes still land in **both** old
-  targets, which remain the named cleanup targets — plaintext can be reintroduced there after
-  any final scan of them, so obligation 2 survives migration unchanged. Retirement itself is not
-  a write fence: DynamoDB may continue to accept writes on a table in `DELETING` state until
-  deletion completes (references §9). **Name reuse and rollback** — recreating a same-named
-  table, restoring a backup, or rolling back to an old backend that writes the old names — must
-  be separately prevented and proven. **Data-copy fidelity** — copying non-secret profile and
-  TTS selection data while writes are in flight cannot be proven complete from scans, because a
-  committed read does not prevent subsequent modification; an incomplete copy is user data loss.
-- **Constraint fit:** requires the explicit exceptions enumerated in §7. Destructive table
-  deletion is not authorized and is not recommended here.
+A migration must also prove complete copying or preservation of all non-secret data in scope, including
+profile preferences and TTS selections, despite in-flight writes. Deleting a table is not targeted field
+cleanup, and a missing table is not a zero-count scan. DynamoDB may accept writes while a table is
+`DELETING`; PITR or backups can retain plaintext; and restore/name-reuse/rollback paths can re-expose
+old writers. A later retry or new attempt might target a recreated same-named table, but this memo makes
+no claim that an already-accepted write necessarily retargets it. Destructive table deletion is not
+authorized or recommended.
 
-### C. Keep the cutover blocked
+### C. Keep cutover blocked
 
-- **What it isolates:** nothing — but it also risks nothing new. It is the safest posture under
-  the current constraints and requires no proof beyond maintaining the block and the closed
-  gate once established.
-- **Cost:** legacy plaintext remains at rest in the original rows (and in historical backups,
-  caches, and logs — rotation on re-entry is already recommended); the server-side credential
-  feature cannot ship to production; the security defect this ticket exists to fix stays open
-  indefinitely. This is a real cost, not a free option.
+This adds no new storage or migration risk and is the safest current posture. It is not cost-free: any
+existing legacy plaintext remains unremediated and may remain in historical backups, caches, or logs;
+the server-side credential feature cannot ship, and the security defect stays open. It is the default
+while the proof and gate obligations remain unmet.
 
-### Impact, permissions, maintenance
+## 6. Inventory, permissions, and controls still unknown
 
-| Aspect                     | A — in-place settlement                                            | B — replacement tables + retirement                                                         | C — stay blocked                                    |
-| -------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| User impact during cutover | Gate rejects mutations; the proposed 503 control blocks even reads | Same gate requirement, plus copy/switch window risks to non-secret data                     | None new; feature unavailable                       |
-| AWS permissions needed     | Scan/conditional-update on the two existing tables only            | Create/write new tables, extended operator rights; any delete right is a separate exception | None beyond existing operations                     |
-| New resources              | None beyond the already-approved LLM table/KMS key                 | At least two serving tables — an unapproved resource exception                              | None                                                |
-| Ongoing maintenance        | Lowest; no dual-running storage                                    | Highest: parallel tables, retirement watch, name-reuse/restore/rollback prevention          | Plaintext exposure persists; rotation advice stands |
-| Proof burden               | Obligations 1–3, none currently met                                | Obligations 1–3 plus 4–5; obligation 2 not reduced                                          | None new                                            |
-| Exceptions required (§7)   | None for layout; proof gap unresolved                              | TTS migration, new resources, possibly deletion and data-loss acceptance                    | None                                                |
+The following require explicit authorization to inspect and are unverified here: account, region, table
+names/ARNs/IDs and backup/PITR posture; deployed stages, aliases, function URLs, direct invoke paths,
+asynchronous/background sources and data-plane logging; every human, role, pipeline, or service principal
+able to write either original table; GitHub environment protections and deployment roles; prior workflow
+attempts, outcomes, reruns, and artifacts; reachable older versions; and deployed SDK behavior and
+compatibility.
 
-## 6. Inventory and external operator facts needed before any candidate can advance
+Consequently, actual permission and rollback requirements are unknown. They must not be reduced to
+scan/conditional-update permission on the two existing tables. Any cutover also needs authorized
+inventory, release gates, and policy controls appropriate to the reviewed design; a migration design may
+additionally need resource, backup, restore, and retirement controls.
 
-None of these exist in the repository; each requires explicit, action-specific authorization to
-inspect, and this memo performs no such inspection:
+## 7. Approval boundary and conclusion
 
-- Actual deployed API surface: stages, direct invoke paths, aliases, function URLs, event-source
-  or asynchronous invocation sources, and whether any older unfenced backend version remains
-  reachable.
-- Every IAM principal (human, role, pipeline, or otherwise) able to write `vela-profiles` or
-  `vela-tts-settings` directly, and what data-plane logging, if any, covers those tables.
-- Concrete retry sources in practice: deployed artifact SDK retry behavior, live Lambda async
-  retry configuration, and client/browser retry behavior against the production endpoint.
-- The true account/region/operator identity and deployment-role posture the runbook's
-  `--expected-account` check assumes.
-- Whether any enforcement mechanism for retirement (for example a table-wide write deny) could
-  be verified tightly enough to satisfy obligation 2, given that IAM changes propagate
-  eventually and enforcement timing is itself unproven. This is an open question, not a
-  proposal.
+No candidate is approved. Any concrete departure from the approved storage layout, any new resource,
+any destructive action, or any acceptance of incomplete non-secret data remains outside current
+authorization unless separately and specifically approved. This memo does not decide whether any
+particular migration exception is necessary, and no exception is sufficient: the settlement/isolation,
+cleanup-target, release-gate, copy-fidelity, and retirement obligations still apply as relevant.
 
-## 7. Exact exceptions the user must approve before migration can even be considered
+Production release and cutover remain blocked exactly as the design §7, plan, runbook, and handoff
+state. This memo adds no authorization and removes none.
 
-None of these are granted or recommended by this memo; each is a separate, specific approval:
+## 8. References
 
-1. **TTS migration exception** — moving TTS ciphertext/selection serving out of the existing
-   per-user settings row, overriding the approved storage layout.
-2. **New-resource exception** — replacement serving tables beyond the already-approved LLM
-   credentials table and KMS key.
-3. **Destructive-action exception** — any deletion of `vela-profiles` or `vela-tts-settings`
-   (or any other table), each action individually. Nothing here recommends deletion.
-4. **Data-loss acceptance exception** — any approach that knowingly accepts an incomplete copy
-   or abandonment of non-secret user data. Nothing here recommends accepting data loss.
-
-## 8. What this memo does not conclude
-
-- No candidate — A, B, or C — is ready, and this memo is not evidence for any of them.
-- No claim is made that AWS can or cannot guarantee the fate of unknown in-flight requests;
-  that question is unresolved in both directions.
-- No recommendation to delete any table, retire any writer, deploy any backend, run any
-  cleanup, or accept any data loss is made; each requires separate specific approval.
-- Production cutover remains blocked exactly as the design §7, plan, runbook, and handoff
-  already state; this memo adds no new authorization and removes none.
-
-## 9. References
-
-AWS documentation (public, read-only access only):
+AWS and GitHub documentation:
 
 - [DynamoDB read consistency](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html) —
-  read-committed isolation does not prevent modification of the item immediately after the read.
+  a committed read does not prevent a later modification.
 - [DynamoDB error handling](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Programming.Errors.html) —
-  a 500 on a single-item write means the operation may have succeeded or failed; retries need
-  conditions/re-reads.
-- [IAM troubleshooting — changes not always immediately visible](https://docs.aws.amazon.com/IAM/latest/UserGuide/troubleshoot.html) —
-  IAM changes propagate eventually; verify propagation before production workflows depend on it.
-- [DynamoDB fine-grained IAM conditions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/specifying-conditions.html) —
-  `dynamodb:Attributes` enumerates top-level attribute names only; nested attributes are
-  represented by their top-level parent.
+  a single-item write failure may have succeeded or failed.
+- [DynamoDB Scan](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Scan.html) — even
+  strongly consistent scans are not table-wide snapshots.
+- [IAM troubleshooting](https://docs.aws.amazon.com/IAM/latest/UserGuide/troubleshoot.html) — IAM changes
+  propagate eventually.
+- [DynamoDB fine-grained conditions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/specifying-conditions.html) —
+  `dynamodb:Attributes` uses top-level attribute names.
+- [DynamoDB resource policies](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_PutResourcePolicy.html) —
+  policy application is eventually consistent.
 - [Lambda asynchronous invocation error handling](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-error-handling.html) —
-  async errors retry up to two more times by default and the queue is eventually consistent, so
-  duplicate delivery occurs.
+  asynchronous retries and duplicate delivery.
 - [DynamoDB DeleteTable](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_DeleteTable.html) —
-  DynamoDB might continue to accept reads and writes on a table in `DELETING` state until
-  deletion completes.
+  reads and writes may continue while a table is `DELETING`.
+- [DynamoDB point-in-time recovery](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/PointInTimeRecovery.Tutorial.html) —
+  backup/restore handling relevant to retained plaintext.
+- [GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) —
+  default behavior for pending runs in a concurrency group.
+- [GitHub Actions reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs) —
+  reruns use the original SHA/ref.
 
-Repository (relative paths; behavior at pinned baseline `0fe3a4e0` where noted):
+Repository references:
 
-- [Design, §7 profile boundary and breaking cutover](specs/2026-11-24-hpa1323-server-byok-credentials-design.md)
-- [Implementation plan, constraints and Task 7 gates](plans/2026-11-24-hpa1323-server-byok-credentials.md)
-- [Legacy API-key cleanup runbook](runbooks/2026-11-24-hpa1323-legacy-api-key-cleanup.md)
-- [Implementation handoff — evidence, incident, and release gates](2026-11-27-hpa1323-implementation-handoff.md)
-- [apps/vela-api/src/profile-preferences.ts](../../apps/vela-api/src/profile-preferences.ts),
-  [apps/vela-api/src/routes/profiles.ts](../../apps/vela-api/src/routes/profiles.ts),
-  [apps/vela-api/src/dynamodb.ts](../../apps/vela-api/src/dynamodb.ts) — baseline writer examples
-- [apps/vela-api/scripts/remove-legacy-api-keys.ts](../../apps/vela-api/scripts/remove-legacy-api-keys.ts) —
-  bounded cleanup script the runbook governs
-- [packages/cdk/lib/api-stack.ts](../../packages/cdk/lib/api-stack.ts),
-  [packages/cdk/lib/database-stack.ts](../../packages/cdk/lib/database-stack.ts),
-  [.github/workflows/deploy.yml](../../.github/workflows/deploy.yml) — serving surface, fixed
-  table names, and deployment path
+- [Design §7](specs/2026-11-24-hpa1323-server-byok-credentials-design.md),
+  [implementation plan](plans/2026-11-24-hpa1323-server-byok-credentials.md),
+  [cleanup runbook](runbooks/2026-11-24-hpa1323-legacy-api-key-cleanup.md), and
+  [implementation handoff](2026-11-27-hpa1323-implementation-handoff.md)
+- Writer examples (current-tree links; pinned behavior at `0fe3a4e0` is described above):
+  [profile-preferences.ts](../../apps/vela-api/src/profile-preferences.ts),
+  [profiles.ts](../../apps/vela-api/src/routes/profiles.ts), and
+  [dynamodb.ts](../../apps/vela-api/src/dynamodb.ts)
+- Fixed names and deployment surface: [database-stack.ts](../../packages/cdk/lib/database-stack.ts),
+  [api-stack.ts](../../packages/cdk/lib/api-stack.ts), and
+  [deploy.yml](../../.github/workflows/deploy.yml)
