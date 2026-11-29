@@ -1,11 +1,14 @@
 import { computed } from 'vue';
-import type { LlmProvider } from '@vela/common';
+import { useQueryClient } from '@tanstack/vue-query';
+import { llmKeys, type LlmProvider } from '@vela/common';
 import { useAuthStore } from '@/stores/auth';
 import { confirmedConfiguredProviders } from '@/utils/llmModelOptions';
+import { settleCredentialMetadata } from '@/utils/credentialOperations';
 import { useLlmCredentialStatusQuery } from './useLlmCredentialStatusQuery';
 
 export function useConfiguredLlmProviders() {
   const authStore = useAuthStore();
+  const queryClient = useQueryClient();
   const credentialStatusQuery = useLlmCredentialStatusQuery();
 
   const configuredProviders = computed<LlmProvider[]>(() =>
@@ -29,6 +32,12 @@ export function useConfiguredLlmProviders() {
     if (configuredProviders.value.includes(provider)) return true;
     if (!credentialStatusQuery.isSuccess.value) return false;
     await credentialStatusQuery.refetch();
+    // A Settings save can cancel this refetch and queue a replacement read;
+    // the snapshot is only final once every tracked refresh and in-flight
+    // fetch for the query has settled, so a cancelled refresh is never
+    // mistaken for a completed check.
+    const requestUserId = authStore.user?.id ?? authStore.session?.user?.id ?? null;
+    await settleCredentialMetadata(queryClient, llmKeys.credentials(requestUserId ?? 'signed-out'));
     return configuredProviders.value.includes(provider);
   };
 

@@ -925,18 +925,9 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
       );
     }
     const existing = state.ttsRows.get(authUser.userId);
-    // A blank/omitted key retains the stored key only for the provider that
-    // owns it; any other provider needs a new key.
-    if (!providedKey && !(existing?.provider === provider && existing.hasApiKey)) {
-      return jsonResponse(
-        route,
-        {
-          error: 'TTS API key required. Enter a key for this provider.',
-          code: 'tts_not_configured',
-        },
-        400,
-      );
-    }
+    // Mirror the route's ordering: the revocation fence is checked before
+    // retention classification, so a stale save conflicts even when the row
+    // no longer offers a retainable key.
     if (expectedGeneration !== (state.ttsGenerations.get(authUser.userId) ?? null)) {
       return jsonResponse(
         route,
@@ -947,6 +938,18 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
           code: 'tts_settings_conflict',
         },
         409,
+      );
+    }
+    // A blank/omitted key retains the stored key only for the provider that
+    // owns it; any other provider needs a new key.
+    if (!providedKey && !(existing?.provider === provider && existing.hasApiKey)) {
+      return jsonResponse(
+        route,
+        {
+          error: 'TTS API key required. Enter a key for this provider.',
+          code: 'tts_not_configured',
+        },
+        400,
       );
     }
     state.ttsRows.set(authUser.userId, { provider, voiceId, model, hasApiKey: true });

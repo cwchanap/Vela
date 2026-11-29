@@ -678,11 +678,21 @@ const onSend = async (draft: string) => {
   const opGen = chat.nextGeneration();
   const sessionGen = auth.sessionGeneration;
   const isStale = () => isStaleOperation(opGen, sessionGen);
-  if (!(await ensureSendable(activePair, activeSelection))) return;
+  // The live input can diverge from the submitted draft while the credential
+  // check awaits; only an untouched draft is cleared below.
+  const submittedInput = input.value;
+  // Claim the loading lock before the first await: every mutating control —
+  // model pick, thread select, new chat, delete, repeat send — gates on
+  // isLoading, so the credential refresh cannot be raced by a mid-check
+  // selection change.
+  chat.setLoading(true);
+  if (!(await ensureSendable(activePair, activeSelection))) {
+    if (!isStale()) chat.setLoading(false);
+    return;
+  }
   if (isStale()) return;
   chat.addMessage({ type: 'user', content });
-  input.value = '';
-  chat.setLoading(true);
+  if (input.value === submittedInput) input.value = '';
   chat.setTyping(true);
   await scrollToBottom();
 

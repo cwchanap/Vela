@@ -828,8 +828,10 @@ describe('MyDictionariesPage', () => {
       await flushPromises();
 
       const first = wrapper.vm.handleAskAI(mockEntry);
+      // Let the first ask pass the credential check and reach its stream
+      // before the newer ask supersedes it.
+      await flushPromises();
       const second = wrapper.vm.handleAskAI({ ...mockEntry, sentence: '違う文' });
-      // The credential check awaits before streaming starts.
       await flushPromises();
 
       expect(calls).toHaveLength(2);
@@ -864,6 +866,49 @@ describe('MyDictionariesPage', () => {
         provider: 'google',
         model: 'gemini-3.8-flash',
       });
+    });
+
+    it('drops a superseded ask whose credential refresh resolves after a newer ask', async () => {
+      const { llmClient } = await import('@/services/llm');
+      let releaseStatus!: (_value: { configuredProviders: Array<'google'> }) => void;
+      const statusGate = new Promise<{ configuredProviders: Array<'google'> }>((resolve) => {
+        releaseStatus = resolve;
+      });
+      vi.mocked(llmClient.credentialStatus)
+        .mockResolvedValueOnce({ configuredProviders: [] })
+        .mockImplementationOnce(() => statusGate)
+        .mockResolvedValue({ configuredProviders: ['google'] });
+      const calls: Array<{ input: { sentence: string; signal: AbortSignal } }> = [];
+      const resolvers: Array<() => void> = [];
+      vi.mocked(llmClient.analyzeSentenceStream).mockImplementation((input) => {
+        calls.push({ input });
+        return new Promise<void>((resolve) => resolvers.push(resolve));
+      });
+      wrapper = mountComponent();
+      await flushPromises();
+
+      const first = wrapper.vm.handleAskAI(mockEntry);
+      // The first ask is suspended inside the gated credential refresh.
+      await vi.waitFor(() => {
+        expect(llmClient.credentialStatus).toHaveBeenCalledTimes(2);
+      });
+      const second = wrapper.vm.handleAskAI({ ...mockEntry, sentence: '違う文' });
+
+      releaseStatus({ configuredProviders: ['google'] });
+      await flushPromises();
+
+      // The superseded ask's late refresh must not start a second stream or
+      // clobber the newer ask's state; only the newer entry is analyzed.
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.input.sentence).toBe('違う文');
+      await first;
+      expect(wrapper.vm.aiDialog).toBe(true);
+      expect(wrapper.vm.analyzing).toBe(true);
+
+      resolvers[0]!();
+      await flushPromises();
+      await second;
+      expect(wrapper.vm.analyzing).toBe(false);
     });
 
     it('aborts the in-flight ask when the page unmounts', async () => {

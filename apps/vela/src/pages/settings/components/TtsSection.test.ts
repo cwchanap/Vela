@@ -303,12 +303,10 @@ describe('TtsSection', () => {
       wrapper.vm.ttsModel = 'eleven_multilingual_v2';
       const retention = wrapper.vm.saveSettingsHandler();
       await flushPromises();
+      // Without a confirmed removal the pending or unknown retention stays
+      // tracked and keeps fencing same-provider saves.
       if (outcome === 'unknown') {
         await retention;
-        vi.mocked(deleteTTSSettingsKey).mockImplementationOnce(async () => {
-          server = { ...server, hasApiKey: false, revocationGeneration: 1 };
-        });
-        await wrapper.vm.removeKeyHandler();
       }
       wrapper.unmount();
       wrapper = mountComponent();
@@ -338,7 +336,7 @@ describe('TtsSection', () => {
         'alloy',
         'gpt-realtime-2.1-mini',
         userId,
-        outcome === 'unknown' ? 1 : 0,
+        0,
         expect.any(Function),
       );
       expect(wrapper.text()).toContain('settings-only save');
@@ -378,7 +376,7 @@ describe('TtsSection', () => {
         other.voiceId,
         other.model,
         otherId,
-        outcome === 'unknown' ? 1 : 0,
+        0,
         expect.any(Function),
       );
 
@@ -2481,12 +2479,13 @@ describe('TtsSection', () => {
           secondResult === 'success' ? later : firstResult === 'success' ? deleted : before,
         );
         expect(queryClient.getQueryState(key)?.isInvalidated).toBe(secondResult === 'failure');
-        expect(wrapper.vm.uncertainTts).toBe(saveResult === 'unknown');
-        if (saveResult === 'unknown') {
-          wrapper.unmount();
-          wrapper = mountComponent();
-          expect(wrapper.vm.uncertainTts).toBe(true);
-        }
+        // The confirmed removal fenced every save still tracked beneath it —
+        // pending, conflicted, or unknown — so none can commit and none keeps
+        // the provider blocked after a remount.
+        expect(wrapper.vm.uncertainTts).toBe(false);
+        wrapper.unmount();
+        wrapper = mountComponent();
+        expect(wrapper.vm.uncertainTts).toBe(false);
         if (secondResult === 'failure') {
           fetchSettings.mockRejectedValue(new Error('synthetic read failure'));
           wrapper.vm.ttsApiKeyInput = 'next-key';
@@ -2497,7 +2496,7 @@ describe('TtsSection', () => {
       },
     );
 
-    it('a confirmed TTS removal does not settle an earlier unknown retention save', async () => {
+    it('a confirmed TTS removal settles an earlier unknown retention save', async () => {
       const userId = 'tts-retention-unknown-before-remove';
       authStore.user = {
         id: userId,
@@ -2546,10 +2545,24 @@ describe('TtsSection', () => {
       wrapper.unmount();
       wrapper = mountComponent();
       expect(queryClient.getQueryData(key)).toEqual(removed);
-      expect(wrapper.vm.uncertainTts).toBe(true);
+      // The confirmed removal advanced the fence, so the unresolved
+      // retention can never commit: the op and its reload marker are retired
+      // instead of blocking the provider for the rest of the tab session.
+      expect(sessionStorage.getItem(`vela:tts-retention:${userId}`)).toBeNull();
+      expect(wrapper.vm.uncertainTts).toBe(false);
+      expect(wrapper.text()).not.toContain('settings-only save');
       wrapper.vm.ttsApiKeyInput = 'next-key';
       await wrapper.vm.saveSettingsHandler();
-      expect(saveTTSSettings).toHaveBeenCalledTimes(1);
+      expect(saveTTSSettings).toHaveBeenCalledTimes(2);
+      expect(saveTTSSettings).toHaveBeenLastCalledWith(
+        'elevenlabs',
+        'next-key',
+        expect.any(String),
+        expect.any(String),
+        userId,
+        1,
+        expect.any(Function),
+      );
       unsubscribe();
     });
 

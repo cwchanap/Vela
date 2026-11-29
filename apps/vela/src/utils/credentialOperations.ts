@@ -9,7 +9,6 @@ type OperationState = {
   token: symbol;
   previous?: OperationState | undefined;
   retainAfterRemoval: boolean;
-  removalConfirmed: boolean;
   retentionProvider?: string | undefined;
 };
 
@@ -35,7 +34,6 @@ export const ttsCredentialStateAvailable = (key: string): boolean => {
         operation: 'uncertain',
         token: Symbol('restored retention'),
         retainAfterRemoval: true,
-        removalConfirmed: false,
         retentionProvider: provider,
       });
     }
@@ -105,7 +103,6 @@ export const beginCredentialOperation = (
     token,
     previous: current,
     retainAfterRemoval,
-    removalConfirmed: false,
     retentionProvider: retainAfterRemoval ? provider : undefined,
   });
   return token;
@@ -118,7 +115,7 @@ export const isCurrentCredentialOperation = (key: string, token: symbol): boolea
 export const credentialOperationHasConfirmedRemoval = (key: string, token: symbol): boolean => {
   let current = inFlightOperations.get(key);
   while (current) {
-    if (current.token === token) return current.removalConfirmed;
+    if (current.token === token) return false;
     current = current.previous;
   }
   return true;
@@ -165,13 +162,18 @@ export const markCredentialOperationUncertain = (key: string, token: symbol): vo
 export const confirmCredentialRemoval = (key: string, token: symbol): void => {
   const current = inFlightOperations.get(key);
   if (current?.token !== token) return;
-  let previous = current.previous;
-  while (previous && !previous.retainAfterRemoval) previous = previous.previous;
-  if (previous) {
-    previous.removalConfirmed = true;
-    previous.previous = undefined;
+  // A confirmed removal advances the revocation fence, so every save still
+  // tracked below it carries a generation the server now rejects: retire the
+  // whole tail — including settings-only retention ops and their reload
+  // markers — instead of preserving warnings for writes that cannot commit.
+  current.previous = undefined;
+  if (key.startsWith('tts:')) {
+    try {
+      sessionStorage.removeItem(retentionStorageKey(key));
+    } catch {
+      // Best-effort: a stale marker only re-blocks the same provider.
+    }
   }
-  current.previous = previous;
 };
 
 export const credentialOperationInFlight = (key: string): CredentialOperation | undefined => {
@@ -203,6 +205,35 @@ export async function reconcileQueuedCredentialMetadata<T>(
   return state?.status === 'success' && !state.isInvalidated && state.fetchStatus === 'idle'
     ? state.data
     : undefined;
+}
+
+/**
+ * Wait until every tracked refresh and in-flight fetch for the query has
+ * settled, including reads still queued behind an earlier refresh. A caller
+ * awaiting its own refetch can treat a cancelled refresh as final only after
+ * this returns. Never call from inside a tracked refresh: awaiting its own
+ * promise would deadlock.
+ */
+export async function settleCredentialMetadata(
+  client: QueryClient,
+  queryKey: QueryKey,
+): Promise<void> {
+  const hash = hashKey(queryKey);
+  for (;;) {
+    const queued = queuedRefreshes.get(client)?.get(hash);
+    if (queued) {
+      await queued.settled;
+      continue;
+    }
+    const refreshes = activeRefreshes.get(client)?.get(hash);
+    if (refreshes?.size) {
+      await Promise.all([...refreshes]);
+      continue;
+    }
+    const query = client.getQueryCache().find({ queryKey, exact: true });
+    if (!query || query.state.fetchStatus === 'idle' || !query.promise) return;
+    await query.promise.catch(() => {});
+  }
 }
 
 /** Retention can commit after DELETE, so wait for its newer read before refetching. */

@@ -671,7 +671,9 @@ async function handleAskAI(entry: MyDictionaryEntry) {
   // A missing provider on an otherwise successful snapshot gets one fresh
   // read before declining — the key may postdate the cached status.
   const providerReady = await ensureProviderConfigured(pair.provider);
-  if (!isInitiatingSession()) return;
+  // A newer ask or a closed dialog aborts this controller while the refresh
+  // awaits; the session check alone cannot see that supersession.
+  if (controller.signal.aborted || !isInitiatingSession()) return;
   if (!providerReady) {
     $q.notify({
       type: 'warning',
