@@ -163,6 +163,7 @@ import {
   isCurrentCredentialOperation,
   credentialOperationHasConfirmedRemoval,
   credentialMetadataRefreshQueued,
+  reconcileQueuedCredentialMetadata,
   refreshCredentialMetadata,
   refreshCredentialMetadataAfterCurrent,
 } from '@/utils/credentialOperations';
@@ -479,10 +480,17 @@ const saveSettingsHandler = async () => {
         await refreshCredentialMetadataAfterCurrent(queryClient, ttsKeys.settings(userId));
       return;
     }
-    const refreshed = await refreshCredentialMetadata<TtsSettings>(
+    let latest = await refreshCredentialMetadata<TtsSettings>(
       queryClient,
       ttsKeys.settings(userId),
     );
+    while (credentialMetadataRefreshQueued(queryClient, ttsKeys.settings(userId))) {
+      latest = await reconcileQueuedCredentialMetadata(
+        queryClient,
+        ttsKeys.settings(userId),
+        latest,
+      );
+    }
     if (!isCurrent() || !sameSession()) return;
 
     const savedSelection = resolveTtsSelection(
@@ -491,7 +499,7 @@ const saveSettingsHandler = async () => {
       submitted.voiceId,
     );
     const status =
-      apiKey && !isRevocationGeneration(refreshed?.revocationGeneration) ? undefined : refreshed;
+      apiKey && !isRevocationGeneration(latest?.revocationGeneration) ? undefined : latest;
     if (status) lastSavedSelection = resolveSavedSelection(status);
     const superseded =
       status &&
@@ -501,6 +509,7 @@ const saveSettingsHandler = async () => {
         status.voiceId !== savedSelection.voiceId);
     if (status && !superseded) appliedSettings = savedSelection;
     if (
+      status &&
       !superseded &&
       ttsProvider.value === submitted.provider &&
       (ttsApiKeyInput.value ?? '') === submitted.draft
