@@ -29,9 +29,10 @@ checkout.
 
 ## 2026-11-29 status update
 
-Live acceptance is deferred and its runner remains disabled. The local-only candidate
-[cutover feasibility memo](2026-11-29-hpa1323-cutover-feasibility.md) is **preliminary,
-independently scoped-reviewed decision support**, not an approved cutover design. The
+Live acceptance is deferred and its runner remains disabled. The locally maintained candidate
+[cutover feasibility memo](2026-11-29-hpa1323-cutover-feasibility.md) is **preliminary
+decision support**, not an approved cutover design. Its earlier revision passed scoped review;
+the later exploratory type-guard sections remain unreviewed. The
 companion [live isolation feasibility memo](2026-11-29-hpa1323-live-isolation-feasibility.md)
 is also **preliminary and unreviewed** and is not an approved live design or permission to
 test.

@@ -144,6 +144,73 @@ authority. DynamoDB attribute conditions enumerate top-level attributes, so they
 forbid nested legacy keys while allowing the containing `preferences` map. A blanket `api_key` control
 must also account for the strict runtime's legitimate removal of that attribute.
 
+#### Exploratory TTS type guard — unreviewed
+
+A new global secondary index could declare the top-level `api_key` attribute as `Number`, making the
+pinned old TTS writer's string value incompatible with its index key schema. AWS documents that, after
+backfilling, writes to items that violate an index's key schema are rejected. At the later metadata
+check, the TTS table had no secondary indexes and `api_key` was not an existing index-key definition.
+This is a research candidate, **not** a proposed or authorized table update:
+
+- The documentation does not establish whether an incompatible write already admitted before index
+  activation can commit after activation. During backfill, some violating writes may succeed; an
+  `ACTIVE` observation alone is not yet accepted as a settlement proof.
+- Existing invalid-key items remain in the table but are omitted from the index. Other updates to
+  those items can be rejected, and compatibility of targeted key removal and new credential writes has
+  not been verified. A clean index is not a clean base table.
+- An index key is projected into the index even with `KEYS_ONLY`. Any existing or later numeric
+  `api_key` value could therefore be copied into the index, so secret containment must be proven for
+  all stored types and writers. A sparse composite index might avoid some projections, but its
+  validation and absence assumptions are unverified.
+- This does not guard nested profile fields, valid non-string `api_key` values, other direct mutations
+  to the TTS row, or control-plane removal of the index. Simulated deploy/CloudFormation role
+  permissions include table updates; effective permissions and emergency authority remain incomplete.
+- Creating an index modifies the existing table, adds a resource, backfills table data, and can affect
+  availability and cost. It is outside the approved additive-only bootstrap and requires a separately
+  reviewed design and specific authorization. Rollback must not remove a relied-upon guard.
+
+The pre-update admission gate, profile cleanup proof, direct-writer controls, and proof of settlement
+or non-reintroduction remain mandatory. No index, local fixture, or production data test has been
+created for this idea.
+
+#### Exploratory profile version type guard — unreviewed
+
+In the pinned `0fe3a4e0` route, every preferences update requires an observed version and the storage
+update writes a new UUID string to the top-level `preferences_version`. An index declaring that
+attribute as `Number` could reject that particular writer's versioned preferences updates after
+backfill, including updates against a missing row. The later metadata check found no secondary index or
+existing index-key definition for `preferences_version` on the profile table.
+
+This is not a solution for profiles as approved. The new backend also writes UUID strings to that
+attribute, and the cleanup contract explicitly preserves it. A usable variant would need a separately
+approved version-storage and cleanup change, a safe preservation or migration of existing versions,
+and unchanged external concurrency behavior. Existing string-version rows could block otherwise
+unrelated updates until repaired. The index can copy valid numeric values and user identifiers, and
+building it reads the table; privacy, availability, cost, rollback, and control-plane risks need review.
+Older or direct writers that replace `preferences` without writing the version remain a bypass. As
+with the TTS candidate, the effect on already-admitted writes has not been established, and no index
+or data test has been created. Both candidates remain unreviewed and do not release the cutover hold.
+
+#### Questions requiring authoritative clarification
+
+Before either guard could be evaluated as a cutoff, ask AWS for guarantees applicable to the actual
+single-item operations and an existing table:
+
+1. If an `UpdateItem` carrying an index-key type violation was admitted before or during backfill,
+   can it commit after `DescribeTable` first reports the index `ACTIVE`? What supported observation,
+   if any, proves all such attempts have committed or cannot commit?
+2. For an existing row whose index key has the wrong type, does an atomic update that removes that
+   key while preserving the other attributes succeed? Do the same validation and cutoff guarantees
+   apply to `PutItem`, `UpdateItem`, batch, transaction, and PartiQL writes?
+3. With a composite index missing one key attribute, is the type of the other key attribute still
+   enforced on every write, and can any qualifying key material be copied during backfill or retained
+   after an index change?
+4. Can metadata report an index as `ACTIVE` after deletion or rollback has begun, and what supported
+   mechanism prevents its removal while the guard is relied upon?
+
+Do not send production credentials or rows. This list is a draft, not an instruction or authorization
+to open a support case, alter a table, or perform an experiment.
+
 ### B. Distinct serving tables plus retirement
 
 Distinct serving tables could isolate new serving state only if inventory and enforcement prove every
@@ -215,6 +282,10 @@ AWS and GitHub documentation:
   propagate eventually.
 - [DynamoDB fine-grained conditions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/specifying-conditions.html) —
   `dynamodb:Attributes` uses top-level attribute names.
+- [DynamoDB online index operations](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GSI.OnlineOps.html) —
+  index creation/backfill and rejection of index-key schema violations.
+- [DynamoDB secondary indexes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/SecondaryIndexes.html) —
+  index keys and projected attributes are copied into the index.
 - [DynamoDB resource policies](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_PutResourcePolicy.html) —
   policy application is eventually consistent.
 - [DynamoDB resource-policy deletion](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_DeleteResourcePolicy.html) —
