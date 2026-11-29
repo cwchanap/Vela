@@ -10,13 +10,14 @@ const mockIconSet = {
   field: { clear: 'clear', error: 'warning' },
   chip: { remove: 'cancel', selected: 'check' },
 };
-import { VueQueryPlugin, QueryClient, focusManager } from '@tanstack/vue-query';
-import { chatKeys } from '@vela/common';
+import { VueQueryPlugin, QueryClient, focusManager, onlineManager } from '@tanstack/vue-query';
+import { chatKeys, llmKeys } from '@vela/common';
 import AIChatPage from './AIChatPage.vue';
 import { useChatStore } from '../../stores/chat';
 import { useLLMSettingsStore } from '../../stores/llmSettings';
 import { useAuthStore } from '../../stores/auth';
 import * as llmModule from '../../services/llm';
+import { refreshCredentialMetadata } from '../../utils/credentialOperations';
 import type { LlmResponse, LlmUsage } from '@vela/common';
 import type { ChatThreadSummaryDTO } from '../../services/chatHistoryService';
 import * as awsAmplify from 'aws-amplify/auth';
@@ -360,6 +361,8 @@ describe('AIChatPage', () => {
     vi.restoreAllMocks();
     // Restore original fetch to prevent test pollution
     global.fetch = originalFetch;
+    // An offline pin must never leak into later tests' refetches.
+    onlineManager.setOnline(true);
   });
 
   // Type definition for mock user
@@ -3822,6 +3825,124 @@ describe('AIChatPage', () => {
       const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
       expect(payload.provider).toBe('google');
       expect(chatStore.isLoading).toBe(false);
+    });
+
+    it('releases the send lock instead of hanging when the status refetch pauses offline', async () => {
+      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue({
+        configuredProviders: [],
+      });
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+      onlineManager.setOnline(false);
+
+      await sendMessage('offline send');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(chatStore.isLoading).toBe(false);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('No API key saved for Google'),
+        }),
+      );
+      // Offline: no refetch is attempted — the cached miss is judged directly.
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the send-committed model when profile hydration lands during the credential check', async () => {
+      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce({ configuredProviders: [] })
+        .mockImplementationOnce(() => statusGate.promise)
+        .mockResolvedValue({
+          configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+        });
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      const sendPromise = sendMessage('hydrate mid-check');
+      await vi.waitFor(() => {
+        expect(
+          vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+
+      // Profile hydration lands while the refresh-on-miss read is in flight:
+      // the untouched seed must not follow the new default mid-send, or the
+      // persisted turn and the picker would disagree on the model.
+      const authStore = useAuthStore();
+      authStore.user = createMockUser({
+        preferences: {
+          dailyGoal: 20,
+          difficulty: 'Beginner',
+          notifications: false,
+          llm: {
+            keys: { google: 'test-google-key' },
+            thinking: {},
+            defaultModel: { provider: 'openai', model: 'gpt-6.1-sol' },
+          },
+        },
+      });
+      await flushPromises();
+      statusGate.resolve({ configuredProviders: ['google'] });
+      await sendPromise;
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(chatStore.activeModel).toEqual({
+        provider: 'google',
+        model: 'gemini-3.8-flash',
+      });
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
+      expect(payload.provider).toBe('google');
+      const userSave = saveBodies.find((body) => body.is_user === true);
+      expect(userSave!.model).toEqual({ provider: 'google', model: 'gemini-3.8-flash' });
+    });
+
+    it('waits for the Settings replacement read instead of generating on a superseded snapshot', async () => {
+      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      const replacementGate = deferred<{ configuredProviders: Array<'google'> }>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce({
+          configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+        })
+        .mockImplementationOnce(() => statusGate.promise)
+        .mockImplementationOnce(() => replacementGate.promise)
+        .mockResolvedValue({ configuredProviders: [] });
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      const sendPromise = sendMessage('settings removes key mid-check');
+      await vi.waitFor(() => {
+        expect(vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length).toBe(2);
+      });
+
+      // A Settings save's tracked refresh cancels the send's pre-generate
+      // refetch and queues a replacement read that reports the removed key.
+      void refreshCredentialMetadata(queryClient, llmKeys.credentials('user-123'));
+      statusGate.resolve({ configuredProviders: ['google'] });
+      await flushPromises();
+      replacementGate.resolve({ configuredProviders: [] });
+      await sendPromise;
+      await flushPromises();
+
+      // The turn was persisted before the decline, but generation must wait
+      // for the verified snapshot: the provider is confirmed missing now.
+      expect(saveBodies.some((body) => body.is_user === true)).toBe(true);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('No API key saved for Google'),
+        }),
+      );
+      expect(useChatStore().isLoading).toBe(false);
     });
 
     it('sends a configured provider without any client-held key', async () => {

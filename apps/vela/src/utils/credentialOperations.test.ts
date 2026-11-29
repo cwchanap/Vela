@@ -1,4 +1,96 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { onlineManager, QueryClient, QueryObserver } from '@tanstack/vue-query';
+import { refreshCredentialMetadata, settledCredentialMetadata } from './credentialOperations';
+
+const deferred = <T>() => {
+  let resolve!: (_value: T | PromiseLike<T>) => void;
+  let reject!: (_reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+
+describe('settledCredentialMetadata', () => {
+  const createClient = () =>
+    new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+
+  afterEach(() => {
+    onlineManager.setOnline(true);
+  });
+
+  it('returns the verified snapshot once in-flight work settles', async () => {
+    const client = createClient();
+    const key = ['credentials', 'user-1'];
+    client.setQueryData(key, 'cached');
+    await expect(settledCredentialMetadata<string>(client, key)).resolves.toBe('cached');
+    client.clear();
+  });
+
+  it('never consumes an invalidated snapshot as a confirmed result', async () => {
+    const client = createClient();
+    const key = ['credentials', 'user-1'];
+    client.setQueryData(key, 'stale');
+    // Invalidated without a replacement fetch: the cached data may already be
+    // superseded, so the read is inconclusive rather than the old value.
+    await client.invalidateQueries({ queryKey: key, refetchType: 'none' });
+    await expect(settledCredentialMetadata<string>(client, key)).resolves.toBeUndefined();
+    client.clear();
+  });
+
+  it('waits for a tracked refresh registered during the drain and returns its snapshot', async () => {
+    const client = createClient();
+    const key = ['credentials', 'user-1'];
+    const gates = [deferred<string>(), deferred<string>()];
+    let call = 0;
+    const queryFn = vi.fn(() => gates[call++]!.promise);
+    // An active observer makes invalidateQueries refetch, like the page query.
+    const observer = new QueryObserver(client, { queryKey: key, queryFn });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      const settled = settledCredentialMetadata<string>(client, key);
+      // A Settings-style tracked refresh lands while the drain awaits the
+      // first read: it cancels that read and queues a replacement fetch.
+      const tracked = refreshCredentialMetadata<string>(client, key);
+      gates[0]!.resolve('stale');
+      gates[1]!.resolve('fresh');
+      await expect(tracked).resolves.toBe('fresh');
+      await expect(settled).resolves.toBe('fresh');
+    } finally {
+      unsubscribe();
+      client.clear();
+    }
+  });
+
+  it('cancels a wedged fetch at the timeout and reports inconclusive', async () => {
+    const client = createClient();
+    const key = ['credentials', 'user-1'];
+    const gate = deferred<string>();
+    const pending = client.fetchQuery({ queryKey: key, queryFn: () => gate.promise });
+    void pending.catch(() => {});
+    await expect(
+      settledCredentialMetadata<string>(client, key, { timeoutMs: 50 }),
+    ).resolves.toBeUndefined();
+    expect(client.getQueryState(key)?.fetchStatus).toBe('idle');
+    client.clear();
+  });
+
+  it('does not hang on an offline-paused fetch', async () => {
+    onlineManager.setOnline(false);
+    const client = createClient();
+    const key = ['credentials', 'user-1'];
+    const gate = deferred<string>();
+    const pending = client.fetchQuery({ queryKey: key, queryFn: () => gate.promise });
+    void pending.catch(() => {});
+    expect(client.getQueryState(key)?.fetchStatus).toBe('paused');
+    await expect(
+      settledCredentialMetadata<string>(client, key, { timeoutMs: 50 }),
+    ).resolves.toBeUndefined();
+    expect(client.getQueryState(key)?.fetchStatus).toBe('idle');
+    client.clear();
+  });
+});
 
 describe('TTS retention operation reload', () => {
   afterEach(() => {

@@ -2012,6 +2012,96 @@ test.describe('Settings - Theme and TTS regression', () => {
     expect(apiMock.ttsSettingsFor(SYNTHETIC_USER_A)?.model).toBe('eleven_v4');
   });
 
+  test('should validate TTS saves before the fence and conflict a stale tombstone save', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {});
+    apiMock.seedTtsSettings(SYNTHETIC_USER_A, {
+      provider: 'elevenlabs',
+      voiceId: 'ErXwobaYiN019PkySvjV',
+      model: 'eleven_v4',
+      hasApiKey: true,
+    });
+    await gotoSettings(page);
+    await expect(page.getByText('Configured', { exact: true })).toBeVisible();
+
+    const post = (body: Record<string, unknown>) =>
+      page.evaluate(
+        async ([auth, payload]) => {
+          const response = await fetch('/api/tts/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
+            body: JSON.stringify(payload),
+          });
+          return { status: response.status, body: await response.json() };
+        },
+        [apiMock.expectedAuthorization, body] as const,
+      );
+
+    // Request validation mirrors the real schema and runs before the fence:
+    // apiKey:null is rejected outright rather than treated as key retention,
+    // and an unsupported model is a 400 even though the fence would pass.
+    const nullKey = await post({
+      provider: 'elevenlabs',
+      apiKey: null,
+      expectedGeneration: null,
+    });
+    expect(nullKey.status).toBe(400);
+    expect(nullKey.body).toMatchObject({ code: 'tts_invalid_provider_configuration' });
+
+    const badModel = await post({
+      provider: 'elevenlabs',
+      model: 'not-a-model',
+      expectedGeneration: null,
+    });
+    expect(badModel.status).toBe(400);
+    expect(badModel.body).toMatchObject({ code: 'tts_invalid_provider_configuration' });
+
+    // Remove the key: the row becomes a tombstone and the fence advances.
+    const keyDelete = await page.evaluate(
+      async ([auth]) => {
+        const response = await fetch('/api/tts/settings/key', {
+          method: 'DELETE',
+          headers: { Authorization: auth ?? '' },
+        });
+        return response.status;
+      },
+      [apiMock.expectedAuthorization] as const,
+    );
+    expect(keyDelete).toBe(200);
+    expect(apiMock.ttsGenerations.get(SYNTHETIC_USER_A.userId)).toBe(1);
+
+    // A stale settings-only save carrying the pre-removal generation
+    // conflicts before retention classification — 409, not the tombstone's
+    // missing-key 400.
+    const stale = await post({
+      provider: 'elevenlabs',
+      voiceId: 'ErXwobaYiN019PkySvjV',
+      model: 'eleven_v4',
+      expectedGeneration: null,
+    });
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({ code: 'tts_settings_conflict' });
+
+    // Validation still precedes the fence on the tombstone: a malformed save
+    // is a 400 even with a stale generation.
+    const staleBadModel = await post({
+      provider: 'elevenlabs',
+      model: 'not-a-model',
+      expectedGeneration: null,
+    });
+    expect(staleBadModel.status).toBe(400);
+    expect(staleBadModel.body).toMatchObject({ code: 'tts_invalid_provider_configuration' });
+
+    expect(apiMock.ttsSettingsFor(SYNTHETIC_USER_A)).toEqual({
+      provider: 'elevenlabs',
+      voiceId: 'ErXwobaYiN019PkySvjV',
+      model: 'eleven_v4',
+      hasApiKey: false,
+    });
+  });
+
   test('should remove the TTS key while retaining provider, model and voice', async ({
     authedPage: page,
     apiMock,

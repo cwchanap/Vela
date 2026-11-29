@@ -207,6 +207,29 @@ export async function reconcileQueuedCredentialMetadata<T>(
     : undefined;
 }
 
+const CREDENTIAL_METADATA_SETTLE_TIMEOUT_MS = 30_000;
+
+/** Tracked refreshes or an in-flight fetch still owed for the query key. */
+const credentialMetadataPending = (client: QueryClient, queryKey: QueryKey): boolean => {
+  const hash = hashKey(queryKey);
+  if (queuedRefreshes.get(client)?.has(hash)) return true;
+  if (activeRefreshes.get(client)?.get(hash)?.size) return true;
+  const query = client.getQueryCache().find({ queryKey, exact: true });
+  return !!query && query.state.fetchStatus !== 'idle';
+};
+
+/**
+ * A snapshot is consumable only while it is a successful, non-invalidated
+ * result with no fetch in flight; anything else may still be superseded, so
+ * undefined means inconclusive rather than confirmed data.
+ */
+const credentialMetadataSnapshot = <T>(client: QueryClient, queryKey: QueryKey): T | undefined => {
+  const state = client.getQueryState<T>(queryKey);
+  return state?.status === 'success' && !state.isInvalidated && state.fetchStatus === 'idle'
+    ? state.data
+    : undefined;
+};
+
 /**
  * Wait until every tracked refresh and in-flight fetch for the query has
  * settled, including reads still queued behind an earlier refresh. A caller
@@ -234,6 +257,54 @@ export async function settleCredentialMetadata(
     if (!query || query.state.fetchStatus === 'idle' || !query.promise) return;
     await query.promise.catch(() => {});
   }
+}
+
+/**
+ * Drain tracked refreshes and in-flight fetches for `queryKey`, then return
+ * the query's data only from a consumable snapshot: successful,
+ * non-invalidated and idle. Work registering during the drain — for example
+ * a Settings save superseding the caller's own refetch — is awaited too, and
+ * the state is rechecked at consume time so a mid-drain invalidation can
+ * never hand back pre-invalidation data. A snapshot that never becomes
+ * consumable yields undefined: inconclusive, never a confirmed miss.
+ *
+ * Bounded by `timeoutMs`: a fetch that cannot settle (an offline pause or a
+ * wedged request) is cancelled so every waiter on the query is released, and
+ * the result is inconclusive rather than stale.
+ */
+export async function settledCredentialMetadata<T>(
+  client: QueryClient,
+  queryKey: QueryKey,
+  options?: { timeoutMs?: number },
+): Promise<T | undefined> {
+  const timeoutMs = options?.timeoutMs ?? CREDENTIAL_METADATA_SETTLE_TIMEOUT_MS;
+  let stopped = false;
+  const consume = (async (): Promise<T | undefined> => {
+    try {
+      for (;;) {
+        if (stopped) return undefined;
+        await settleCredentialMetadata(client, queryKey);
+        const data = credentialMetadataSnapshot<T>(client, queryKey);
+        if (data !== undefined) return data;
+        if (!credentialMetadataPending(client, queryKey)) return undefined;
+      }
+    } catch {
+      return undefined;
+    }
+  })();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), timeoutMs);
+  });
+  const result = await Promise.race([
+    consume.then((data) => ({ kind: 'data' as const, data })),
+    expired.then(() => ({ kind: 'timeout' as const })),
+  ]);
+  clearTimeout(timer);
+  if (result.kind === 'data') return result.data;
+  stopped = true;
+  await client.cancelQueries({ queryKey, exact: true });
+  return undefined;
 }
 
 /** Retention can commit after DELETE, so wait for its newer read before refetching. */

@@ -7,7 +7,11 @@ import {
   replacesLlm,
 } from '../../../vela-api/src/profile-preferences';
 import type { BrowserContext, Page, Route } from '@playwright/test';
-import { resolveTtsSelection, TTS_PROVIDERS } from '@vela/common/contracts/tts';
+import {
+  resolveTtsSelection,
+  TTS_PROVIDER_REGISTRY,
+  TTS_PROVIDERS,
+} from '@vela/common/contracts/tts';
 import { parseExpectedGeneration } from '@vela/common/contracts/llm';
 import {
   legacyLlmMatchesReadSnapshot,
@@ -903,16 +907,39 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
   if (path === '/api/tts/settings' && method === 'POST') {
     const body = readJsonBody(route);
     state.ttsSettingsPosts.push({ userId: authUser.userId, body });
+    const invalidConfiguration = (error: string) =>
+      jsonResponse(route, { error, code: 'tts_invalid_provider_configuration' }, 400);
     const provider = typeof body.provider === 'string' ? body.provider : '';
     if (!(TTS_PROVIDERS as readonly string[]).includes(provider)) {
-      return jsonResponse(
-        route,
-        { error: 'Invalid enum value', code: 'tts_invalid_provider_configuration' },
-        400,
-      );
+      return invalidConfiguration('Invalid enum value');
     }
+    // Mirror SaveTTSSettingsSchema: request validation runs before the
+    // handler's fence, so a malformed save is a 400 even against a stale
+    // generation — apiKey must be a string when present (null is rejected,
+    // not treated as retention), voiceId/model are string|null, and new
+    // writes must name a supported model and voice for the provider.
+    if (body.apiKey !== undefined && typeof body.apiKey !== 'string') {
+      return invalidConfiguration('Invalid input: expected string for apiKey');
+    }
+    if (body.voiceId !== undefined && body.voiceId !== null && typeof body.voiceId !== 'string') {
+      return invalidConfiguration('Invalid input: expected string for voiceId');
+    }
+    if (body.model !== undefined && body.model !== null && typeof body.model !== 'string') {
+      return invalidConfiguration('Invalid input: expected string for model');
+    }
+    const providerInfo = TTS_PROVIDER_REGISTRY[provider as (typeof TTS_PROVIDERS)[number]];
     const voiceId = typeof body.voiceId === 'string' ? body.voiceId : null;
     const model = typeof body.model === 'string' ? body.model : null;
+    if (model !== null && !providerInfo.models.some(({ id }) => id === model)) {
+      return invalidConfiguration('Unsupported TTS model');
+    }
+    if (
+      voiceId !== null &&
+      providerInfo.voices !== null &&
+      !providerInfo.voices.includes(voiceId)
+    ) {
+      return invalidConfiguration('Unsupported TTS voice');
+    }
     // Mirror the API route: every save — key-bearing or settings-only — must
     // carry a parseable revocation fence before any retention or conflict check.
     const providedKey = typeof body.apiKey === 'string' && body.apiKey.trim().length > 0;
