@@ -354,7 +354,7 @@ test.describe('LLM Settings - Credential lifecycle', () => {
 });
 
 test.describe('LLM Settings - Same-provider purpose independence', () => {
-  test('retains TTS selections with unknown fence status but blocks key replacement', async ({
+  test('refuses TTS saves while the revocation fence status is unknown', async ({
     authedPage: page,
     apiMock,
   }) => {
@@ -367,24 +367,20 @@ test.describe('LLM Settings - Same-provider purpose independence', () => {
     await gotoSettings(page);
     await expect(page.getByText('Status unknown', { exact: true })).toBeVisible();
     await expect(page.getByTestId('tts-save')).toBeEnabled();
+
+    // GET /tts/settings fails over to the selection endpoint, which carries no
+    // revocation fence, so every save fails closed instead of posting unfenced.
+    const refusal = 'Check saved TTS key status, then click Save again.';
     await page.getByTestId('tts-voice-id-input').fill('synthetic-voice');
-    const save = page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === '/api/tts/settings' &&
-        response.request().method() === 'POST',
-    );
     await page.getByTestId('tts-save').click();
-    expect((await save).status()).toBe(200);
-    await expect(page.getByText('Status unknown', { exact: true })).toBeVisible();
-    expect(apiMock.ttsSettingsPosts).toHaveLength(1);
-    expect(apiMock.ttsSettingsPosts[0]?.body).not.toHaveProperty('apiKey');
-    expect(apiMock.ttsSettingsPosts[0]?.body).not.toHaveProperty('expectedGeneration');
+    await expect(page.getByText(refusal).first()).toBeVisible();
+    expect(apiMock.ttsSettingsPosts).toHaveLength(0);
+
+    // Key replacement is refused the same way while the fence is unknown.
     await page.getByTestId('tts-api-key-input').fill('synthetic-replacement');
     await page.getByTestId('tts-save').click();
-    await expect(
-      page.getByText('Check saved TTS key status, then click Save again.'),
-    ).toBeVisible();
-    expect(apiMock.ttsSettingsPosts).toHaveLength(1);
+    await expect(page.getByText(refusal).first()).toBeVisible();
+    expect(apiMock.ttsSettingsPosts).toHaveLength(0);
     await expect(page.getByTestId('tts-api-key-input')).toHaveValue('synthetic-replacement');
   });
 
@@ -1928,11 +1924,14 @@ test.describe('Settings - Theme and TTS regression', () => {
       string,
       unknown
     >;
-    // A blank key is omitted so the API retains the same-provider key.
+    // A blank key is omitted so the API retains the same-provider key, and the
+    // save carries the revocation fence read from GET /tts/settings: null for a
+    // never-removed slot.
     expect(postBody).toEqual({
       provider: 'elevenlabs',
       voiceId: 'ErXwobaYiN019PkySvjV',
       model: 'eleven_multilingual_v2',
+      expectedGeneration: null,
     });
 
     // The save invalidates the settings query; the refetch must return the
@@ -1949,20 +1948,31 @@ test.describe('Settings - Theme and TTS regression', () => {
     await expect(page.getByText('Configured', { exact: true })).toBeVisible();
     await expect(page.getByTestId('tts-save')).toBeEnabled();
 
-    // Blank-key retention is same-provider only, mirroring the API route.
+    // Blank-key retention is same-provider only, mirroring the API route. The
+    // fence must still be supplied for the retention check to run at all.
     const crossProvider = await page.evaluate(
       async ([auth]) => {
-        const response = await fetch('/api/tts/settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
-          body: JSON.stringify({ provider: 'openai' }),
-        });
-        return { status: response.status, body: await response.json() };
+        const post = (body: Record<string, unknown>) =>
+          fetch('/api/tts/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
+            body: JSON.stringify(body),
+          });
+        const unfenced = await post({ provider: 'elevenlabs' });
+        const cross = await post({ provider: 'openai', expectedGeneration: null });
+        return {
+          unfenced: { status: unfenced.status, body: await unfenced.json() },
+          cross: { status: cross.status, body: await cross.json() },
+        };
       },
       [apiMock.expectedAuthorization] as const,
     );
-    expect(crossProvider.status).toBe(400);
-    expect(crossProvider.body).toMatchObject({ code: 'tts_not_configured' });
+    expect(crossProvider.unfenced.status).toBe(400);
+    expect(crossProvider.unfenced.body).toMatchObject({
+      code: 'tts_invalid_provider_configuration',
+    });
+    expect(crossProvider.cross.status).toBe(400);
+    expect(crossProvider.cross.body).toMatchObject({ code: 'tts_not_configured' });
 
     await page.reload();
     await waitForPageLoad(page);
@@ -1974,6 +1984,32 @@ test.describe('Settings - Theme and TTS regression', () => {
       model: 'eleven_multilingual_v2',
       hasApiKey: true,
     });
+
+    // A fence advanced elsewhere (for example a key removal on another device)
+    // is picked up on reload and fences the next save with its real value.
+    apiMock.ttsGenerations.set(SYNTHETIC_USER_A.userId, 5);
+    await page.reload();
+    await waitForPageLoad(page);
+    await expect(page.getByText('Configured', { exact: true })).toBeVisible();
+    await page.getByTestId('tts-model-input').click();
+    await page.getByRole('option', { name: 'Eleven v4 (default)', exact: true }).click();
+    const fencedPost = page.waitForResponse(
+      (r) => r.url().includes('/api/tts/settings') && r.request().method() === 'POST',
+    );
+    const fencedRefetch = waitForTtsSettingsGet(page);
+    await page.getByTestId('tts-save').click();
+    const fencedBody = JSON.parse(
+      (await (await fencedPost).request().postData()) ?? '{}',
+    ) as Record<string, unknown>;
+    expect(fencedBody).toEqual({
+      provider: 'elevenlabs',
+      voiceId: 'ErXwobaYiN019PkySvjV',
+      model: 'eleven_v4',
+      expectedGeneration: '5',
+    });
+    const fencedRefetched = (await (await fencedRefetch).json()) as Record<string, unknown>;
+    expect(fencedRefetched).toMatchObject({ model: 'eleven_v4', revocationGeneration: 5 });
+    expect(apiMock.ttsSettingsFor(SYNTHETIC_USER_A)?.model).toBe('eleven_v4');
   });
 
   test('should remove the TTS key while retaining provider, model and voice', async ({
