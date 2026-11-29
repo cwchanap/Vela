@@ -8,13 +8,18 @@ complete settlement or storage-isolation design required by the
 candidate, exception, migration, deletion, deployment, cleanup, data loss, or live acceptance. It
 changes no specification, plan, runbook, handoff, workflow, or product code.
 
-**Evidence boundary:** the underlying read-only repository inspection was performed at local HEAD
-`61f98f58`, with pre-fence writer behavior pinned to `0fe3a4e0`. No AWS account, deployed resource or
-state, IAM policy, credential, log, GitHub environment, or live data was inspected. Repository evidence
-does not prove what is actually deployed or that no additional writers exist; absence from source is not
-absence in AWS. The prior incident and evidence limits remain those recorded in the
+**Evidence boundary:** the original read-only repository inspection was performed at local HEAD
+`61f98f58`, with pre-fence writer behavior pinned to `0fe3a4e0`; at that point no AWS account, deployed
+resource or state, IAM policy, credential, log, GitHub environment, or live data had been inspected.
+Separately authorized, point-in-time metadata was later collected outside that repository-only pass; the
+only metadata facts relied on here are the redacted observations stated below. No table rows/items,
+CloudTrail logs/events, or provider data were read in that inventory or for this memo. Target-region
+queries in that inventory returned zero CloudTrail trails and zero event data stores at that point, and
+no logs were read; those results are not proof that historical or other-region audit sources are absent
+or that any write settled. Repository evidence still does not prove what is actually deployed or that no
+additional writers exist. The prior incident and evidence limits remain those recorded in the
 [implementation handoff](2026-11-27-hpa1323-implementation-handoff.md); all local test evidence is
-synthetic, mocked, or local, and live acceptance remains disabled.
+synthetic, mocked, or local, live testing remains deferred, and the runner remains disabled.
 
 ## 1. Question and bottom line
 
@@ -39,11 +44,14 @@ or a clean scan.
   timestamps, and `preferences_version`; it never copies plaintext into ciphertext storage. Users
   re-enter keys, and rotation remains recommended because old backups, caches, and logs may retain
   exposed keys.
-- **Gate before update.** An enforced fail-closed gate across every mutation route, version, direct or
-  background writer, and retry path is required before the first production backend update, including
-  blank-key TTS writes and legacy credential-bearing profile writes (or all profile writes). It must
-  stay closed through deployment failure, cancellation, rollback, and retries until the reviewed design
-  permits opening.
+- **Gate before update.** An enforced fail-closed admission gate across every mutation route, version,
+  direct or background writer, and retry path is required before the first production backend update,
+  including blank-key TTS writes and legacy credential-bearing profile writes (or all profile writes),
+  the observed direct execute-api endpoint, and the Lambda resource-policy-permitted API Gateway
+  invocation paths for `prod` and `test-invoke-stage` on `/api/*`. While closed it must reject new
+  mutations without success or new KMS/storage dispatch; closing it does not settle already-dispatched
+  writes. It must stay closed through deployment failure, cancellation, rollback, and retries until the
+  reviewed design permits opening.
 - **No action is authorized here.** This memo does not authorize changing the running API or shared AWS
   state, deploying, scanning or cleaning shared tables, deleting anything, enabling or running live
   acceptance, or accepting data loss. Each requires explicit action-specific authorization.
@@ -58,11 +66,14 @@ or a clean scan.
    Serving-slot isolation alone is insufficient.
 3. **Release/gate integrity.** The pre-update gate and release interlock must cover replacement of
    pending workflow runs, reruns retaining the original SHA/ref, stale build artifacts, manual dispatch
-   of non-main refs, direct deployers, CloudFormation failure/cancellation/rollback, and every bypass.
+   attempts including accepted non-main refs, direct deployers, CloudFormation
+   failure/cancellation/rollback, and every bypass.
    When verification is unavailable they must fail closed; neither an update nor rollback may silently
    replace or reopen the gate.
-4. **Migration candidates only: copy fidelity.** Prove a complete copy of all non-secret data despite
-   in-flight writes before any serving switch.
+4. **Migration candidates only: copy fidelity and indirect-write isolation.** Prove complete copying or
+   preservation of all non-secret data, existing ciphertext, and revocation generations/tombstones
+   despite in-flight writes, and prove late old writes cannot propagate indirectly through copy/replay,
+   before any serving switch.
 5. **Migration candidates only: retirement integrity.** Prove retired tables cannot be written,
    recreated under the same name, restored, or re-exposed through rollback in a way that reintroduces
    old writers or plaintext.
@@ -80,8 +91,12 @@ Links below resolve to the current tree; writer behavior described at `0fe3a4e0`
 behavior, not a claim about the deployed service.
 
 - **Deployment workflow.** [.github/workflows/deploy.yml](../../.github/workflows/deploy.yml) deploys
-  `cdk deploy --all` on pushes to `main` and on `workflow_dispatch`; manual dispatch can therefore deploy
-  a selected non-main ref. Its concurrency group does not gate direct deployers, and cancelling a
+  `cdk deploy --all` on pushes to `main` and on `workflow_dispatch`. The workflow condition accepts
+  `workflow_dispatch` for non-main refs, but that does not establish that such a dispatch can deploy. At
+  the later inventory point, the production environment restricted deployments to protected branches,
+  the protected-branch query returned only `main`, and the AWS deployment OIDC trust was scoped to the
+  production environment. Stale reruns, direct deployers, and rollback paths remain unblocked by those
+  point-in-time observations. The concurrency group does not gate direct deployers, and cancelling a
   workflow does not synchronously stop or roll back a server-side CloudFormation update. GitHub's
   documented default concurrency behavior can replace a pending run in the same group even when
   in-progress cancellation is disabled, and a rerun retains the original SHA/ref. The concurrency setting
@@ -121,26 +136,30 @@ remains potentially viable if an authorized inventory proves no relevant old dis
 complete settlement/isolation guarantee is established and independently reviewed; neither is currently
 available. Principal-scoped denies may block future attempts if they are actually applied to every
 relevant principal and resource, but IAM/resource-policy propagation is eventually consistent and no
-cancellation of already-admitted writes is established. DynamoDB attribute conditions enumerate
-top-level attributes, so they cannot selectively forbid nested legacy keys while allowing the containing
-`preferences` map. A blanket `api_key` control must also account for the strict runtime's legitimate
-removal of that attribute.
+cancellation of already-admitted writes is established. At the later inventory point, neither legacy
+table had a DynamoDB resource policy. Resource-policy changes are eventually applied, and AWS documents
+that the account root principal can remove a DynamoDB table resource policy even when that policy
+explicitly denies root; any policy gate must therefore govern control-plane removal and emergency
+authority. DynamoDB attribute conditions enumerate top-level attributes, so they cannot selectively
+forbid nested legacy keys while allowing the containing `preferences` map. A blanket `api_key` control
+must also account for the strict runtime's legitimate removal of that attribute.
 
 ### B. Distinct serving tables plus retirement
 
 Distinct serving tables could isolate new serving state only if inventory and enforcement prove every
 old writer — including direct IAM writers and older deployed versions — is actually unable to target the
-replacement tables. Source inspection alone cannot prove that. While the original tables exist,
-unresolved old writes can still land in `vela-profiles` and `vela-tts-settings`; those remain named
-cleanup targets, so moving serving state does not itself reduce cleanup-target non-reintroduction.
-Retirement would need its own proof.
+replacement tables directly or indirectly through copy/replay. Source inspection alone cannot prove
+that. While the original tables exist, unresolved old writes can still land in `vela-profiles` and
+`vela-tts-settings`; both remain named cleanup targets requiring their own non-reintroduction proof, so
+moving serving state does not itself reduce that obligation. Retirement would need its own proof.
 
 A migration must also prove complete copying or preservation of all non-secret data in scope, including
-profile preferences and TTS selections, despite in-flight writes. Deleting a table is not targeted field
-cleanup, and a missing table is not a zero-count scan. DynamoDB may accept writes while a table is
-`DELETING`; PITR or backups can retain plaintext; and restore/name-reuse/rollback paths can re-expose
-old writers. A later retry or new attempt might target a recreated same-named table, but this memo makes
-no claim that an already-accepted write necessarily retargets it. Destructive table deletion is not
+profile preferences and TTS selections, and of existing ciphertext and revocation generations/tombstones,
+despite in-flight writes. Deleting a table is not targeted field cleanup, and a missing table is not a
+zero-count scan. DynamoDB may accept writes while a table is `DELETING`; PITR or backups can retain
+plaintext; and restore/name-reuse/rollback paths can re-expose old writers. A later retry or new attempt
+might target a recreated same-named table, but this memo makes no claim that an already-accepted write
+necessarily retargets it. Destructive table deletion is not
 authorized or recommended.
 
 ### C. Keep cutover blocked
@@ -150,14 +169,21 @@ existing legacy plaintext remains unremediated and may remain in historical back
 the server-side credential feature cannot ship, and the security defect stays open. It is the default
 while the proof and gate obligations remain unmet.
 
-## 6. Inventory, permissions, and controls still unknown
+## 6. Inventory, permissions, and controls still incomplete
 
-The following require explicit authorization to inspect and are unverified here: account, region, table
-names/ARNs/IDs and backup/PITR posture; deployed stages, aliases, function URLs, direct invoke paths,
-asynchronous/background sources and data-plane logging; every human, role, pipeline, or service principal
-able to write either original table; GitHub environment protections and deployment roles; prior workflow
-attempts, outcomes, reruns, and artifacts; reachable older versions; and deployed SDK behavior and
-compatibility.
+The original repository-only pass verified none of the external inventory facts. The later authorized
+metadata inventory was point-in-time and partial: it did not read table items, logs/events, or provider
+data, and it does not prove inventory completeness, effective permissions, settlement, or absence of
+other writers. In particular, target-region queries at that point returned zero CloudTrail trails and
+zero event data stores, with no logs read; that is not proof that historical or other-region audit
+sources are absent or that any write settled.
+
+Still incomplete or unverified: complete account/region/table ARN/ID and backup/PITR posture; the
+deployed stage, alias, function-URL, direct-invoke, asynchronous/background surface and data-plane
+logging; every human, role, pipeline, or service principal able to write either original table; complete
+GitHub environment/deployment-role posture; prior workflow attempts, outcomes, reruns, and artifacts;
+reachable older versions; deployed SDK behavior and compatibility; and control-plane authority for
+policy, rollback, and emergency paths.
 
 Consequently, actual permission and rollback requirements are unknown. They must not be reduced to
 scan/conditional-update permission on the two existing tables. Any cutover also needs authorized
@@ -191,6 +217,8 @@ AWS and GitHub documentation:
   `dynamodb:Attributes` uses top-level attribute names.
 - [DynamoDB resource policies](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_PutResourcePolicy.html) —
   policy application is eventually consistent.
+- [DynamoDB resource-policy deletion](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_DeleteResourcePolicy.html) —
+  the account root principal can delete a table policy even when it explicitly denies root.
 - [Lambda asynchronous invocation error handling](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-error-handling.html) —
   asynchronous retries and duplicate delivery.
 - [DynamoDB DeleteTable](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_DeleteTable.html) —
