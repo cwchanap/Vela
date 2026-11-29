@@ -258,8 +258,10 @@ export async function getAudioUrl(vocabularyId: string, userId: string): Promise
  * Save TTS settings for a user.
  *
  * A blank `apiKey` is omitted from the request body: the backend retains the
- * stored key only when it belongs to the same saved provider, and rejects the
- * save otherwise.
+ * stored key only when it belongs to the same saved provider and revocation
+ * generation, and rejects the save otherwise. Every save — key-bearing or
+ * settings-only — must carry the `expectedGeneration` fence read from
+ * GET /tts/settings.
  */
 export async function saveTTSSettings(
   provider: string,
@@ -271,7 +273,7 @@ export async function saveTTSSettings(
   dispatchGuard?: () => boolean,
 ): Promise<void> {
   const key = apiKey?.trim();
-  if (key && !isRevocationGeneration(expectedGeneration)) {
+  if (!isRevocationGeneration(expectedGeneration)) {
     throw new CredentialMutationRejected(400);
   }
 
@@ -281,12 +283,8 @@ export async function saveTTSSettings(
       method: 'POST',
       body: JSON.stringify({
         provider,
-        ...(key
-          ? {
-              apiKey: key,
-              expectedGeneration: expectedGeneration === null ? null : String(expectedGeneration),
-            }
-          : {}),
+        ...(key ? { apiKey: key } : {}),
+        expectedGeneration: expectedGeneration === null ? null : String(expectedGeneration),
         voiceId: voiceId || null,
         model: model || null,
       }),
