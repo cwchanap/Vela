@@ -3761,6 +3761,69 @@ describe('AIChatPage', () => {
       expect(saveBodies.some((body) => body.is_user === false)).toBe(false);
     });
 
+    it('preserves draft edits made while the credential check is in flight', async () => {
+      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce({ configuredProviders: [] })
+        .mockImplementationOnce(() => statusGate.promise)
+        .mockResolvedValue({ configuredProviders: ['google'] });
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('first draft');
+      await vi.waitFor(() => {
+        expect(
+          vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+      // The composer emits the trimmed draft; text entered during the awaited
+      // check must survive the send's input clear.
+      wrapper!
+        .findComponent({ name: 'ChatComposer' })
+        .vm.$emit('update:modelValue', 'first draft plus more');
+      statusGate.resolve({ configuredProviders: ['google'] });
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      const input = wrapper!.find('[data-testid="llm-chat-input"]');
+      expect((input.element as HTMLInputElement).value).toBe('first draft plus more');
+    });
+
+    it('holds the loading lock through the credential check so a model pick cannot interleave', async () => {
+      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce({ configuredProviders: [] })
+        .mockImplementationOnce(() => statusGate.promise)
+        .mockResolvedValue({ configuredProviders: ['google'] });
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      await sendMessage('model race');
+      await vi.waitFor(() => {
+        expect(
+          vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+      expect(chatStore.isLoading).toBe(true);
+
+      await chooseModel('openai::gpt-6.1-sol');
+      expect(chatStore.activeModel).toEqual({
+        provider: 'google',
+        model: 'gemini-3.8-flash',
+      });
+
+      statusGate.resolve({ configuredProviders: ['google'] });
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
+      expect(payload.provider).toBe('google');
+      expect(chatStore.isLoading).toBe(false);
+    });
+
     it('sends a configured provider without any client-held key', async () => {
       mockLLMResponse();
       mountComponent();

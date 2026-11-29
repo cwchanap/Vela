@@ -10,8 +10,8 @@
     <div v-for="risk in ttsRetentionRisks" :key="risk.provider" role="alert" class="text-warning">
       A previous {{ TTS_PROVIDER_REGISTRY[risk.provider].label }} settings-only save is pending or
       has an unknown outcome. It may still change that provider's selections if its key is saved
-      again, including in another tab or device. Reloading does not settle it; this warning is kept
-      only in this tab's session storage.
+      again, including in another tab or device. Removing the saved TTS key settles it; reloading
+      does not. This warning is kept only in this tab's session storage.
     </div>
     <div v-if="!ttsStateAvailable" role="alert" class="text-warning">
       TTS saves require this tab's session storage to track unresolved settings-only saves.

@@ -25,8 +25,14 @@ describe('TTS retention operation reload', () => {
     const removal = reloaded.beginCredentialOperation(key, 'remove');
     expect(removal).not.toBeNull();
     reloaded.confirmCredentialRemoval(key, removal!);
+    // The confirmed removal retires the restored uncertain retention: its
+    // generation is fenced server-side, so the provider is no longer blocked
+    // and the reload marker is cleared.
+    expect(sessionStorage.getItem('vela:tts-retention:reload-subject')).toBeNull();
     reloaded.endCredentialOperation(key, removal!);
-    expect(reloaded.beginCredentialOperation(key, 'save', false, 'elevenlabs')).toBeNull();
+    const settled = reloaded.beginCredentialOperation(key, 'save', false, 'elevenlabs');
+    expect(settled).not.toBeNull();
+    reloaded.endCredentialOperation(key, settled!);
     expect(reloaded.ttsRetentionOperations(reloaded.ttsCredentialOperationKey('other'))).toEqual(
       [],
     );
