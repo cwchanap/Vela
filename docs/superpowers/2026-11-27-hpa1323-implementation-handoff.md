@@ -2,42 +2,65 @@
 
 ## Status
 
-Work remains on the existing draft [PR #106](https://github.com/cwchanap/Vela/pull/106),
-branch `docs/hpa-1323-server-byok-credentials`. The implementation is **not ready**
-and must not be merged, deployed, or treated as accepted. The PR title and body
-still describe the original design-only revision and must be updated before the
-implementation is published for review.
+Work remains on branch `docs/hpa-1323-server-byok-credentials` for
+[PR #106](https://github.com/cwchanap/Vela/pull/106). The implementation is
+**not ready** and must not be merged to auto-deploying `main`, deployed, or
+treated as accepted. The local Task 8 fence is implemented and scoped-reviewed;
+production cutover and live acceptance remain blocked below.
+
+At the last fetch the remote head was
+`3d4ec60ff6da2075caa1071998d4321ca64a281f` (`3d4ec60f`). The local implementation
+through `e6060c40051929f7b2e65d55ff655914717949ac` (`e6060c40`) is unpushed.
+No fresh remote lifecycle, PR title/body or CI state has been confirmed; check
+and update the PR description and obtain fresh review/CI before readiness.
 
 ## Whole-branch review fix wave
 
-The local review wave fixes cleanup identity verification, cache replay after
+The local review wave fixed cleanup identity verification, cache replay after
 TTS key removal, stale initial Settings metadata, the profile-recovery fence,
 and mocked purpose/subject and concurrent-session regressions. Production
-cleanup now requires `--expected-account` and `bun --no-env-file`; follow the
-updated runbook. No cleanup or cloud call was performed for this wave.
+cleanup requires `--expected-account` and `bun --no-env-file`; follow the
+updated runbook only after the cutover blockers are resolved and the operation
+is separately authorized.
 
-**Mutation timeout remains a merge blocker.** An ambiguous credential write is
-guarded and visibly marked unknown while this page remains alive, even after
-Settings remounts. A fresh metadata read is informative, not proof that an
-earlier write cannot still commit. The in-memory guard does not survive a full
-page reload or coordinate other tabs/devices, and no fixed delay has been
-proven to bound every queued request and downstream DynamoDB commit. This
-partial mitigation is not an end-to-end serialization guarantee. Resolve the
-architecture and establish a provable safe recovery before merge; do not
-represent the Lambda timeout or an arbitrary waiting period as that proof.
+The user approved Task 8's per-slot monotonic revocation fence to replace the
+previous unresolved cross-client delayed **key-save after removal** race.
+It is implemented and locally scoped-reviewed through five fix rounds; its
+guarantee applies to fenced writers, not an unfenced mixed-version cutover.
 
 The authoritative requirements remain the
 [design](specs/2026-11-24-hpa1323-server-byok-credentials-design.md) and
-[implementation plan](plans/2026-11-24-hpa1323-server-byok-credentials.md).
-Those files were not rewritten during implementation. Keep all work on this
-branch and PR. The local worktree used for this work is
+[implementation plan](plans/2026-11-24-hpa1323-server-byok-credentials.md);
+their pending-implementation status text describes the earlier docs revision,
+not the current local implementation. Keep work on this branch and PR. The
+local worktree is
 `/Users/chanwaichan/orca/workspaces/Vela/docs-hpa-1323-server-byok-credentials`.
 
-At the start of Task 7, local implementation/review commits reached
-`4b64228ab328976924723d9fc7d91cbca608c431` (`4b64228a`). The remote PR head was
-still `3d4ec60ff6da2075caa1071998d4321ca64a281f` (`3d4ec60f`), so the remote
-branch and CI evidence were stale relative to local work. No push was performed
-in Task 7.
+## Revocation fence and limits
+
+LLM slots are scoped by subject/provider; TTS has one slot per subject. Strong
+metadata reads return configured-provider IDs and per-provider generations for
+LLM, or `hasApiKey`, selections and generation for TTS, never saved keys or
+ciphertext. Generations are safe non-negative integers or `null` for an absent
+attribute. Key-bearing saves capture the loaded generation and send `null` or
+its canonical unsigned decimal string as `expectedGeneration`; numeric JSON,
+missing or malformed preconditions are rejected before encryption.
+
+Each committed removal atomically increments the generation and removes the
+credential, retaining a non-secret tombstone even for an absent slot. A
+conditional key save with a pre-removal generation cannot commit after that
+removal; a stale condition returns 409. Saves sharing a generation remain
+last-committed-wins. Each conditional mutation attempt uses a single wire
+dispatch; only a definitive conditional rejection permits a bounded DELETE
+retry. An ambiguous acknowledgement is unknown, not proof of no write.
+
+The fence does not revoke a key already acquired for an in-flight provider
+request. An unknown or delayed DELETE can still arrive after and erase a later
+save. A pending/unknown blank-key TTS settings-only retention is not fenced by
+generation: if another tab or device reinstalls its provider, the old write can
+still change selections. The provider-only warning/guard is per tab, can be
+cleared and is not global. A GET, reload, retry, timer or Lambda timeout does
+not prove an ambiguous earlier operation settled.
 
 ## Implemented and reviewed local work
 
@@ -68,12 +91,13 @@ Task 7 also removed the now-unused `@aws-sdk/client-kms`,
 Those packages had no remaining web callers after the unsafe runner was
 removed. The API workspace retains its actual KMS/S3 dependencies.
 
-## Approved DynamoDB Local fixture result
+## Approved pre-fence DynamoDB Local fixture result
 
-After explicit user approval, a new DynamoDB Local container was started with a
-loopback endpoint and dummy credentials. The Task 5 fixture runner created two
-fresh uniquely named fixture tables, seeded synthetic rows, and completed
-dry-run → apply → dry-run successfully:
+Before Task 8's fence was implemented, and after explicit user approval, a
+real local DynamoDB Local container was started with a loopback endpoint and
+dummy credentials. The Task 5 fixture runner created two fresh uniquely named
+fixture tables, seeded synthetic rows, and completed dry-run → apply → dry-run
+successfully:
 
 - first dry-run: 3 legacy profile fields and 2 legacy TTS fields detected, with
   no writes;
@@ -85,13 +109,14 @@ dry-run → apply → dry-run successfully:
 
 The fixture container's new volume initially required ownership correction to
 UID/GID 1000 before DynamoDB Local could open its SQLite database. No shared
-AWS table was scanned or mutated. This local fixture result does not perform or
-authorize production cleanup.
+AWS table was scanned or mutated. This pre-fence fixture result does not verify
+the new fence or perform or authorize production cleanup.
 
 ## Disabled live BYOK suite — containment only
 
-The previously authored live BYOK journey was unsafe and has been removed. The
-repository-owned package preflight, `playwright.byok.config.ts`, and
+The live suite remains deliberately disabled and unrun. The previously
+authored live BYOK journey was unsafe and has been removed. The repository-owned
+package preflight, `playwright.byok.config.ts`, and
 `e2e-live/byok-live.spec.ts` now all invoke one unconditional refusal before
 importing SDKs, reading live configuration, constructing servers,
 authenticating, or making requests. There is no environment override.
@@ -109,38 +134,55 @@ history only as unsafe reference material, not as a basis for re-enablement.
 
 ## Verification already recorded
 
-The strongest current browser evidence is the local mocked suite: the focused
-`llm-settings` and `chat-sidebar` mocked Playwright run passed **45/45**. That
-run uses synthetic sessions/mocked APIs and a loopback server; it verifies UI
-contract behavior but not Cognito, AWS, KMS, S3, provider integration, or real
-playback. The focused web unit regression for the TTS settings query-key bug
-also passed.
+Task 8's scoped local API run after the wire-format fix passed **275** tests;
+it includes the locally installed real SDK and retry middleware with an offline
+fake request handler, not AWS. The latest round-5 web run passed **348** tests
+in ten explicitly named files, and the named mocked `llm-settings` browser spec
+passed **40/40**. Web source typecheck, scoped lint and formatting also passed.
+The browser uses synthetic sessions, mocked APIs and a loopback server; this
+does not establish Cognito, AWS, KMS, S3, provider, real playback or visual
+acceptance. Exact commands and earlier results are in the ignored Task 8 report.
 
-Task 7 final local gates were run after the dependency and reference-audit
-fixes. `bun install --frozen-lockfile`, common build, API compile, web lint,
-web build, CDK Lambda build/lint/synth and all canonical unit suites exited 0:
-common 300/300, API 935/935, web 2190/2190, mobile 1383/1383 and CDK 94/94
-tests passed. Root typecheck also exited 0, but both Turbo tasks were replayed
-from cache rather than freshly recomputed. CDK synth emitted the existing
-Node.js 20 runtime deprecation and other non-failing warnings. Exact commands
-and output are in the ignored Task 7 report. These local gates do not supply
-live AWS/provider acceptance evidence.
+A Task 8 verification incident accidentally ran full API discovery, including
+prohibited synthetic/mock cleanup-apply cases and an unrelated temporary Lambda
+fixture.
+Full web/mobile/CDK suites also included prohibited unrelated synthetic script
+tests. Source inspection found mock senders and synthetic temporary data and
+identified no real AWS cleanup; network activity was **not independently
+traced**. Those full runs are not cleanly scoped evidence and must not be
+repeated without reviewing exclusions. The earlier Task 7 results predate the
+fence; root typecheck there was replayed from Turbo cache.
 
-GitHub MCP inspection during Task 7 found only stale remote CI for PR #106 at
-`3d4ec60f`: Build & Lint and Unit Test were skipped because the PR is draft,
-and the mocked-settings E2E job was cancelled at its 15-minute timeout. An
-artifact was uploaded after cancellation, but a cancelled job is not passing
-E2E evidence. That stale evidence does not validate the current local
-implementation and cannot be counted as passing CI or E2E acceptance.
+Task 7's historical remote inspection at `3d4ec60f` found skipped Build & Lint
+and Unit Test jobs and a mocked-settings E2E job cancelled at its timeout.
+That stale evidence does not validate the current local implementation or count
+as passing CI; no current remote status has been checked.
 
 ## Remaining gates and blockers
 
-1. **Cloud bootstrap:** the additive DatabaseStack-only bootstrap remains an
+1. **Production cutover:** independently review a complete mixed-writer
+   settlement or storage-isolation design covering every old dispatched write,
+   including lost acknowledgements and legacy TTS writers, for the serving
+   slots. Separately prove old writes cannot reintroduce `preferences.llm.keys`
+   or `preferences.llm_keys` in the profile table, or `api_key` in the TTS
+   table, even after the final zero-count scan. Serving-slot isolation alone
+   is insufficient.
+2. **Pre-update gate and runtime:** implement and verify a fail-closed mutation
+   gate before the first backend update across old/new routes and direct,
+   background and retry writers. Test the actual deployment paths, including
+   automatic `main` deployment, manual dispatch, queued runs, failure,
+   cancellation and rollback; preserve the closed gate until the reviewed
+   design permits opening. The current auto-deploy workflow does not enforce
+   it. Independently verify the actual Lambda runtime SDK's `wrapNumbers`
+   compatibility; the local fake-handler test only exercised the installed SDK.
+   Until these conditions are met, do not merge to `main`, deploy or start
+   cutover; a closed gate stays closed.
+3. **Cloud bootstrap:** the additive DatabaseStack-only bootstrap remains an
    external pending gate. It requires explicit confirmation of the intended
    account, region, operator identity and additive-only diff. No AWS resources
    were provisioned by this worktree, and no app/API/auth/storage deployment is
    authorized by this handoff.
-2. **Live acceptance:** real one-user AWS/Cognito/DynamoDB/KMS/S3/provider E2E
+4. **Live acceptance:** real one-user AWS/Cognito/DynamoDB/KMS/S3/provider E2E
    remains **blocked**, not merely unrun. A future suite needs a separately
    reviewed design that establishes actual resource/account isolation or
    supported atomic ownership-safe operations for every write/delete/ambiguous
@@ -149,19 +191,20 @@ implementation and cannot be counted as passing CI or E2E acceptance.
    correct persisted TTS assertions, precise visual states and real playback.
    Attestation, clean initial reads, ciphertext readback, or best-effort
    cleanup are insufficient.
-3. **Acceptance evidence still absent:** there is no live evidence for exact
+5. **Acceptance evidence still absent:** there is no live evidence for exact
    KMS encryption context, ciphertext-only storage, independent purposes under
    real services, two-subject backend isolation, TTS retention/rotation/cached
    audio, real provider failures, playback, or safe visual/MCP evidence. Unit
    and mocked coverage must not be represented as filling those gaps.
-4. **Post-deployment operations:** shared-table cleanup and deployed Lambda
-   smoke testing remain strictly after normal main deployment, strict-backend
-   verification, old-writer shutdown and the specified 60-second drain. They
-   require the runbook's explicit account/region/table verification and
-   dry-run → apply → dry-run order. No production cleanup is claimed.
-5. **Publication:** the local implementation commits need review, push, PR
-   body/title update and fresh CI. Draft-PR skipping means important CI jobs
-   may not run until the PR is marked ready or workflow policy changes.
+6. **Post-deployment operations:** shared-table cleanup and deployed Lambda
+   smoke testing are post-deployment only. Behind the closed gate, first verify
+   the strict backend and satisfy the reviewed settlement/isolation conditions;
+   then follow the runbook's account/region/table verification and
+   dry-run → apply → dry-run order. A 60-second drain is not settlement proof.
+   No production cleanup is claimed.
+7. **Publication:** the local commits need publication review, an authorized
+   push, an accurate PR body/title and fresh CI. Confirm current PR state and
+   job behavior rather than assuming the earlier draft status still applies.
 
 Deferred minor observations carried forward include the compose healthcheck
 wait, duplicate expected-subject checks, stale/null read-matrix style, and
