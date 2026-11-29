@@ -159,6 +159,20 @@ describe('MobileTtsService', () => {
     expect(api.postJson).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps audio cache identity unchanged when additive revocation metadata changes', async () => {
+    api.getJson
+      .mockResolvedValueOnce({ ...CONFIGURED_SETTINGS, revocationGeneration: null })
+      .mockResolvedValueOnce({ ...CONFIGURED_SETTINGS, revocationGeneration: 4 });
+    const service = createMobileTtsService(api);
+    await expect(service.preparePronunciation(INPUT)).resolves.toMatchObject({
+      source: 'generated',
+    });
+    await expect(service.preparePronunciation(INPUT)).resolves.toMatchObject({
+      source: 'memory-cache',
+    });
+    expect(api.postJson).toHaveBeenCalledTimes(1);
+  });
+
   it.each<[TtsApiErrorCode, MobileTtsErrorCode]>([
     ['tts_not_configured', 'not_configured'],
     ['tts_invalid_provider_configuration', 'generation_failed'],

@@ -1,6 +1,7 @@
 import { getApiUrl } from '../../utils/api';
 import {
   CredentialMutationOutcomeUnknown,
+  CredentialMutationRejected,
   getAuthHeaders,
   httpJsonAuth,
 } from '../../utils/httpClient';
@@ -11,7 +12,9 @@ import type {
   LlmMessage,
   LlmProvider,
   LlmResponse,
+  RevocationGeneration,
 } from '@vela/common';
+import { isRevocationGeneration } from '@vela/common';
 
 /** One non-stream chat generation against the authenticated /llm-chat route. */
 export interface GenerateInput {
@@ -54,16 +57,20 @@ export const llmClient = {
   async saveCredential(
     provider: LlmProvider,
     apiKey: string,
+    expectedGeneration: RevocationGeneration,
     expectedUserId?: string,
+    dispatchGuard?: () => boolean,
   ): Promise<LlmCredentialMutationResult> {
+    if (!isRevocationGeneration(expectedGeneration)) throw new CredentialMutationRejected(400);
     const result = await httpJsonAuth<unknown>(
       getApiUrl(`credentials/llm/${provider}`),
       {
         method: 'PUT',
-        body: JSON.stringify({ apiKey }),
+        body: JSON.stringify({ apiKey, expectedGeneration }),
       },
       expectedUserId,
       true,
+      dispatchGuard,
     );
     if (
       !result ||
@@ -81,12 +88,14 @@ export const llmClient = {
   async removeCredential(
     provider: LlmProvider,
     expectedUserId?: string,
+    dispatchGuard?: () => boolean,
   ): Promise<LlmCredentialMutationResult> {
     const result = await httpJsonAuth<unknown>(
       getApiUrl(`credentials/llm/${provider}`),
       { method: 'DELETE' },
       expectedUserId,
       true,
+      dispatchGuard,
     );
     if (
       !result ||

@@ -761,7 +761,7 @@ describe('ttsService', () => {
         );
         const result =
           operation === 'save'
-            ? saveTTSSettings('elevenlabs', 'synthetic-key')
+            ? saveTTSSettings('elevenlabs', 'synthetic-key', undefined, undefined, undefined, null)
             : deleteTTSSettingsKey();
         await expect(result).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
       },
@@ -771,7 +771,14 @@ describe('ttsService', () => {
       for (const body of [null, {}, { success: false }, { success: 'true' }]) {
         mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => body });
         await expect(
-          saveTTSSettings('elevenlabs', 'submitted-key-sentinel'),
+          saveTTSSettings(
+            'elevenlabs',
+            'submitted-key-sentinel',
+            undefined,
+            undefined,
+            undefined,
+            null,
+          ),
         ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
         mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => body });
         await expect(deleteTTSSettingsKey()).rejects.toBeInstanceOf(
@@ -793,7 +800,14 @@ describe('ttsService', () => {
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('elevenlabs', 'sk-test-api-key', 'voice-id-1', 'model-1');
+      await saveTTSSettings(
+        'elevenlabs',
+        'sk-test-api-key',
+        'voice-id-1',
+        'model-1',
+        undefined,
+        null,
+      );
 
       expect(fetchAuthSession).toHaveBeenCalled();
       expect(mockFetch).toHaveBeenCalledWith(
@@ -807,6 +821,7 @@ describe('ttsService', () => {
           body: JSON.stringify({
             provider: 'elevenlabs',
             apiKey: 'sk-test-api-key',
+            expectedGeneration: null,
             voiceId: 'voice-id-1',
             model: 'model-1',
           }),
@@ -821,7 +836,7 @@ describe('ttsService', () => {
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('openai', 'sk-test-api-key');
+      await saveTTSSettings('openai', 'sk-test-api-key', undefined, undefined, undefined, null);
 
       expect(mockFetch).toHaveBeenCalledWith(
         '/api/tts/settings',
@@ -829,6 +844,7 @@ describe('ttsService', () => {
           body: JSON.stringify({
             provider: 'openai',
             apiKey: 'sk-test-api-key',
+            expectedGeneration: null,
             voiceId: null,
             model: null,
           }),
@@ -876,7 +892,7 @@ describe('ttsService', () => {
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('elevenlabs', 'sk-test-api-key');
+      await saveTTSSettings('elevenlabs', 'sk-test-api-key', undefined, undefined, undefined, null);
 
       expect(mockFetch).toHaveBeenCalledWith(
         expect.any(String),
@@ -893,9 +909,9 @@ describe('ttsService', () => {
         json: vi.fn().mockResolvedValue({ error: 'Invalid API key' }),
       });
 
-      await expect(saveTTSSettings('elevenlabs', 'invalid-key')).rejects.toThrow(
-        'Credential change rejected. Check your settings and try again.',
-      );
+      await expect(
+        saveTTSSettings('elevenlabs', 'invalid-key', undefined, undefined, undefined, null),
+      ).rejects.toThrow('Credential change rejected. Check your settings and try again.');
     });
 
     it('should throw generic error when API error message is missing or not a string', async () => {
@@ -905,7 +921,9 @@ describe('ttsService', () => {
           json: vi.fn().mockResolvedValue(body),
         });
 
-        await expect(saveTTSSettings('elevenlabs', 'sk-test-api-key')).rejects.toThrow('');
+        await expect(
+          saveTTSSettings('elevenlabs', 'sk-test-api-key', undefined, undefined, undefined, null),
+        ).rejects.toThrow('');
       }
     });
 
@@ -916,7 +934,7 @@ describe('ttsService', () => {
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('elevenlabs', 'sk-test-api-key');
+      await saveTTSSettings('elevenlabs', 'sk-test-api-key', undefined, undefined, undefined, null);
 
       expect(mockFetch).toHaveBeenCalledWith(
         expect.any(String),
@@ -933,7 +951,7 @@ describe('ttsService', () => {
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('gemini', 'sk-test-api-key', '', '');
+      await saveTTSSettings('gemini', 'sk-test-api-key', '', '', undefined, null);
 
       expect(mockFetch).toHaveBeenCalledWith(
         expect.any(String),
@@ -941,6 +959,7 @@ describe('ttsService', () => {
           body: JSON.stringify({
             provider: 'gemini',
             apiKey: 'sk-test-api-key',
+            expectedGeneration: null,
             voiceId: null,
             model: null,
           }),
@@ -957,9 +976,9 @@ describe('ttsService', () => {
         }),
       );
 
-      await expect(saveTTSSettings('elevenlabs', 'bad-key')).rejects.toThrow(
-        'Credential change rejected. Check your settings and try again.',
-      );
+      await expect(
+        saveTTSSettings('elevenlabs', 'bad-key', undefined, undefined, undefined, null),
+      ).rejects.toThrow('Credential change rejected. Check your settings and try again.');
     });
 
     it('treats an unexpected 422 response as an unknown mutation outcome', async () => {
@@ -971,9 +990,9 @@ describe('ttsService', () => {
         }),
       );
 
-      await expect(saveTTSSettings('elevenlabs', 'bad-key')).rejects.toBeInstanceOf(
-        CredentialMutationOutcomeUnknown,
-      );
+      await expect(
+        saveTTSSettings('elevenlabs', 'bad-key', undefined, undefined, undefined, null),
+      ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
     });
   });
 

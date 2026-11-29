@@ -86,6 +86,8 @@
       :key="provider"
       :provider="provider"
       :credential-state="credentialStateFor(provider)"
+      :credential-generation="credentialStatusQuery.data?.value?.revocationGenerations?.[provider]"
+      :credential-metadata-ready="isReady && !credentialStatusQuery.isFetching?.value"
       :preference-editable="llmFormState !== 'blocked'"
     />
   </q-card>

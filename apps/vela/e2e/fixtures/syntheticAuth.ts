@@ -8,6 +8,7 @@ import {
 } from '../../../vela-api/src/profile-preferences';
 import type { BrowserContext, Page, Route } from '@playwright/test';
 import { resolveTtsSelection, TTS_PROVIDERS } from '@vela/common/contracts/tts';
+import { isRevocationGeneration } from '@vela/common/contracts/llm';
 import {
   legacyLlmMatchesReadSnapshot,
   parseLegacyPreferences,
@@ -182,6 +183,7 @@ export interface MockApi {
    * sentinel; submitted drafts are kept only for write assertions.
    */
   llmCredentials: Map<string, Map<string, string>>;
+  llmGenerations: Map<string, Map<string, number>>;
   llmCredentialPuts: Array<{ userId: string; provider: string; apiKey: string }>;
   llmCredentialDeletes: Array<{ userId: string; provider: string }>;
   /** When set, GET /api/credentials/llm fails with this status. */
@@ -190,6 +192,7 @@ export interface MockApi {
   credentialWriteError: number | null;
   /** Per-user TTS settings rows mirroring the server table. */
   ttsRows: Map<string, MockTtsSettingsRow>;
+  ttsGenerations: Map<string, number>;
   /** Last TTS key submitted per user, for write assertions only. Never returned. */
   ttsSubmittedKeys: Map<string, string>;
   ttsSettingsPosts: Array<{ userId: string; body: Record<string, unknown> }>;
@@ -271,11 +274,13 @@ const createMockApi = (): MockApi => {
     chatReply: 'Mock AI reply (synthetic)',
     chatUsage: { inputTokens: 5, outputTokens: 7, cachedInputTokens: 0, cacheWriteTokens: 0 },
     llmCredentials: new Map(),
+    llmGenerations: new Map(),
     llmCredentialPuts: [],
     llmCredentialDeletes: [],
     credentialStatusError: null,
     credentialWriteError: null,
     ttsRows: new Map(),
+    ttsGenerations: new Map(),
     ttsSubmittedKeys: new Map(),
     ttsSettingsPosts: [],
     ttsKeyDeletes: [],
@@ -567,7 +572,16 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
       const ordered = ['google', 'openai', 'anthropic', 'openrouter'].filter((p) =>
         configured.has(p),
       );
-      return jsonResponse(route, { configuredProviders: ordered });
+      const generations = state.llmGenerations.get(authUser.userId);
+      return jsonResponse(route, {
+        configuredProviders: ordered,
+        revocationGenerations: Object.fromEntries(
+          ['google', 'openai', 'anthropic', 'openrouter'].map((p) => [
+            p,
+            generations?.get(p) ?? null,
+          ]),
+        ),
+      });
     }
     if (credentialsLlmMatch[1] && method === 'PUT') {
       if (!['google', 'openai', 'anthropic', 'openrouter'].includes(provider)) {
@@ -578,12 +592,21 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
       if (!apiKey.trim()) {
         return jsonResponse(route, { error: 'Invalid API key' }, 400);
       }
+      if (!('expectedGeneration' in body) || !isRevocationGeneration(body.expectedGeneration)) {
+        return jsonResponse(route, { error: 'Invalid credential generation' }, 400);
+      }
       if (state.credentialWriteError !== null) {
         return jsonResponse(
           route,
           { error: 'Credential service unavailable' },
           state.credentialWriteError,
         );
+      }
+      if (
+        body.expectedGeneration !==
+        (state.llmGenerations.get(authUser.userId)?.get(provider) ?? null)
+      ) {
+        return jsonResponse(route, { error: 'Credential changed. Refresh and try again.' }, 409);
       }
       let userCredentials = state.llmCredentials.get(authUser.userId);
       if (!userCredentials) {
@@ -606,6 +629,12 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
         );
       }
       state.llmCredentials.get(authUser.userId)?.delete(provider);
+      let generations = state.llmGenerations.get(authUser.userId);
+      if (!generations) {
+        generations = new Map();
+        state.llmGenerations.set(authUser.userId, generations);
+      }
+      generations.set(provider, (generations.get(provider) ?? 0) + 1);
       state.llmCredentialDeletes.push({ userId: authUser.userId, provider });
       return jsonResponse(route, { provider, configured: false });
     }
@@ -861,6 +890,7 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
       : 'elevenlabs';
     return jsonResponse(route, {
       hasApiKey: row?.hasApiKey === true,
+      revocationGeneration: state.ttsGenerations.get(authUser.userId) ?? null,
       ...resolveTtsSelection(provider, row?.model ?? null, row?.voiceId ?? null),
     });
   }
@@ -881,6 +911,26 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
     // Mirror the API route: a blank/omitted key retains the stored key only
     // for the provider that owns it; any other provider needs a new key.
     const providedKey = typeof body.apiKey === 'string' && body.apiKey.trim().length > 0;
+    if (
+      providedKey &&
+      (!('expectedGeneration' in body) || !isRevocationGeneration(body.expectedGeneration))
+    ) {
+      return jsonResponse(
+        route,
+        { error: 'Invalid credential generation', code: 'tts_invalid_provider_configuration' },
+        400,
+      );
+    }
+    if (
+      providedKey &&
+      body.expectedGeneration !== (state.ttsGenerations.get(authUser.userId) ?? null)
+    ) {
+      return jsonResponse(
+        route,
+        { error: 'TTS settings changed. Refresh and try again.', code: 'tts_settings_conflict' },
+        409,
+      );
+    }
     const existing = state.ttsRows.get(authUser.userId);
     if (!providedKey && !(existing?.provider === provider && existing.hasApiKey)) {
       return jsonResponse(
@@ -900,14 +950,14 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
   }
 
   if (path === '/api/tts/settings/key' && method === 'DELETE') {
-    // Mirror the route: removal drops credential material but retains the
-    // non-secret selection, succeeds when no key exists, and never creates a row.
+    // Removal advances the independent TTS fence, including for absent rows.
     state.ttsKeyDeletes.push({ userId: authUser.userId });
     const existing = state.ttsRows.get(authUser.userId);
     if (existing) {
       state.ttsRows.set(authUser.userId, { ...existing, hasApiKey: false });
     }
     state.ttsSubmittedKeys.delete(authUser.userId);
+    state.ttsGenerations.set(authUser.userId, (state.ttsGenerations.get(authUser.userId) ?? 0) + 1);
     return jsonResponse(route, { success: true });
   }
 
