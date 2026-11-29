@@ -913,25 +913,20 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
     }
     const voiceId = typeof body.voiceId === 'string' ? body.voiceId : null;
     const model = typeof body.model === 'string' ? body.model : null;
-    // Mirror the API route: a blank/omitted key retains the stored key only
-    // for the provider that owns it; any other provider needs a new key.
+    // Mirror the API route: every save — key-bearing or settings-only — must
+    // carry a parseable revocation fence before any retention or conflict check.
     const providedKey = typeof body.apiKey === 'string' && body.apiKey.trim().length > 0;
     const expectedGeneration = parseExpectedGeneration(body.expectedGeneration);
-    if (providedKey && expectedGeneration === undefined) {
+    if (expectedGeneration === undefined) {
       return jsonResponse(
         route,
         { error: 'Invalid credential generation', code: 'tts_invalid_provider_configuration' },
         400,
       );
     }
-    if (providedKey && expectedGeneration !== (state.ttsGenerations.get(authUser.userId) ?? null)) {
-      return jsonResponse(
-        route,
-        { error: 'TTS settings changed. Refresh and try again.', code: 'tts_settings_conflict' },
-        409,
-      );
-    }
     const existing = state.ttsRows.get(authUser.userId);
+    // A blank/omitted key retains the stored key only for the provider that
+    // owns it; any other provider needs a new key.
     if (!providedKey && !(existing?.provider === provider && existing.hasApiKey)) {
       return jsonResponse(
         route,
@@ -940,6 +935,18 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
           code: 'tts_not_configured',
         },
         400,
+      );
+    }
+    if (expectedGeneration !== (state.ttsGenerations.get(authUser.userId) ?? null)) {
+      return jsonResponse(
+        route,
+        {
+          error: providedKey
+            ? 'TTS settings changed. Refresh and try again.'
+            : 'TTS settings changed while saving. Please reload and try again.',
+          code: 'tts_settings_conflict',
+        },
+        409,
       );
     }
     state.ttsRows.set(authUser.userId, { provider, voiceId, model, hasApiKey: true });
