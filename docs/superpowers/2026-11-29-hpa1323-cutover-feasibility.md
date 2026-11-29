@@ -114,7 +114,10 @@ behavior, not a claim about the deployed service.
   blank-key retention write is conditional on the provider and on equality with the previous plaintext
   key; it does not recreate an absent key by itself, so removal defeats that predicate only if plaintext
   cannot be reintroduced. A late nonblank write can restore plaintext and can alter non-secret selections
-  while leaving newer ciphertext in place.
+  while leaving newer ciphertext in place. At the earlier ancestor `834f4d80`, a blank-key save instead
+  reads the existing string key and passes it to the same unconditional plaintext update as a nonblank
+  save. If such an older write is still outstanding, it could restore the key after cleanup. This source
+  history does not establish that the older version was deployed or has a pending write.
 - **Known and unknown retries.** The old web query defaults configure one mutation retry, and the old
   TTS settings mutations do not override it. The baseline DynamoDB client also did not disable SDK
   retries. Those are facts about old source, not proof about deployed behavior: actual shipped clients,
@@ -147,7 +150,8 @@ must also account for the strict runtime's legitimate removal of that attribute.
 #### Exploratory TTS type guard — unreviewed
 
 A new global secondary index could declare the top-level `api_key` attribute as `Number`, making the
-pinned old TTS writer's string value incompatible with its index key schema. AWS documents that, after
+pinned old TTS writer's string value incompatible with its index key schema. This also applies to the
+string copied into an unconditional blank-key save at `834f4d80`. AWS documents that, after
 backfilling, writes to items that violate an index's key schema are rejected. At the later metadata
 check, the TTS table had no secondary indexes and `api_key` was not an existing index-key definition.
 This is a research candidate, **not** a proposed or authorized table update:
