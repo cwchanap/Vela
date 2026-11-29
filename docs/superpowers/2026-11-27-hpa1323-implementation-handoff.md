@@ -47,8 +47,9 @@ or acceptance evidence, and they do not satisfy any release gate.
 
 No actual production row/item reads, DynamoDB scans, changes, provisioning, deployments,
 provider calls, tests, or pushes occurred for the metadata inventory or this handoff update.
-Remaining metadata inventory requires a dedicated least-privilege read-only profile before
-any further AWS metadata calls.
+Further inventory remains restricted to user-authorized metadata reads and should prefer a
+least-privilege read-only identity; item reads, scans, changes or deployment require
+separate authorization/review as appropriate.
 
 ## Fence and limitations
 
