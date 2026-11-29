@@ -124,6 +124,8 @@ bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
 
 Inspect the single JSON summary. It must contain counts/categories only. Never copy raw rows, user IDs, keys, ciphertext, AWS credentials, or tokens into the PR or ticket.
 
+Outside loopback mode the script refuses to run unless `--profiles-table` is `vela-profiles` and `--tts-table` is `vela-tts-settings`, so a swapped pair fails before the account check, any scan, or any write. No additional IAM permission is needed; the check is name-based because both deployed tables share the same `user_id` key schema.
+
 If both tables already report zero retired fields, skip apply and continue to restoration and smoke testing.
 
 ## 5. Apply and verify cleanup
