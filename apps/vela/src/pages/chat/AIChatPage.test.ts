@@ -3668,12 +3668,34 @@ describe('AIChatPage', () => {
 
       expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
       expect(saveFetches().length).toBe(0);
+      // Mount read plus exactly one refresh-on-miss; the send is declined
+      // before the pre-generate recheck because the provider stays missing.
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(2);
       expect(notifyCreateSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           type: 'warning',
           message: expect.stringContaining('No API key saved for Google'),
         }),
       );
+    });
+
+    it('refreshes credential status once before sending when the cached snapshot misses the provider', async () => {
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce({ configuredProviders: [] })
+        .mockResolvedValue({ configuredProviders: ['google'] });
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('key saved after the status read');
+      await flushPromises();
+
+      // Mount read, the refresh-on-miss, and the pre-generate recheck.
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(3);
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
+      expect(payload.provider).toBe('google');
+      expect(payload).not.toHaveProperty('apiKey');
     });
 
     it('rechecks credential status before generate when the key is removed during the awaited save', async () => {

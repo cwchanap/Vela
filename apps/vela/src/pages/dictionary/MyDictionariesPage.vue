@@ -290,6 +290,7 @@ const addFlashcardMutation = useAddFlashcardMutation();
 const llmSettings = useLLMSettingsStore();
 const {
   configuredProviders,
+  ensureProviderConfigured,
   isPending: credentialsPending,
   isError: credentialsError,
 } = useConfiguredLlmProviders();
@@ -663,11 +664,20 @@ async function handleAskAI(entry: MyDictionaryEntry) {
     });
     return;
   }
-  const pair = { provider: selection.value.provider, model: selection.value.model };
-  if (!configuredProviders.value.includes(pair.provider)) {
+  // Snapshot the selection before the credential refresh await below so the
+  // availability check and the streamed request use the same pair.
+  const activeSelection = selection.value;
+  const pair = { provider: activeSelection.provider, model: activeSelection.model };
+  // A missing provider on an otherwise successful snapshot gets one fresh
+  // read before declining — the key may postdate the cached status.
+  const providerReady = await ensureProviderConfigured(pair.provider);
+  if (!isInitiatingSession()) return;
+  if (!providerReady) {
     $q.notify({
       type: 'warning',
-      message: 'No API key saved for this provider. Add one in Settings.',
+      message: credentialsError.value
+        ? 'API key status could not be checked. Retry the check in Settings or Chat before analyzing.'
+        : 'No API key saved for this provider. Add one in Settings.',
       position: 'top',
     });
     return;
@@ -694,9 +704,9 @@ async function handleAskAI(entry: MyDictionaryEntry) {
     await llmClient.analyzeSentenceStream(
       {
         sentence: entry.sentence,
-        provider: selection.value.provider,
-        model: selection.value.model,
-        ...(selection.value.thinking ? { thinking: selection.value.thinking } : {}),
+        provider: activeSelection.provider,
+        model: activeSelection.model,
+        ...(activeSelection.thinking ? { thinking: activeSelection.thinking } : {}),
         signal: controller.signal,
       },
       (frame) => {
