@@ -27,6 +27,29 @@ text is historical. For detailed local history see the
 and the nearby review findings and fix report; they may not exist in another
 checkout.
 
+## 2026-11-29 status update
+
+Live acceptance is deferred and its runner remains disabled. The local-only candidate
+[cutover feasibility memo](2026-11-29-hpa1323-cutover-feasibility.md) is **preliminary
+and unreviewed**, with review fixes pending, and is not an approved cutover design. The
+companion [live isolation feasibility memo](2026-11-29-hpa1323-live-isolation-feasibility.md)
+is also **preliminary and unreviewed** and is not an approved live design or permission to
+test.
+
+After separately authorized read-only metadata identity verification, point-in-time metadata
+observations found the deployed original profile and TTS tables active with point-in-time
+recovery enabled. The new LLM table returned `ResourceNotFound`; the new KMS output and the
+new Lambda credential environment configuration were absent. The Lambda resource policy permits
+API Gateway test-invoke in addition to `prod`, and the existing API role has possible
+legacy-table write permissions. These metadata API calls are not live acceptance. The
+observations are point-in-time and partial, not inventory completeness, settlement proof,
+or acceptance evidence, and they do not satisfy any release gate.
+
+No actual production row/item reads, DynamoDB scans, changes, provisioning, deployments,
+provider calls, tests, or pushes occurred for the metadata inventory or this handoff update.
+Remaining metadata inventory requires a dedicated least-privilege read-only profile before
+any further AWS metadata calls.
+
 ## Fence and limitations
 
 LLM slots are per subject/provider; TTS has one separate slot per subject.
