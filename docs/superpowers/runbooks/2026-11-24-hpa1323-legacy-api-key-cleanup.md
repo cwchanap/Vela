@@ -1,115 +1,209 @@
-# HPA-1323 legacy API-key cleanup runbook
+# HPA-1323 maintenance cutover and legacy API-key cleanup
 
-**Scope:** remove only retired plaintext credential fields from the explicitly named DynamoDB profile and TTS settings tables during the HPA-1323 cutover.
+**Purpose:** deploy the strict server-side BYOK implementation and remove retired plaintext credential fields from the active DynamoDB profile and TTS settings tables.
 
-**Production cutover is blocked.** This runbook has no established evidence source or completeness check proving the fate of every old dispatched write, especially lost acknowledgements. A separately reviewed, complete settlement or storage-isolation design must establish how all such writes, including legacy TTS writers, cannot later affect serving slots. It must separately prove that no old write can reintroduce `preferences.llm.keys` or `preferences.llm_keys` in the named profile table, or `api_key` in the named TTS table, including after the final zero-count scan. Serving-slot isolation alone is insufficient. Both guarantees must be established before cleanup is declared complete or the gate is opened. This runbook does not invent that proof or approve an isolation solution. Do not start production cutover while it is unresolved; if the gate has been closed, it stays closed.
+**Decision:** use a brief in-place maintenance window. This runbook intentionally accepts a bounded residual risk appropriate to a one-owner hobby project with no real users. It does not attempt formal proof of every historical or ambiguous write.
 
 Retired fields:
 
-- `preferences.llm.keys` in profile rows
-- `preferences.llm_keys` in profile rows
-- `api_key` in TTS settings rows
+- `preferences.llm.keys` in profile rows;
+- `preferences.llm_keys` in profile rows;
+- `api_key` in TTS settings rows.
 
-The cleanup does **not** copy plaintext into the encrypted store, rewrite whole rows, overwrite `encrypted_api_key` or `revocation_generation`, delete tombstones, update timestamps, or bump `preferences_version`. Users must re-enter keys after cutover; recommend rotation because previously exposed keys can remain in old backups, client caches, or logs.
+The cleanup never copies plaintext into ciphertext storage, rewrites whole rows, deletes revocation tombstones, changes timestamps, or bumps `preferences_version`.
 
-## Safety invariants
+## Preconditions
 
-- The script defaults to dry-run. Data is changed only with explicit `--apply`.
-- `--region`, `--profiles-table`, and `--tts-table` are required. There are no deployed-name defaults.
-- Production runs require an explicit 12-digit `--expected-account`. The script resolves one credential snapshot, checks it with STS, and uses that same snapshot for DynamoDB; a mismatch stops before any scan. Expired credentials fail the run rather than silently switching identities.
-- Use `bun --no-env-file` so Bun cannot silently load workspace `.env` credentials. Production cleanup sets `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` before credential resolution, for the lifetime of its process, so SDK-created nested clients as well as the final STS and DynamoDB clients ignore endpoint overrides from SDK environment/shared configuration.
-- This setting cannot control endpoints used by an external `credential_process`, arbitrary custom credential provider, or proxy. Treat these as trusted operator infrastructure and verify their configuration separately; do not assume the final account check makes an untrusted credential chain safe.
-- The script paginates a strongly consistent `Scan` of only the two named tables.
-- Writes are targeted conditional `REMOVE` updates for a retired field that is still present. There are no `PutItem`/whole-row writes and no non-secret attribute updates.
-- Normal output is one JSON line containing counts and categories only. Do not paste row values, user IDs, keys, ciphertext, access keys, or AWS session material into the ticket or chat.
-- Before merge, run the full-table round trip only against fresh uniquely named DynamoDB Local fixture tables. Never scan or clean shared AWS tables before deployment, even in dry-run mode.
-- Run production cleanup only after the separately reviewed design and deployment controls are approved and separately authorized, through the serialized deployment flow behind the closed mutation gate, and after the strict secret-free backend is live and that design's settlement or storage-isolation conditions are satisfied.
-- The gate must actually reject new LLM/TTS credential saves and removals (including TTS settings writes and legacy profile writes carrying plaintext credentials, or all profile writes) without a successful response or new KMS/storage dispatch across every serving route/version. Also block alternate, background and direct old-writer paths. Previously dispatched old writes may still complete while the gate is closed.
-- A proposed gate is to switch the existing API Gateway `ANY /api/{proxy+}` integration to a maintenance `503` that blocks **all** API requests, including reads, without adding a resource. Verify effective stages/direct URLs and block direct Lambda, alternate and background writer bypasses. This control is not implemented or verified by this runbook; if it cannot be enforced for all paths, stop.
-- A stopped Lambda, elapsed timeout, successful read/scan or lack of traffic is not proof that an ambiguous DynamoDB write has settled. Keep the gate closed and do not perform cutover or claim the revocation guarantee until the separately reviewed design's complete conditions are met.
-- `.github/workflows/deploy.yml` automatically runs `cdk deploy --all` on a push to `main` and permits `workflow_dispatch`; it does not currently enforce this gate. Do not merge/push a backend update to `main`, dispatch that workflow or use another backend update path while cutover is blocked or before gate closure is verified. This docs revision changes no workflow.
+- PR #106 has passed fresh review and CI at its final head.
+- The DynamoDB Local cleanup fixture passes before merge.
+- The operator knows the intended AWS account, region, Lambda function name, and table names.
+- No other deployment is running or queued.
+- Known browser sessions, test agents, and automations that could write are stopped.
+- The owner accepts brief downtime and the residual risk documented in the [cutover decision](../2026-11-29-hpa1323-cutover-feasibility.md).
 
-## Pre-merge DynamoDB Local fixture verification
+If Vela has acquired real users, additional operators, intentional direct table writers, or asynchronous Lambda sources, stop and redesign the cutover.
 
-The fixture runner is deliberately narrow: it requires an explicit loopback HTTP endpoint, generates its own unique fixture table names, supplies dummy credentials to the cleanup child process, does not read deployed table names or a cloud endpoint from the environment, and deletes only the fixture tables it created.
+## Pre-merge local cleanup verification
 
 From the repository root:
 
 ```bash
-# Start DynamoDB Local. This is a local container mutation; perform it only when approved.
 docker compose -f packages/cdk/docker-compose.yml up -d dynamodb
 
-# The runner creates, seeds, verifies, and deletes its own unique local tables.
 bun apps/vela-api/scripts/remove-legacy-api-keys.local-fixture.ts \
   --region us-east-1 \
   --endpoint http://127.0.0.1:8000
 ```
 
-Expected result: the runner exits zero and prints JSON with `result: "ok"`. Its first dry-run finds the seeded legacy rows without changing them, the apply phase reports the seeded removals, the second dry-run reports zero rows with legacy fields, and `remainingLegacyRows` is zero for both tables. The output contains counts/categories only.
+Expected result: exit zero; the first dry-run finds seeded legacy fields, apply removes them, the second dry-run reports zero remaining legacy rows, and unrelated data/ciphertext/version values remain unchanged.
 
-The runner itself invokes the cleanup script with explicit generated table names, the loopback endpoint, and dummy credentials. A manual equivalent for already-created local fixture tables is:
+Never point the local fixture runner at `vela-profiles`, `vela-tts-settings`, or a cloud endpoint.
+
+## 1. Record identity and current concurrency
+
+Set the intended values without placing AWS credentials in the command line:
 
 ```bash
-AWS_ACCESS_KEY_ID=fixture AWS_SECRET_ACCESS_KEY=fixture \
-  bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
-  --region us-east-1 \
-  --profiles-table "$LOCAL_PROFILES_TABLE" \
-  --tts-table "$LOCAL_TTS_TABLE" \
-  --endpoint http://127.0.0.1:8000
+export AWS_REGION="us-east-1"
+export EXPECTED_AWS_ACCOUNT="123456789012"
+export API_FUNCTION_NAME="vela-api"
+export PROFILES_TABLE_NAME="vela-profiles"
+export TTS_SETTINGS_TABLE_NAME="vela-tts-settings"
 
-# Only after inspecting the dry-run counts:
-AWS_ACCESS_KEY_ID=fixture AWS_SECRET_ACCESS_KEY=fixture \
-  bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
-  --region us-east-1 \
-  --profiles-table "$LOCAL_PROFILES_TABLE" \
-  --tts-table "$LOCAL_TTS_TABLE" \
-  --endpoint http://127.0.0.1:8000 \
-  --apply
+aws sts get-caller-identity --region "$AWS_REGION"
+aws lambda get-function-concurrency \
+  --function-name "$API_FUNCTION_NAME" \
+  --region "$AWS_REGION"
 ```
 
-Use only fresh fixture names for manual local tables. Do not use `vela-profiles`, `vela-tts-settings`, or any deployed table name for the fixture round trip.
+Record whether reserved concurrency was absent or set to a specific positive value. You will restore exactly that state later.
 
-## Before the first backend update and eventual cleanup
+Confirm there is no active or pending deployment that could replace the code while the maintenance window is being prepared.
 
-The following steps are future prerequisites and actions, **not an authorization to deploy or clean up**. Step 0 is unresolved. If a gate is not yet closed, do not begin a backend update; once closed, leave it closed until the separately reviewed design permits opening.
+## 2. Stop new Lambda invocations
 
-0. Obtain the separately reviewed, complete settlement or storage-isolation design. It must cover every old dispatched attempt and explain its evidence/completeness or isolation guarantee for serving slots **and separately for both named cleanup targets**, preventing restoration of all three retired plaintext fields even after the final scan. No such design exists in this runbook. If it is unavailable, stop; the gate stays closed once established.
-1. Close and verify an enforced, fail-closed mutation traffic gate **before the first production backend update**, including one triggered by a `main` push, `workflow_dispatch` or another deployment path. Reject new LLM/TTS saves, removals, TTS settings writes and legacy credential-bearing profile writes across old/new routes and versions; block direct/background writers and retry sources too. A checklist or frontend disablement alone is not a gate. Confirm no fenced mutation is acknowledged as successful while the gate is closed. The future reviewed deployment control must fail closed if verification is unavailable and preserve the closed gate through queued runs, stack updates, failures, cancellation, rollback and retries; no update or rollback may replace or reopen it.
-2. Only after steps 0–1 and separate authorization, retire all old plaintext and unfenced ciphertext writers, including their alternate versions and retry sources. Deploy the strict fenced backend behind the gate through the safe serialized deployment flow. Confirm through a controlled read-only check or independently validated deployment evidence that it serves secret-free profile/settings responses and ignores legacy plaintext for generation; old key-bearing clients have no unfenced fallback. Do not open a mutation-capable bypass for verification; if the strict boundary cannot be confirmed safely, keep the gate closed.
-3. Satisfy the separately reviewed design's complete settlement or storage-isolation conditions before proceeding. The configured 60-second Lambda timeout, a delay, a clean GET/scan or stopping ingress alone is **not** proof. If its conditions are unmet or cannot be verified, leave the gate closed and stop; no successful fenced save/delete or cleanup cutover is allowed.
-4. With the gate still closed, confirm the intended 12-digit AWS account, region, and exact table names using deployment outputs or the normal operator inventory. Set `EXPECTED_AWS_ACCOUNT` to that account. Record only non-secret resource names internally; do not paste row data.
-5. Run the dry-run from the repository root with the operator's normal AWS credential chain. Do not place credential values in the command line:
+AWS documents reserved concurrency `0` as the mechanism to intentionally throttle all invocations for a function. Apply and verify it:
 
-   ```bash
-   bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
-     --region "$AWS_REGION" \
-     --profiles-table "$PROFILES_TABLE" \
-     --tts-table "$TTS_TABLE" \
-     --expected-account "$EXPECTED_AWS_ACCOUNT"
-   ```
+```bash
+aws lambda put-function-concurrency \
+  --function-name "$API_FUNCTION_NAME" \
+  --reserved-concurrent-executions 0 \
+  --region "$AWS_REGION"
 
-6. Inspect the single JSON summary. It should contain only counts/categories. If it reports zero rows with legacy fields, skip apply and record the zero-remaining result.
-7. Obtain the required operator approval for mutation, then run apply explicitly:
+aws lambda get-function-concurrency \
+  --function-name "$API_FUNCTION_NAME" \
+  --region "$AWS_REGION"
+```
 
-   ```bash
-   bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
-     --region "$AWS_REGION" \
-     --profiles-table "$PROFILES_TABLE" \
-     --tts-table "$TTS_TABLE" \
-     --expected-account "$EXPECTED_AWS_ACCOUNT" \
-     --apply
-   ```
+The verification must show `ReservedConcurrentExecutions: 0`.
 
-8. Run the dry-run command again against the same tables. Declare cleanup complete only when both tables report zero rows with legacy fields and zero retired-field counts **and** the reviewed design separately proves no old write can reintroduce retired fields on either cleanup target after the scan.
-9. Only after both the serving-slot and cleanup-target guarantees and zero-remaining-fields check are complete, open the gate if the separately reviewed design permits and verify the new client with re-entered test credentials. Non-secret model/thinking/voice preferences, TTS ciphertext, `preferences_version`, timestamps, history, dictionaries, cached audio, S3 objects and revocation tombstones must remain intact.
-10. Record only safe counts, the deployment label, region, and completion status on the PR/ticket. Do not record table row values or key material.
+Stop known clients, then wait 120 seconds:
 
-## Interruption and rerun behavior
+```bash
+sleep 120
+```
 
-The apply mode is idempotent. If the process is interrupted or a conditional write loses a race because another writer already removed a field, rerun the dry-run to establish the current counts, then rerun apply if legacy rows remain. `alreadyAbsent` counts mean a field observed in the scan was already absent when its conditional removal reached DynamoDB; they are not plaintext restoration.
+This is twice the configured 60-second Lambda timeout. It is a practical drain margin, not formal settlement proof; that residual risk is explicitly accepted for this release.
 
-A nonzero exit means the round trip is not verified. Fix the access, endpoint, table-name, or service problem and rerun the dry-run first. Do not compensate with handwritten whole-row updates, direct plaintext copies, timestamp edits, or preference-version edits.
+Official reference: <https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html>
 
-## Rollback boundary
+## 3. Merge and deploy the strict implementation
 
-After cleanup, do not restore a plaintext-reading/writing or unfenced backend. Retain the KMS key, ciphertext and revocation tombstones, keep the strict secret boundary, and fix forward or temporarily disable affected credential-dependent features. Preserve a closed gate through every failed deployment and rollback; before any later rollback could expose an unfenced writer, close and verify the gate first and quiesce previously admitted fenced mutations. Do not reopen until the separately reviewed design's conditions are re-established. Historical backups retain their normal retention and are not modified by this cleanup.
+Merge PR #106 into `main` while reserved concurrency remains `0`. Allow the existing serialized deployment workflow to deploy the full stack.
+
+During deployment:
+
+- do not restore concurrency;
+- do not dispatch an older SHA;
+- do not start a second deployment;
+- if deployment fails or is cancelled, keep concurrency at `0` and fix forward.
+
+After deployment, verify:
+
+- the deployed Lambda is the HPA-1323 strict implementation;
+- reserved concurrency is still `0`;
+- `vela-llm-credentials` exists;
+- the Lambda has `LLM_CREDENTIALS_TABLE_NAME` and `CREDENTIALS_KMS_KEY_ARN`;
+- the KMS key and expected role permissions exist;
+- profile and inference schemas reject retired key fields;
+- no plaintext fallback environment variables were restored.
+
+Do not run cleanup until the strict backend is deployed successfully.
+
+## 4. Dry-run the production cleanup
+
+Use the operator's normal credential chain with `bun --no-env-file`:
+
+```bash
+bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
+  --region "$AWS_REGION" \
+  --profiles-table "$PROFILES_TABLE_NAME" \
+  --tts-table "$TTS_SETTINGS_TABLE_NAME" \
+  --expected-account "$EXPECTED_AWS_ACCOUNT"
+```
+
+Inspect the single JSON summary. It must contain counts/categories only. Never copy raw rows, user IDs, keys, ciphertext, AWS credentials, or tokens into the PR or ticket.
+
+If both tables already report zero retired fields, skip apply and continue to restoration and smoke testing.
+
+## 5. Apply and verify cleanup
+
+After inspecting the dry-run:
+
+```bash
+bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
+  --region "$AWS_REGION" \
+  --profiles-table "$PROFILES_TABLE_NAME" \
+  --tts-table "$TTS_SETTINGS_TABLE_NAME" \
+  --expected-account "$EXPECTED_AWS_ACCOUNT" \
+  --apply
+
+bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
+  --region "$AWS_REGION" \
+  --profiles-table "$PROFILES_TABLE_NAME" \
+  --tts-table "$TTS_SETTINGS_TABLE_NAME" \
+  --expected-account "$EXPECTED_AWS_ACCOUNT"
+```
+
+The final dry-run must report zero active legacy fields. Because the script is idempotent, interruption is handled by rerunning dry-run and then apply only if counts remain.
+
+Historical backups and caches are not purged by this operation. Rotate previously stored provider keys.
+
+## 6. Restore service
+
+Restore exactly the prior concurrency state.
+
+If the function previously had no reserved-concurrency configuration:
+
+```bash
+aws lambda delete-function-concurrency \
+  --function-name "$API_FUNCTION_NAME" \
+  --region "$AWS_REGION"
+```
+
+If it previously had a positive value:
+
+```bash
+aws lambda put-function-concurrency \
+  --function-name "$API_FUNCTION_NAME" \
+  --reserved-concurrent-executions "$PREVIOUS_RESERVED_CONCURRENCY" \
+  --region "$AWS_REGION"
+```
+
+Verify the result with `get-function-concurrency`.
+
+Rotate the old provider keys in their provider consoles, then sign in with the dedicated owner/test account and save the replacement LLM and TTS keys through Settings.
+
+## 7. MCP deployed acceptance
+
+On one web platform:
+
+- save an LLM key and complete real Chat or dictionary analysis;
+- save a distinct TTS key and generate/play uncached audio;
+- reload and verify configured metadata with empty key inputs;
+- remove each credential independently and verify the other purpose remains unaffected;
+- verify normal requests/responses never expose a saved key;
+- inspect Settings and model-picker screenshots at desktop and narrow widths for saved, missing, replace, remove, loading, and error states.
+
+No mockup is attached, so use screenshot visual checks against the existing UI. No native-device or human acceptance gate is required.
+
+Do not capture secrets, JWTs, ciphertext, request bodies, HAR, traces, video, or screenshots while a real key is visible.
+
+## Failure and rollback
+
+- If the strict deployment fails: keep concurrency at `0` and fix forward.
+- If cleanup fails: keep concurrency at `0`, rerun dry-run, diagnose, and fix forward.
+- If deployed smoke fails after service restoration: remove the new keys if needed, set concurrency back to `0`, and fix forward.
+- Never restore a plaintext-reading or plaintext-writing backend after cleanup.
+- Retain the KMS key, ciphertext records, and revocation tombstones.
+
+## Completion record
+
+Record only:
+
+- final deployed commit SHA;
+- AWS account alias/number and region without credentials;
+- cleanup count summaries;
+- final concurrency state;
+- CI and MCP pass/fail status;
+- links to safe screenshots or reports.

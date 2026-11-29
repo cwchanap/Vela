@@ -1,114 +1,32 @@
-# HPA-1323 — Server-side BYOK Credentials Implementation Plan
+# HPA-1323 — remaining delivery plan
 
-> Use the existing executing-plans workflow. Track checkboxes; keep all work in PR #106.
+**PR:** [#106](https://github.com/cwchanap/Vela/pull/106)  
+**Spec:** [secure server-side BYOK credentials](../specs/2026-11-24-hpa1323-server-byok-credentials-design.md)  
+**Decision:** [maintenance-window cutover](../2026-11-29-hpa1323-cutover-feasibility.md)
 
-**Goal:** Store users' LLM and TTS API keys as server-side ciphertext, with no saved-key readback. **Spec:** [Design](../specs/2026-11-24-hpa1323-server-byok-credentials-design.md) · [Linear](https://linear.app/cwchanap/issue/HPA-1323) · [Review 1](https://github.com/cwchanap/Vela/pull/106#pullrequestreview-6067727709) · [Review 2](https://github.com/cwchanap/Vela/pull/106#pullrequestreview-6068231886)
-
-**Base:** `0fe3a4e0b9a8c404b5673490f88fcbfccadc5372`. Revised after review pass 2 and the user-approved Task 8 revocation fence. Partial implementation exists on this branch; Task 8, live acceptance and release gates remain pending. This revision changes docs only.
+The implementation is already present on the single HPA-1323 PR. This plan covers the remaining review, verification, merge, cutover, and deployed acceptance work. It supersedes the earlier seven-stage implementation checklist.
 
 ## Constraints
 
-- One PR. Direct KMS, one key per environment; one LLM table keyed user/provider and one independent TTS ciphertext in the existing settings row. One per-slot revocation generation fences key saves against committed removals; no general version protocol, new resource/service, envelope, plaintext cache, shared paid fallback, dual writes or unfenced compatibility layer.
-- Keep existing provider adapters, model/thinking/voice settings, preference CAS, SSE, history and cached audio. Recheck HPA-824 / PR #103; preserve non-secret reconciliation.
-- Keep compiling commits: Task 1 additive, Task 2 complete TTS vertical path, Tasks 3–4 one coordinated breaking-contract commit; if their contract changes and Task 8 are implemented together, coordinate them in one green commit. No partial app deployment.
-- Production cutover is blocked until a separately reviewed, complete settlement or storage-isolation design accounts for every old dispatched write, including lost acknowledgements. No such proof is established here. Close and verify the fail-closed gate before the first backend update and keep it closed until the reviewed design's conditions are met. A 60-second Lambda timeout is not proof.
-- During implementation only, allow additive DatabaseStack-only provisioning before merge for live tests. No pre-merge running app/API deployment or shared-table cleanup. Full-table cleanup verification runs on DynamoDB Local only; live suite uses a dedicated test account against existing AWS resources.
-- Actual authenticated web/Hono/KMS/DynamoDB/provider E2E and MCP inspection of screenshots/results on one web platform. No mockup attached; compare visual parity if added. No native or human acceptance gate, new art/SFX or provider/model expansion.
+- Keep one PR for the ticket.
+- Preserve direct KMS encryption, separate LLM/TTS storage, metadata-only reads, explicit replace/remove, server-side resolution, and targeted cleanup.
+- Do not restore raw keys to profile or inference contracts.
+- No GSI type guards, replacement tables, AWS Support clarification, special live AWS runner, or zero-downtime migration.
+- No backward-compatibility layer for old key-bearing clients.
+- No native acceptance, new art/SFX, provider expansion, billing system, or broad profile rewrite.
+- Fix forward after cleanup; never roll back to plaintext credential handling.
 
-## Task 1 — Add status contracts and AWS infrastructure
+## Task 1 — final whole-branch review
 
-**Files:** `packages/common/src/contracts/llm.ts`, `contracts/tts.ts`, `keys.ts`, `index.ts`; `packages/cdk/lib/database-stack.ts`, `api-stack.ts` and stack tests; `apps/vela-api/package.json`, `src/env.ts`, `src/types.ts`, env examples and `bun.lock`; `apps/vela-mobile/src/services/mobile-tts.ts`, `mobile-tts.test.ts` (shared error-code mapping only).
+- [ ] Review the full diff from `main` to the current PR head, not only the latest commits.
+- [ ] Resolve valid Critical/Important findings in this PR.
+- [ ] Confirm the PR title/body describe an implementation, not a two-document draft.
+- [ ] Confirm the live BYOK runner remains disabled and is not included in ordinary test discovery.
+- [ ] Confirm no raw saved key can appear in profile/settings/status responses, ordinary inference requests, logs, screenshots, traces, or committed fixtures.
 
-- [ ] Recheck main/ticket/related PR and shared-contract consumers (web/mobile/extension); rebase same branch as needed. Run `bun install --frozen-lockfile`.
-- [ ] Add `LlmCredentialStatus`, `LlmCredentialMutationResult`, `llmKeys.credentials(userId)` to existing shared key factory/barrel and `tts_credential_service_unavailable`. In the same commit as the new TTS error code, extend mobile's exhaustive `STABLE_ERROR_CODE_MAP: Record<TtsApiErrorCode, MobileTtsErrorCode>` with `tts_credential_service_unavailable: 'service_unavailable'` and its `it.each` mapping case. Keep the existing `LlmPreferences.keys` and Env/request fields until their last consumers change.
-- [ ] Add tests for new on-demand `vela-llm-credentials` table with `user_id`/`provider`, backup/removal conventions, one retained symmetric key, narrow table/Encrypt/Decrypt role permissions, and Lambda config `LLM_CREDENTIALS_TABLE_NAME` / `CREDENTIALS_KMS_KEY_ARN`. Update existing table count from ten to eleven without weakening other checks. Add and assert explicit non-secret DatabaseStack outputs `CredentialsKmsKeyArn` and `DynamoDBLlmCredentialsTableName` in `database-stack.test.ts`. Preserve existing resource IDs/exports.
-- [ ] Implement additive resources in existing stacks; add `@aws-sdk/client-kms` matching existing SDK dependency convention. Keep existing externalized AWS SDK Lambda build. No browser KMS privileges or key config. Run common build/tests, API compile/tests, web build/tests, Lambda build, CDK unit tests, root `bun run typecheck` and `bun --cwd=apps/vela-mobile run test:unit`; commit green. No native-device acceptance is needed.
+## Task 2 — fresh pre-merge verification
 
-### Pre-merge resource bootstrap (implementation only)
-
-Vela has one deployed environment with fixed table names; local live E2E uses the deployed resources under a dedicated test Cognito account. Provision **only DatabaseStack** during implementation. Use the authorized deploy identity, explicit intended account/region, and deployment configuration (including existing DSQL protection settings). Build the Lambda asset and use a real built SPA directory (or an explicit existing local synth-only asset directory); `app.ts` constructs AuthStack and StaticWebStack even for a database-only selection. `AuthStack` requires `GOOGLE_OAUTH_CLIENT_ID` or `ALLOW_LOCAL_OAUTH_PLACEHOLDERS=true`. The placeholder is safe only because these commands select DatabaseStack exclusively and do not deploy AuthStack. From the repository root, build Lambda first with `bun --cwd=packages/cdk run lambda:build`; from `packages/cdk` run:
-
-```bash
-# Set SPA_DIST_PATH to an existing absolute SPA/synth asset directory.
-ALLOW_LOCAL_OAUTH_PLACEHOLDERS=true CDK_SPA_DIST_PATH="$SPA_DIST_PATH" bunx aws-cdk diff DatabaseStack --exclusively
-# Proceed only after inspecting the additive-only diff and serializing with main deploys.
-ALLOW_LOCAL_OAUTH_PLACEHOLDERS=true CDK_SPA_DIST_PATH="$SPA_DIST_PATH" bunx aws-cdk deploy DatabaseStack --exclusively
-```
-
-Proceed only if the diff adds the new LLM table, retained KMS key and expected additive outputs/policies, with no modification, replacement or deletion of existing resources/exports. Never use the placeholder for an AuthStack or full-app deployment. Add explicit non-secret `CfnOutput`s named `CredentialsKmsKeyArn` and `DynamoDBLlmCredentialsTableName` to DatabaseStack and assert them in `database-stack.test.ts`. Read the values from the deployed stack outputs (e.g. `aws cloudformation describe-stacks --stack-name DatabaseStack --region "$AWS_REGION" --query 'Stacks[0].Outputs'`); map them to `CREDENTIALS_KMS_KEY_ARN` and `LLM_CREDENTIALS_TABLE_NAME` for the local runner. The Lambda IAM grants/runtime changes go live only in the normal main deployment. These resources are permanent, not disposable test resources. Missing permissions, unexpected diff or unavailable resources block live acceptance. No provisioning is performed during the docs-only revision.
-
-- [ ] Record completed stack deployment, target region and new resource identifiers; verify no running app/auth/storage code changed. Runner needs authorized AWS access; do not relax production JWT trust. This stage is not part of the current documentation change.
-
-## Task 2 — Implement credential management and complete TTS vertical path
-
-**Files:** new `apps/vela-api/src/credentials.ts`, `src/routes/credentials.ts`, `src/utils/sanitize-error.ts`; modify `src/dynamodb.ts`, `src/index.ts`, `src/routes/tts.ts`; `test/credentials.test.ts`, `test/routes/credentials.test.ts`, `test/dynamodb.test.ts`, `test/routes/tts.test.ts`.
-
-- [ ] Add focused failing tests for trimmed 1–4,096 UTF-8 bytes, exact `{ app: 'vela', userId, purpose, provider }` context passed to both KMS commands, failed Encrypt leaving old credential intact, metadata zero decrypt, two-subject ownership and signed-out denial. Implement `encryptApiKey`, `decryptApiKey`, `resolveLlmApiKey`; lazy KMS config, fail safely if missing ARN. Use `TABLE_NAMES.LLM_CREDENTIALS` with CDK-matching default; export overrides before Hono imports.
-- [ ] Add strongly consistent LLM Query/Get and scoped conditional put/fenced removal; binary ciphertext, timestamps and generations per Task 8. Mount authenticated `GET /api/credentials/llm`, `PUT /api/credentials/llm/:provider`, `DELETE /api/credentials/llm/:provider` with spec's metadata-only responses. No caller identity override; validate the precondition before encrypting. Each committed removal advances the counter, even on retries. Two-subject route tests show B cannot list/change/remove A's credentials. Reject invalid inputs with fixed safe errors; 503 for storage/KMS failure.
-- [ ] Extract existing TTS allowlisted `sanitizeError` and `extractErrorName` into shared utility, add KMS names; preserve TTS categories/timeout behavior and sanitize changed credential repository catches too, including existing raw DynamoDB error path. Test synthetic secret-bearing error name/message redaction. No general logging rewrite.
-- [ ] TTS replacement conditionally performs one provider/ciphertext/model/voice update, removing `api_key`. GET status from ciphertext; `DELETE /api/tts/settings/key` advances the generation and removes key material, creating an internal fence-only row if absent (Task 8 supersedes the former no-placeholder rule). Adapt `putRetainingKey` to condition `#provider = :provider AND attribute_exists(encrypted_api_key)`, no ciphertext equality or legacy-provider clause. An unambiguous missing/mismatched provider after initial read returns 409; same-provider rotation retains new ciphertext without conflict. Blank key preserves current same-provider key, provider switch needs replacement. KMS failure leaves old row intact.
-- [ ] Switch TTS generation in this same task to resolve from the same row; decrypt only for an uncached upstream call, keep `/tts/audio/:vocabularyId` independent of decryption. Test metadata/cache zero decrypt, removal/mismatch race, same-provider rotation, independence and cached audio after removal. No new upstream requests that read after removal. Keep existing provider/cache behavior.
-- [ ] Run `bun --cwd=apps/vela-api test test/credentials.test.ts test/routes/credentials.test.ts test/dynamodb.test.ts test/routes/tts.test.ts`, API compile/full tests and web/common build and tests. Commit only when green; no app/API deploy.
-
-## Tasks 3–4 — Coordinated backend + frontend cutover (one green commit)
-
-### Task 3 — LLM consumers and profile boundary
-
-**Files:** API `src/routes/llm-chat.ts`, `src/routes/my-dictionaries.ts`, `src/validation.ts`, `src/profile-preferences.ts`, `src/routes/profiles.ts`, `src/env.ts`, `src/types.ts`; CDK `api-stack.ts`; existing route/profile/validation/env tests.
-
-- [ ] Remove client `apiKey` fields; in both public server inference schemas replace `apiKey` with rejection-only `apiKey: z.never({ error: 'API keys must be configured in Settings' }).optional()`. Do not make the surrounding schemas strict or echo untrusted field names/provider input in validation errors. Resolve the verified `c.get('userId')` with normalized provider before upstream/SSE. In dictionary analysis keep email-first `dictionaryUserId` for dictionary ownership only; assert resolver receives `test-user-id`, not `test@example.com`. Two-subject route tests show generation uses current authenticated subject. Missing key 400 `llm_not_configured` with no upstream call; KMS/storage 503; preserve adapter/effort/SSE behavior. Reuse shared sanitizer; eliminate raw analysis catches.
-- [ ] Delete fallback, `/capabilities`, obsolete Env/buildEnv, unused `ELEVENLABS_API_KEY` Lambda env entry and related examples/config references. Keep unrelated Google OAuth configuration. Test missing-key behavior, not removed fallback env fields.
-- [ ] Remove keys from `LlmPreferencesSchema`, make `.strict()`, add write-only `llm_keys: z.never().optional()` to `PreferencesSchema` only. Reuse existing lenient LLM read schema for `preserveStoredLlm`; delete `hasUnrecognizedLlmKey` and key-only tests. Add fixed `400 { error: 'Invalid profile update' }` via `zValidator` failure callback on PUT; stop logging raw `parsedPreferences.error` and sanitize affected profile GET/PUT exceptions and malformed-preference logs. Keep successful sanitization marker, CAS and read/write fence for non-secret preferences.
-- [ ] Test secret-free profile GET/PUT (legacy synthetic sentinels, malformed stored data, successful commit with failed sanitizer), rejection before stripping, no resurrection on unrelated save. Safe incomplete PUT projection omits malformed preferences/read marker, never raw record or false failure. Assert retired secret-bearing payloads (including sentinel in an unknown strict-schema property name) produce fixed 400 without echoing input or logging raw ZodError, including both inference schemas. Keep safe fixed error messages/logs and non-secret CAS tests. The incomplete PUT projection needs the explicit recovery below, not just the existing marker guard.
-
-### Task 4 — User-scoped Settings and model metadata
-
-**Files:** existing `apps/vela/src/services/llm/index.ts`, `services/ttsService.ts`, `services/authService.ts` (+ tests), `utils/httpClient.ts` (+ tests), `composables/queries/useLlmCapabilitiesQuery.ts` and `useServerKeyProviders` (rename/repoint, including tests), `useTTSQueries.ts`, `stores/llmSettings.ts`, `stores/auth.ts`, `utils/llmModelOptions.ts`, `pages/chat/AIChatPage.vue`, `pages/chat/components/ChatModelPicker.vue`, Dictionary page, `pages/settings/SettingsPage.vue` and existing provider/TTS sections. Shared `contracts/llm.ts`.
-
-- [ ] Reuse existing LLM service/query/helper: status/save/remove on new endpoints, shared `llmKeys.credentials(userId)`, derive expected user from query key and use `httpJsonAuth` with expected user; writes also pass captured session generation for Task 8's dispatch guard. Signed-out disabled, invalidate initiating user. Expose pending/error/ready + refetch from the existing renamed query. `buildLlmModelOptions(configuredProviders)` has no raw-key parameter or server-key suffix; keep saved selection visible. Pass status to AIChatPage and ChatModelPicker as well as Settings/Dictionary. While pending/error, disable/send-block with checking/retry guidance (before persistence and before upstream); no false missing-key warning. Only confirmed status can show no-key; distinguish retired model when provider is configured.
-- [ ] Remove `LlmPreferences.keys`, `LlmSelection.apiKey` and raw-key cloning/saves/inference payloads in the same commit as Task 3 and final consumers. Retain non-secret preference reconciliation, separate thinking saves, no new profile-preference store/version mechanism. Check shared contract consumers and affected sibling builds.
-- [ ] In `authService.ts` detect omitted `preferences` on successful PUT before `normalizeProfileRecord` can default it to `{}`; carry explicit `preferencesOmitted` (or equivalent discriminant) to `auth.ts`. Preserve current non-secret preferences for display, acknowledge committed metadata/version with `preferences_read_contract: null`, skip new preference fingerprints and discard stale tracked preference fingerprint for that incomplete acknowledgment (no synthetic REMOVED_VALUE). Keep old/superseded version and session guards. Use existing post-PUT invalidation/refetch; accept authoritative same-version/same-timestamp GET and restore complete marker. Block further preference saves based on the display-only snapshot until it refreshes; failed GET leaves prior display, reload guidance and no unsafe save. Test omitted vs genuinely empty preferences, fresh equal-time GET, failure/retry, account change in `authService.test.ts` and `auth.test.ts`. Keep this targeted; no generic reconciliation rewrite.
-- [ ] Settings shows saved/missing/unknown, empty replacement, explicit remove/save, including remove during a pending/unknown save or missing status. Blank LLM replacement no request; TTS blank retains matching key. Capture validated slot generation synchronously on each explicit key-save click as in Task 8. Key both Settings sections by `${authStore.user?.id ?? 'signed-out'}:${authStore.sessionGeneration}`, without v-if hiding signed-out guidance. Reuse existing session-generation guard and captured user ID for pending callbacks/notifications; no custom disposal mechanism. Clear submitted draft only if unchanged and completion remains current. Preserve signed-out cards and test A→B→A/sign-out.
-- [ ] Use `httpJsonAuth` for TTS get/save/delete settings; writes pass the captured subject/session generation for Task 8's dispatch guard. Retain parse/cache behavior. Derive query request identity from `ttsKeys.settings(userId)`; pass the existing userId to `getTTSSettings` from generation/audio retrieval. Delete `useUpdateTTSSettingsMutation` and its mocks/exports; call save/delete directly in TtsSection and invalidate only initiating user's query. Avoid retained raw-key mutation variables. Delete duplicate `getAuthHeader()`; remaining raw audio fetches reuse shared `getAuthHeaders` with optional expected-user guard (same check as `httpJsonAuth`) so existing generation timeout and audio 404 behavior do not change. Test identity mismatches and unchanged cache/404 behavior. Removal retains provider/model/voice.
-- [ ] Adapt existing store, query, model-option and component tests (`llmSettings.account.test.ts`, `profileHydration.test.ts`, `auth.test.ts`, `useTTSQueries.test.ts`, renamed capability tests, `SettingsPage.test.ts`, `TtsSection.test.ts`, `AIChatPage.test.ts` and ChatModelPicker tests). Cover save/remove, Chat checking/error/retry vs confirmed-missing, missing/retired-model default, signed-out sections, A→B→A or sign-out while save pending, newer draft surviving older completion, initiating-user invalidation, independent thinking/voice edits. Replace removed mutation mocks with direct service and query-client spies.
-- [ ] Finish Tasks 3–4 together; run focused API chat/analysis/Lambda SSE/profile/validation/env/TTS tests, API compile/full tests, common build/tests, web unit/lint/build, root `bun run typecheck`, affected sibling compile/build and CDK assertions. Commit green, not partially removed shared types.
-
-## Task 5 — Bounded legacy cleanup (DynamoDB Local only before merge)
-
-**Files:** `apps/vela-api/scripts/remove-legacy-api-keys.ts`, `test/scripts/remove-legacy-api-keys.test.ts`, cutover runbook. Reuse `packages/cdk/docker-compose.yml`.
-
-- [ ] Script requires `--region`, `--profiles-table`, `--tts-table`; default dry-run, explicit `--apply`. Paginate Scan and conditionally REMOVE only `preferences.llm.keys`, `preferences.llm_keys`, TTS `api_key` when present. Preserve other data and new ciphertext; tolerate missing/malformed parent maps. No CAS/timestamp bump (strict writer rejects old fields and cannot restore them); no whole-row writes. Log counts/categories only.
-- [ ] Test dry-run no write, pagination, apply preserving non-secret fields/versions/new ciphertext and revocation generations/tombstones, second run zero changes, safe logs. Run `bun --cwd=apps/vela-api test test/scripts/remove-legacy-api-keys.test.ts`.
-- [ ] Start `docker compose -f packages/cdk/docker-compose.yml up -d dynamodb`. Create fresh uniquely named local fixture tables, seed representative legacy and clean rows, invoke script with explicit loopback `--endpoint` and dummy credentials. Fixture runner must assert local endpoint and fixture table names; never inherit a cloud endpoint or use deployed names. Run dry-run/apply/dry-run, verify zero remaining legacy fields and unchanged non-secret data/version/ciphertext; delete only created local tables. No pre-merge cloud full-table cleanup, even dry-run. Commit script/tests/runbook.
-
-```bash
-bun apps/vela-api/scripts/remove-legacy-api-keys.ts --region us-east-1 --profiles-table "$LOCAL_PROFILES_TABLE" --tts-table "$LOCAL_TTS_TABLE" --endpoint http://127.0.0.1:8000
-# Repeat with --apply, then without it against the same local fixture tables.
-```
-
-## Task 6 — Real integration and UI acceptance via MCP
-
-**Files:** existing `apps/vela/e2e/fixtures/syntheticAuth.ts`, `e2e/llm-settings.spec.ts`, `e2e/chat-sidebar.spec.ts`, real auth fixture as needed, `playwright.config.ts`, package script; new `playwright.byok.config.ts`, `e2e/byok-live.spec.ts`. Runner-only S3 SDK dev dependency if needed for test-created audio cleanup; no separate web KMS SDK/test.
-
-**Blocked:** the live runner currently refuses to run unconditionally. Its prior proposed preflight/cleanup below is not sufficient proof of safety. Do not enable or run it in Task 8; a separately reviewed, explicitly authorized implementation must resolve resource attestation, race-safe ownership/cleanup, pre-start gating and secret-containment blockers first. Tombstones are not test cleanup targets.
-
-- [ ] Update mocked Settings/chat fixtures to use credential metadata endpoints. Test UI save/replace/remove, error/draft/account switch, no raw ordinary request, independent same-provider keys and non-secret two-tab settings. Run `bun --cwd=apps/vela run test:e2e:mocked -- e2e/llm-settings.spec.ts e2e/chat-sidebar.spec.ts`.
-- [ ] Add opt-in `test:e2e:byok` → `playwright test --config playwright.byok.config.ts`; one Chromium worker, no retries/trace/video/HAR/automatic screenshot/request-body logging; exclude from ordinary/mocked discovery. Reuse actual auth/local web+Hono servers with existing test-client overrides; no HTTP interception or unrelated server reuse. Supply AWS config before imports.
-- [ ] Preflight Task 1 resource existence, intended AWS account/region and target resource names, dedicated disposable authenticated test account, and clean/test-owned credential slots/TTS row; fail rather than overwrite preexisting non-test state. Required existing auth env: `TEST_EMAIL`, `TEST_PASSWORD`, `VITE_COGNITO_USER_POOL_ID`, `VITE_COGNITO_TEST_CLIENT_ID`, `VITE_AWS_REGION`. Two distinct valid keys: `E2E_LLM_OPENAI_KEY`, `E2E_TTS_OPENAI_KEY`. Real AWS config: `AWS_REGION`, `LLM_CREDENTIALS_TABLE_NAME`, `CREDENTIALS_KMS_KEY_ARN`, `PROFILES_TABLE_NAME`, `TTS_SETTINGS_TABLE_NAME`, `TTS_AUDIO_BUCKET_NAME`, existing chat/dictionary config, authorized SDK chain. Missing variable names only; fail, not skip. Keys in runner env only, not frontend build or Playwright step args.
-
-| Step | Live assertion (one test account, shared AWS resources)                                                                                                                                                                                                                                                                                          |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1    | Save distinct same-provider keys through authenticated native Node fetch, assert only ciphertext in this user's credential records with safe Boolean checks. Configure synthetic second LLM slot.                                                                                                                                                |
-| 2    | Reload and see configured status/empty inputs; complete real chat, sentence-analysis SSE and uncached TTS generation/playback with a unique test vocabulary ID. Check ordinary network requests and responses contain no saved key without printing payloads.                                                                                    |
-| 3    | Replace LLM with invalid synthetic key; LLM fails with no fallback while TTS still works, restore LLM. Remove/replace TTS independently, confirm LLM works and TTS missing/invalid cannot generate new audio; cached audio/settings remain. Remove LLM, retain saved default as unavailable. Non-secret preferences cannot alter/resurrect keys. |
-| 4    | Signed-out access rejected. In finally remove only provably test-owned credentials and uniquely created chat/dictionary/audio artifacts using a separately reviewed race-safe procedure; retain fence tombstones. No shared-table scan, no cleanup script invocation or unrelated data deletion.                                                 |
-
-- [ ] Run `bun --cwd=apps/vela run test:e2e:byok`; record SHA, safe counts, environment label. Focused two-subject route tests and mocked client switching cover account isolation; exact KMS command context assertions cover binding (no second live account or redundant live wrong-context KMS test). Local cleanup has its own gate in Task 5. No missing-credential/resource/MCP waiver.
-- [ ] Inspect actual completed reports and screenshots through MCP (GitHub MCP CI or Browser MCP sanitized local report). Capture configured, missing, replacement/removal, error and model-picker states with synthetic/empty secret fields at desktop/narrow widths. Existing layout, no clipping/overflow, visual parity if mockup added. Store safe evidence under ignored `.artifacts/` or CI artifacts and link in same PR; never commit auth state, credentials or raw rows.
-
-## Task 7 — Final checks and release verification
-
-- [ ] Run affected final gates, plus sibling compile/build if shared contracts affect them:
+Run the affected gates at the final PR head and inspect the output:
 
 ```bash
 bun --cwd=packages/common run build
@@ -126,110 +44,86 @@ bun --cwd=packages/cdk run lint
 bun --cwd=packages/cdk run cdk:synth
 ```
 
-- [ ] Verify remaining `apiKey`/legacy references are only intentional rejection/cleanup fixtures, explicit submissions, internal adapters or history. Confirm KMS runtime import under existing externalized SDK Node 20 Lambda build; retain SSE regression. Inspect real CI and E2E evidence through MCP; address valid findings on same branch.
-- [ ] Before marking ready, verify exact KMS context, no saved-key response/normal request fields, independent purposes, two-subject backend isolation and account switch, TTS retention/rotation and cached audio, mobile error-map/typecheck, fixed validation redaction, omitted-preferences equal-timestamp recovery, Chat status and signed-out Settings regressions, non-secret CAS, actual DynamoDB Local cleanup round trip, real one-user AWS/provider E2E and visual evidence. Docs or mocks alone do not pass.
-
-### Before the first production backend update
-
-- [ ] **Blocked:** obtain a separately reviewed, complete settlement or storage-isolation design that establishes how every old dispatched write, including ambiguous/lost-ack attempts and legacy TTS writers, cannot affect the serving slots. Separately prove no old write can reintroduce `preferences.llm.keys` or `preferences.llm_keys` on the named profile table or `api_key` on the named TTS table, even after the final zero-count scan. Serving-slot isolation alone is insufficient; both guarantees are required before declaring cleanup complete or opening the gate. No such evidence source or completeness proof is available in this plan; no GET, elapsed time or 60-second Lambda timeout supplies it. Do not start production cutover while unresolved; if closed, the gate stays closed.
-- [ ] `.github/workflows/deploy.yml` automatically deploys `--all` on a push to `main` and permits `workflow_dispatch`; it currently does not enforce this gate. Do not merge/push a backend update to `main`, dispatch that workflow, or use another backend update path until the separately reviewed design is approved and the gate is closed and verified. A future reviewed deployment control must fail closed before the first backend update and preserve the gate across queued deployments, failures, cancellations, stack updates, rollback and retries. Neither deployment nor rollback may replace or reopen it. No workflow is changed by this docs-only revision.
-- [ ] **Deferred cutover control and tests:** implement and verify the reviewed fail-closed gate across old/new serving versions, direct/background writers and retry sources before the first backend update; keep it closed through cleanup and deployment failure/rollback. The existing API Gateway `ANY /api/{proxy+}` maintenance `503` is only a proposed option. Test the actual chosen deployment control, effective stage/direct URLs and bypasses offline; hold an already-dispatched old write and assert no fenced mutation succeeds while the gate is closed. Cover automatic `main` deployment, manual dispatch, queued runs, failure, cancellation and rollback. Any simulated opening depends on the future design's conditions, not proof invented here. These gate implementation and deployment-path tests are blocked cutover work, not prerequisites for local Task 8 completion.
-- [ ] Only after the design and safe controls are approved and separately authorized: with the gate closed, retire old writers, deploy/verify the strict backend and satisfy the reviewed settlement or isolation conditions. Follow the cleanup runbook with explicit target account/region/table names, no local endpoint override, `bun --no-env-file` and `--expected-account "$EXPECTED_AWS_ACCOUNT"`; dry-run → `--apply` → dry-run with zero remaining legacy fields. Keep the gate closed through cleanup and any failure/rollback; open only when the reviewed design permits. Record counts only. Retain KMS/ciphertext and tombstones; fix forward, never restore plaintext-writing or unfenced backend. Historical backup retention unchanged; recommend rotating old provider keys on re-entry.
-- [ ] After the authorized gate opening, smoke-test deployed Lambda save/status/decrypt/use using supported auth configuration (do not widen production JWT trust for fixture tokens), verify non-secret settings and cached audio. Record actual post-deploy evidence on PR #106 and HPA-1323. No production cleanup, AWS provisioning or acceptance is claimed by this docs-only revision.
-
-## Task 8 — Cross-client revocation fence
-
-**Status:** Revocation fence approved; local implementation and verification pending and may proceed without designing or implementing the deferred production gate. Production cutover remains blocked on the separately reviewed settlement/storage-isolation design and verified pre-update gate above. Local Task 8 completion requires the offline fence tests below, not implementation or tests of the actual production gate/deployment paths. This changes only the previous removal/save concurrency decision, not non-secret profile CAS. If contract work from Tasks 3–4 is combined with this work, ship the backend, common contracts and all affected clients in one coordinated compiling commit; do not deploy a mixed unfenced writer. The current docs revision does not implement this task.
-
-**File ownership:**
-
-- API storage/HTTP: `apps/vela-api/src/dynamodb.ts`, `src/routes/credentials.ts`, `src/routes/tts.ts`; adapt `test/dynamodb.test.ts`, `test/routes/credentials.test.ts`, `test/routes/tts.test.ts`, `test/routes/byok-isolation.test.ts` and its scenario. Add isolated `test/credential-sdk-retry.test.ts` for the real-SDK wire-dispatch test below. Preserve `src/credentials.ts` KMS context and sanitization.
-- Contracts/consumers: `packages/common/src/contracts/llm.ts`, `tts.ts`, their tests and barrel if needed; `apps/vela-mobile/src/services/mobile-tts.ts` / `mobile-tts.test.ts` for additive parse compatibility; check other shared consumers.
-- Web: `apps/vela/src/services/llm/index.ts`, `services/ttsService.ts`, `utils/httpClient.ts`, `utils/credentialOperations.ts`, `composables/queries/useLlmCredentialStatusQuery.ts`, `useTTSQueries.ts`, `pages/settings/components/LlmProvidersSection.vue`, `LlmProviderCard.vue`, `TtsSection.vue` and their existing tests; `SettingsPage.vue` / tests as needed for session guards. Update `apps/vela/e2e/llm-settings.spec.ts`, `e2e/chat-sidebar.spec.ts` and synthetic fixtures for the new wire format and browser race.
-- Infrastructure/cutover: `packages/cdk/lib/api-stack.ts` and `packages/cdk/test/api-stack.test.ts` remove/assert absence of LLM `DeleteItem`, retaining scoped LLM `GetItem`, `Query`, `UpdateItem` and KMS permissions; replace the runtime TTS `grantReadWriteData` with table-scoped `GetItem`/`UpdateItem` only. Future reviewed work must address `.github/workflows/deploy.yml`, other deployment paths and `docs/superpowers/runbooks/2026-11-24-hpa1323-legacy-api-key-cleanup.md` for the enforced gate; this docs revision changes no workflow. The current fence adds no AWS resource; a separately proposed isolation design needing one requires separate approval.
-
-**Wire and repository interfaces:**
-
-```ts
-type RevocationGeneration = number | null; // null means attribute absent only
-type LlmCredentialStatus = {
-  configuredProviders: LlmProvider[];
-  revocationGenerations: Record<LlmProvider, RevocationGeneration>;
-};
-type LlmKeyWrite = { apiKey: string; expectedGeneration: string | null };
-// GET /api/tts/settings extends existing selections/hasApiKey with:
-type TtsFenceMetadata = { revocationGeneration: RevocationGeneration };
-// POST /api/tts/settings with a nonblank apiKey also requires expectedGeneration.
-// Blank/omitted-key settings POST retains its existing conditional semantics.
-```
-
-- [ ] Implement the specification §4–6 exactly: validate `0..Number.MAX_SAFE_INTEGER` as an integer, preserving exact DynamoDB number validation; require an explicit `null` or canonical unsigned decimal string with exact safe-integer roundtrip in key-bearing requests before KMS. Reject numeric JSON values because decoding may round them. Metadata and storage remain `number | null`. Do not let missing, invalid, stored null or corruption become `null`. Return fixed safe `400` for malformed requests, `409` for stale condition, sanitized service failure for storage/overflow. No keys, ciphertext or untrusted values in output/logs.
-- [ ] On each same-row DELETE, strongly read the generation and atomically condition on that value/absence, `SET` it to next value and `REMOVE` ciphertext (plus TTS `api_key`). A bounded retry after an unambiguous conditional rejection must re-read; every committed attempt, including an explicit retry after an unknown outcome, advances and never decreases/returns to an earlier token. At overflow or corrupt stored value, fail without mutation. Use no `DeleteItem`, TTL, new resource or cross-item transaction. Preserve TTS selections and audio; a tombstone has no user-visible settings.
-- [ ] For LLM status, query all supported slots including tombstones with strong reads/pagination; supply `null` for providers whose generation attribute is absent. For TTS, use strong GET and distinguish an internal fence-only row from real settings. Both metadata GETs send `Cache-Control: private, no-store` and never decrypt. Reject corrupt stored generations safely.
-- [ ] Derive each LLM slot's presence and generation from the same item image and discard ciphertext in the repository. Read TTS audio/retention fields without decoding the fence so corrupt generation blocks status/DELETE without blocking safe cached audio or conditional blank-key retention.
-- [ ] Implement key-bearing save with one conditional `UpdateItem` after validation/KMS: match `attribute_not_exists(revocation_generation)` for `null`, equality otherwise. Save does not change the generation; an unambiguous mismatch is `409` and that attempt changes no row fields. For blank/omitted TTS key retain only the existing provider/ciphertext conditional, without replaying cached ciphertext; same-provider rotation remains valid, provider switch requires a key.
-- [ ] For conditional saves, fenced deletes and TTS metadata-only retention, configure `maxAttempts: 1` so an SDK call makes one wire attempt; disable application/client/intermediary transparent replay. A definitive conditional rejection may produce 409/no-write (or a bounded fresh-read DELETE retry); a timeout, lost acknowledgement or other ambiguous write is outcome unknown, never 409/no-write or `mutationOutcome: 'not_started'`. Do not automatically retry it. Read-only operations may retry. Explicit DELETE retries are fresh operations and increment on every commit.
-- [ ] For each **key-bearing** Settings Save (LLM replacement or TTS with nonblank key), synchronously capture the validated already-loaded generation for the initiating verified subject, session, exact provider/purpose and draft before any await; no fetch-then-bind or queued click. Missing/malformed/loading generation requires refresh and a **new** key-save click. On 409 keep draft, refresh metadata and do not auto-retry. Keep TTS playback/mobile parsing compatible with additive metadata. Blank/omitted-key TTS settings writes do not capture or require a generation and retain the existing provider/key-presence conditions; the subject/session dispatch guard below still applies.
-- [ ] For every LLM/TTS Save and Remove, pass the captured subject and session generation through authentication and recheck both against the acquired token/current session immediately before dispatch, with no intervening await. If either differs, do not send or replay; classify as no dispatch. Preserve completion guards separately, including A→B→A.
-- [ ] Enable explicit Remove for missing/unknown status and pending/unknown prior save; a confirmed DELETE fences that save. A failed/unknown DELETE is not confirmation; allow explicit retry and warn about delayed DELETE erasing a later save. Change the page-local operation guard to distinguish concurrent operation identities: a delayed save acknowledgement must not release a newer remove or clear a newer draft, regress metadata or notify the wrong session. Cancel/discard earlier GETs, require a post-commit refresh before using local cached metadata, and keep subject/provider/session guards including A→B→A. No GET, timer, reload or local lock proves an unknown earlier operation settled.
-- [ ] Preserve an unresolved save across rejected/undispatched removal and process its own later definitive result. Do not cancel another card's committed refresh while merely awaiting authentication; keep invalidated query data ineligible until a post-commit read. Use authoritative TTS data despite structural sharing, and report late acknowledgements superseded by later removal/settings changes.
-- [ ] Make TTS Remove explicitly identify the single **saved TTS slot regardless of the provider selected in the form**. Show the last-reported saved provider separately when known; use a provider-neutral label when unknown, while keeping Remove available.
-- [ ] Replace raw stored invalid-provider logging in TTS GET with a fixed category; add synthetic sentinel redaction coverage for logs and response. Scope the TTS runtime role to `GetItem`/`UpdateItem` on its table and assert no indirect broad grant allows `PutItem`/`DeleteItem`.
-
-**Required local deterministic test matrix** (use synthetic keys, fake clients/clocks or controlled deferred requests; do not call AWS/provider services): all fence, real-SDK fake-handler, client/session, IAM and mocked-browser race tests below remain required for local Task 8 completion. They do not require the deferred production gate or its deployment-path tests.
-
-| Layer / files                                                                                                                                                                                                                                                    | Cases and observable assertions                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Storage `test/dynamodb.test.ts`                                                                                                                                                                                                                                  | For **both** LLM and TTS, exercise absent and configured rows: null condition matches only absent generation; save preserves generation; deletion commits `null → 1`, removes ciphertext/legacy plaintext atomically and keeps TTS selections. Starting at `1`, sequential repeated deletes yield `2`, then `3`; interleave a paused first DELETE/retry with a second committed DELETE and assert all committed attempts strictly increment, no ABA. Test that a lost acknowledgement produces an unknown outcome without an SDK replay. Corrupt string/null/negative/fractional/unsafe and max overflow fail closed without mutation or value logging. Verify only definitive conditional failures are retried with a fresh read and bounded failure is not reported as success.                                                                    |
-| Routes `test/routes/credentials.test.ts`, `tts.test.ts`                                                                                                                                                                                                          | For **each purpose**, test initially absent and configured rows with real stateful storage mock: hold request submission, commit DELETE, then submit old generation; separately hold KMS after validation, commit DELETE, then release it. Both return fixed 409 and leave ciphertext absent. Reverse commit order (save then DELETE) removes it. Two same-generation saves commit in controlled reverse order and last commit wins. Assert missing/malformed/fractional/unsafe tokens return fixed 400 and zero KMS calls; old unfenced clients fail. Verify strong metadata/no-store, full LLM provider map including absent/tombstones and validated TTS generation, no decrypt, no secrets/ciphertext/error details in responses/logs.                                                                                                           |
-| Isolation `test/routes/byok-isolation.test.ts` and scenario                                                                                                                                                                                                      | Two authenticated subs, two LLM providers and same-provider LLM/TTS purpose: deleting one slot changes only that generation/key; another subject/provider/purpose can save normally. Signed-out and identity spoofing rejected; exact KMS context remains bound to authenticated sub/purpose/provider.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| TTS `test/routes/tts.test.ts`                                                                                                                                                                                                                                    | Blank/omitted key metadata updates keep provider/key-presence conditional: concurrent removal and provider switch reject without rewriting ciphertext; same-provider rotation survives metadata update. Key-bearing provider switch is fenced. Fence-only row and absent row return matching defaults/`hasApiKey: false`, same missing-settings generation/audio behavior and no S3/provider calls; real settings after deletion keep selections and cached-audio retrieval, while uncached provider generation is blocked.                                                                                                                                                                                                                                                                                                                          |
-| Common/mobile `contracts/llm.test.ts`, `contracts/tts.test.ts`, `mobile-tts.test.ts`                                                                                                                                                                             | Full LLM generation map and TTS additive response parsed correctly; mobile/playback remain compatible, Settings path rejects missing/malformed instead of defaulting to null. Check shared build, mobile unit/typecheck and unchanged audio cache identity.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| Web service/query/components `index.test.ts`, `ttsService.test.ts`, `useLlmCredentialStatusQuery.test.ts`, `useTTSQueries.test.ts`, `LlmProviderCard.test.ts`, `LlmProvidersSection.test.ts`, `TtsSection.test.ts`, `SettingsPage.test.ts`, `httpClient.test.ts` | A key-bearing Save sends the exact generation captured on click before delayed auth; while generation metadata is pending/malformed, no key save or automatic replay occurs and a fresh click is required. Blank/omitted-key TTS settings writes require no generation and retain their existing conditions. A stale 409 retains draft, refetches and never retries. Remove works despite missing status or pending/unknown save; later save acknowledgement cannot settle the newer remove, clear draft, regress state or notify a switched session. Resolve a pre-delete cached/in-flight GET and delayed acknowledgement after committed delete; neither may restore ready stale metadata. Verify A→B→A, provider/purpose isolation, captured initiating query invalidation, unknown DELETE feedback, explicit retry and changed draft retention. |
-| Mocked browser `e2e/llm-settings.spec.ts` and fixtures                                                                                                                                                                                                           | Use shared stateful intercepted API with two browser pages/contexts or an actual page reload: start/save with old loaded generation, commit Remove from the other client/reloaded page, release the older request; assert server 409, retained draft/no automatic retry and absent credential. Also delay metadata GET/ack across deletion and assert no stale status or cross-account/provider effect. This must exercise an actual reload/second client, not just remount a component.                                                                                                                                                                                                                                                                                                                                                             |
-| CDK `test/api-stack.test.ts`                                                                                                                                                                                                                                     | Assert attached scoped LLM policy allows the actual read/query/update operations and KMS Encrypt/Decrypt; it does not grant LLM `DeleteItem`. No new resources or transaction permission.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-
-Additional review regressions:
-
-- **Real SDK wire attempts** (`test/credential-sdk-retry.test.ts`): run the actual production DynamoDB client construction and repository path with real `DynamoDBClient`/`DynamoDBDocumentClient`, real serialization and retry middleware, and a fake request handler below the retry middleware. Count handler `handle` dispatches for each LLM/TTS key save and removal and TTS metadata-only retention under retryable service failures, transport timeouts and lost acknowledgement; assert one wire attempt per conditional `UpdateItem`, not just one `send`. A DELETE retry after an unambiguous condition failure is a separate attempt and must re-read. A test-only `maxAttempts: 2` control must produce multiple handler dispatches for a retryable error to prove the counter can detect retries. Inject test-only signer inputs and prohibit real network and credential-chain discovery. Isolate this test from `test/dynamodb.test.ts` SDK module mocks, including in the full API gate; mocking `send` cannot prove the wire count.
-- **Lost acknowledgements** (`test/credential-sdk-retry.test.ts`, `test/routes/credentials.test.ts`, `tts.test.ts`): for LLM and TTS separately, simulate a committed save, lost acknowledgement and committed DELETE, then resolve the original request as an unknown outcome—not 409/no-change. The real-SDK fake handler must observe no automatic replay. For TTS, the committed save's provider/model/voice remain after DELETE while ciphertext is absent. Test an ordinary, unambiguous conditional failure still yields 409 without mutation. Test TTS metadata-only retention committing before a lost acknowledgement and DELETE: preserve its changed settings, return unknown, and do not replay. A committed DELETE with lost acknowledgement is unknown; a later explicit DELETE advances again, and only a definite conditional rejection permits bounded fresh-read retry.
-- **TTS metadata-only save** (`TtsSection.test.ts`, `ttsService.test.ts`, `test/routes/tts.test.ts`): with otherwise valid same-provider/key-presence metadata but missing or malformed generation, a blank/omitted-key settings write sends no `expectedGeneration` and preserves the existing conditional behavior without cached ciphertext; a key-bearing save in the same state is blocked until a new explicit click after valid metadata. Both paths retain the subject/session dispatch guard.
-- **Dispatch identity** (`httpClient.test.ts`, `LlmProviderCard.test.ts`, `TtsSection.test.ts`): hold token acquisition for each LLM and TTS Save and Remove, switch A→B→A, then release auth. Assert no mutation `fetch`, no replay and a known no-dispatch outcome despite the same final subject. Include blank-key TTS settings and an unchanged-session positive control; verify existing completion guards.
-- **TTS slot and redaction** (`TtsSection.test.ts`, `test/routes/tts.test.ts`): with saved ElevenLabs and OpenAI selected in the form, assert the label/notice says Remove affects the saved slot regardless of selection, and the DELETE targets that slot; also cover unknown saved provider. Put a synthetic secret sentinel in the stored invalid TTS provider and assert only a fixed category is logged, the sentinel appears in neither logs nor GET response, and default behavior remains unchanged.
-- **Scoped IAM** (`test/api-stack.test.ts`): assert the actual Lambda role is allowed only `GetItem`/`UpdateItem` on the TTS settings table, including examination of other attached policies for indirect `PutItem`/`DeleteItem` grants; retain the scoped LLM and KMS assertions.
-
-For the mocked browser race, cover **both** a real reload and an independent second client for LLM and TTS. In the reload case, hold the old save in a local stateful mock server so it survives browser request cancellation; after reload, commit Remove, release the old server operation and verify the credential remains absent. In the second-client case keep the first page alive and assert its 409 retains the draft and does not replay. A destroyed page's draft need not survive reload.
-
-**Verification before the implementation commit:** run focused tests first, then the full affected local gates. The following commands are for future implementation, not claims about this docs-only revision:
-
-Final local review adds authenticated `GET /api/tts/settings/selection` for
-selection and key-presence only, independent of the fence. Playback uses it;
-Settings may use a fresh selection-only read for blank-key retention when status
-fails, displaying unknown and refusing key-bearing writes without a valid
-generation. Credential mutations refuse redirects; a canceled or failed
-post-save LLM status refresh must preserve its draft. Verify these with the
-explicitly named tests and loopback/mocked browser scope recorded in the local
-fix report. The commands below do not override the current prohibition on broad
-discovery or cleanup tests.
+Also run the focused mocked browser suites:
 
 ```bash
-bun --cwd=apps/vela-api test test/credential-sdk-retry.test.ts
-bun --cwd=apps/vela-api test test/dynamodb.test.ts test/routes/credentials.test.ts test/routes/tts.test.ts test/routes/byok-isolation.test.ts
-bun --cwd=apps/vela-api test test/scripts/remove-legacy-api-keys.test.ts
-bun --cwd=packages/common run test:unit
-bun --cwd=apps/vela run test:unit src/services/llm/index.test.ts src/services/ttsService.test.ts src/composables/queries/useLlmCredentialStatusQuery.test.ts src/composables/queries/useTTSQueries.test.ts src/pages/settings/components/LlmProviderCard.test.ts src/pages/settings/components/LlmProvidersSection.test.ts src/pages/settings/components/TtsSection.test.ts src/pages/settings/SettingsPage.test.ts src/utils/httpClient.test.ts
-bun --cwd=apps/vela-mobile run test:unit
-bun --cwd=packages/cdk run test:unit
-bun --cwd=apps/vela run test:e2e:mocked -- e2e/llm-settings.spec.ts e2e/chat-sidebar.spec.ts
-bun --cwd=packages/common run build
-bun --cwd=apps/vela-api run compile
-bun --cwd=apps/vela-api run test:unit
-bun --cwd=apps/vela run test:unit
-bun --cwd=apps/vela run lint
-bun --cwd=apps/vela run build
-bun run typecheck
-bun --cwd=packages/cdk run lambda:build
-bun --cwd=packages/cdk run lint
+bun --cwd=apps/vela run test:e2e:mocked -- \
+  e2e/llm-settings.spec.ts \
+  e2e/chat-sidebar.spec.ts
 ```
 
-Record actual results and limitations; run affected sibling builds if shared changes require them. Keep the live suite disabled: no AWS/provider calls, shared-data cleanup, deployment or live acceptance without separate authorization and resolution of Task 6's safety blockers.
+Run the cleanup fixture:
+
+```bash
+docker compose -f packages/cdk/docker-compose.yml up -d dynamodb
+bun apps/vela-api/scripts/remove-legacy-api-keys.local-fixture.ts \
+  --region us-east-1 \
+  --endpoint http://127.0.0.1:8000
+```
+
+Acceptance for this task:
+
+- [ ] all named commands pass at the final head;
+- [ ] cleanup fixture ends with zero remaining legacy fields and unchanged unrelated data;
+- [ ] no test uses a real provider key or shared AWS cleanup target;
+- [ ] MCP screenshot inspection covers Settings and the model picker at desktop and narrow widths with no clipping/overflow. No mockup is attached, so screenshot comparison with the existing UI is sufficient.
+
+## Task 3 — prepare the maintenance window
+
+- [ ] Confirm owner-approved assumptions still hold: no real users, one operator, no intentional direct DynamoDB writer, no intentional async Lambda event source.
+- [ ] Confirm no active/pending deployment, agent, automation, or browser test can write during the window.
+- [ ] Record AWS account, region, table names, and the current `vela-api` reserved-concurrency state.
+- [ ] Prepare provider-console access for rotating old keys after cleanup.
+- [ ] Keep PR #106 draft until final review and CI are green; then mark ready and merge only when the maintenance window can start immediately.
+
+## Task 4 — merge and deploy under Lambda throttle
+
+Follow the [runbook](../runbooks/2026-11-24-hpa1323-legacy-api-key-cleanup.md):
+
+- [ ] set `vela-api` reserved concurrency to `0` and verify;
+- [ ] stop known clients and wait 120 seconds;
+- [ ] merge PR #106 to `main` and observe the serialized full-stack deployment;
+- [ ] verify reserved concurrency remains `0` after deployment;
+- [ ] verify the strict backend, LLM credentials table, KMS key, Lambda environment, and IAM wiring;
+- [ ] on failure, leave concurrency at `0` and fix forward.
+
+The 120-second drain is an explicitly accepted operational margin, not formal settlement proof.
+
+## Task 5 — cleanup and restore
+
+- [ ] run production cleanup dry-run with explicit account, region, and table names;
+- [ ] inspect counts only;
+- [ ] run `--apply` when needed;
+- [ ] run the final dry-run and require zero active legacy fields;
+- [ ] restore the exact prior concurrency state;
+- [ ] rotate old provider keys and re-enter replacements through Settings;
+- [ ] do not restore or deploy plaintext credential code.
+
+## Task 6 — deployed MCP acceptance
+
+Use one dedicated owner/test account on one web platform:
+
+- [ ] save one LLM key, reload, and complete Chat or dictionary analysis;
+- [ ] save a separate TTS key, reload, and complete uncached generation/playback;
+- [ ] verify credential inputs are empty after reload and reads expose metadata only;
+- [ ] replace and remove LLM/TTS credentials independently;
+- [ ] verify missing/invalid credentials produce clear feedback and no shared fallback;
+- [ ] verify model/thinking/voice and unrelated preferences do not alter credentials;
+- [ ] verify cached audio remains available after TTS key removal;
+- [ ] inspect normal network contracts without recording secret-bearing request bodies;
+- [ ] inspect desktop and narrow screenshots for saved, missing, replacement, removal, loading, and error states with no clipping or overflow;
+- [ ] record safe pass/fail evidence, final deployed SHA, region, cleanup counts, and final concurrency state on PR #106 and HPA-1323.
+
+No native-device or human acceptance gate is required.
+
+## End-to-end acceptance
+
+HPA-1323 is complete when:
+
+1. the final branch review and fresh CI are green;
+2. pre-merge mocked E2E and DynamoDB Local cleanup verification pass;
+3. the strict implementation deploys while Lambda is throttled;
+4. production cleanup ends with zero active legacy fields;
+5. old provider keys are rotated/re-entered;
+6. MCP verifies real deployed LLM and TTS use plus screenshot quality on one web platform;
+7. the PR/ticket record only safe evidence and the implementation is not rolled back to plaintext handling.
