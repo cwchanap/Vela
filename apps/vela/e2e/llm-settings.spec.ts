@@ -1728,6 +1728,74 @@ test.describe('LLM Settings - Session and profile integrity', () => {
 });
 
 test.describe('Settings - Theme and TTS regression', () => {
+  test('reload keeps a held TTS retention warning and allows only a different-provider replacement', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {});
+    apiMock.seedTtsSettings(SYNTHETIC_USER_A, {
+      provider: 'elevenlabs',
+      voiceId: 'ErXwobaYiN019PkySvjV',
+      model: 'eleven_v4',
+      hasApiKey: true,
+    });
+    let started!: () => void;
+    let release!: () => void;
+    let finished!: (_applied: boolean) => void;
+    const held = new Promise<void>((resolve) => (started = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const settled = new Promise<boolean>((resolve) => (finished = resolve));
+    let first = true;
+    await page.route('**/api/tts/settings', async (route) => {
+      if (route.request().method() !== 'POST' || !first) return route.fallback();
+      first = false;
+      started();
+      await gate;
+      const row = apiMock.ttsSettingsFor(SYNTHETIC_USER_A);
+      const applied = row?.provider === 'elevenlabs' && row.hasApiKey;
+      if (applied)
+        apiMock.seedTtsSettings(SYNTHETIC_USER_A, { ...row, model: 'eleven_multilingual_v2' });
+      await route
+        .fulfill({ status: applied ? 200 : 409, json: { success: applied } })
+        .catch(() => {});
+      finished(applied);
+    });
+    try {
+      await gotoSettings(page);
+      await expect(page.getByTestId('tts-save')).toBeEnabled();
+      await page.getByTestId('tts-model-input').click();
+      await page.getByRole('option', { name: 'Eleven Multilingual v2', exact: true }).click();
+      await page.getByTestId('tts-save').click();
+      await held;
+      await page.reload();
+      await waitForPageLoad(page);
+      await expect(page.getByText(/ElevenLabs settings-only save is pending/)).toBeVisible();
+      await page.getByTestId('tts-api-key-input').fill('synthetic-same-provider-key');
+      await expect(page.getByTestId('tts-save')).toBeDisabled();
+      await page.getByTestId('tts-provider-select').click();
+      await page.getByRole('option', { name: 'OpenAI', exact: true }).click();
+      await page.getByTestId('tts-api-key-input').fill('synthetic-different-provider-key');
+      await expect(page.getByTestId('tts-save')).toBeEnabled();
+      const replacement = page.waitForResponse(
+        (response) =>
+          response.url().includes('/api/tts/settings') && response.request().method() === 'POST',
+      );
+      await page.getByTestId('tts-save').click();
+      expect((await replacement).status()).toBe(200);
+      await expect(page.getByText(/ElevenLabs settings-only save is pending/)).toBeVisible();
+      await expect(page.getByTestId('tts-api-key-input')).toHaveValue('');
+      await page.getByTestId('tts-provider-select').click();
+      await page.getByRole('option', { name: 'ElevenLabs', exact: true }).click();
+      await page.getByTestId('tts-api-key-input').fill('synthetic-return-key');
+      await expect(page.getByTestId('tts-save')).toBeDisabled();
+      release();
+      expect(await settled).toBe(false);
+      expect(apiMock.ttsSettingsFor(SYNTHETIC_USER_A)?.provider).toBe('openai');
+    } finally {
+      release();
+    }
+  });
+
   test('should toggle dark mode and persist it through profile PUT without touching credentials', async ({
     authedPage: page,
     apiMock,

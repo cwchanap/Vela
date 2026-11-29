@@ -1,5 +1,6 @@
 import { reactive } from 'vue';
 import { hashKey, type QueryClient, type QueryKey } from '@tanstack/vue-query';
+import { TTS_PROVIDERS } from '@vela/common';
 
 export type CredentialOperation = 'save' | 'remove' | 'uncertain';
 
@@ -9,6 +10,7 @@ type OperationState = {
   previous?: OperationState | undefined;
   retainAfterRemoval: boolean;
   removalConfirmed: boolean;
+  retentionProvider?: string | undefined;
 };
 
 // Keep pending and uncertain operations across component remounts.
@@ -20,14 +22,83 @@ export const llmCredentialOperationKey = (userId: string, provider: string): str
 // TTS settings are a single per-user record, so the user id is the credential key.
 export const ttsCredentialOperationKey = (userId: string): string => `tts:${userId}`;
 
+const retentionStorageKey = (key: string) => `vela:tts-retention:${key.slice(4)}`;
+
+// A reload cannot prove that a dispatched settings-only write has settled.
+export const ttsCredentialStateAvailable = (key: string): boolean => {
+  try {
+    const provider = sessionStorage.getItem(retentionStorageKey(key));
+    if (provider !== null && !TTS_PROVIDERS.some((candidate) => candidate === provider))
+      return false;
+    if (provider !== null && !inFlightOperations.has(key)) {
+      inFlightOperations.set(key, {
+        operation: 'uncertain',
+        token: Symbol('restored retention'),
+        retainAfterRemoval: true,
+        removalConfirmed: false,
+        retentionProvider: provider,
+      });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const ttsRetentionOperations = (key: string) => {
+  ttsCredentialStateAvailable(key);
+  const retentions: { provider: string; operation: CredentialOperation }[] = [];
+  let current = inFlightOperations.get(key);
+  while (current) {
+    if (current.retainAfterRemoval && current.retentionProvider) {
+      retentions.push({ provider: current.retentionProvider, operation: current.operation });
+    }
+    current = current.previous;
+  }
+  return retentions;
+};
+
+export const canReplaceTtsCredential = (key: string, provider: string): boolean => {
+  if (!ttsCredentialStateAvailable(key)) return false;
+  let current = inFlightOperations.get(key);
+  if (!current) return true;
+  while (current) {
+    if (
+      !current.retainAfterRemoval ||
+      !current.retentionProvider ||
+      current.retentionProvider === provider ||
+      current.operation === 'remove'
+    )
+      return false;
+    current = current.previous;
+  }
+  return true;
+};
+
 /** A removal may supersede a save or uncertain operation, never another removal. */
 export const beginCredentialOperation = (
   key: string,
   operation: 'save' | 'remove',
   retainAfterRemoval = false,
+  provider?: string,
 ): symbol | null => {
+  if (key.startsWith('tts:') && !ttsCredentialStateAvailable(key) && operation === 'save')
+    return null;
   const current = inFlightOperations.get(key);
-  if (current && (operation === 'save' || current.operation === 'remove')) return null;
+  if (
+    current &&
+    (current.operation === 'remove' ||
+      (operation === 'save' &&
+        (retainAfterRemoval || !provider || !canReplaceTtsCredential(key, provider))))
+  )
+    return null;
+  if (retainAfterRemoval && provider && key.startsWith('tts:')) {
+    try {
+      sessionStorage.setItem(retentionStorageKey(key), provider);
+    } catch {
+      return null;
+    }
+  }
   const token = Symbol(operation);
   inFlightOperations.set(key, {
     operation,
@@ -35,6 +106,7 @@ export const beginCredentialOperation = (
     previous: current,
     retainAfterRemoval,
     removalConfirmed: false,
+    retentionProvider: retainAfterRemoval ? provider : undefined,
   });
   return token;
 };
@@ -55,6 +127,15 @@ export const credentialOperationHasConfirmedRemoval = (key: string, token: symbo
 export const endCredentialOperation = (key: string, token: symbol): void => {
   const current = inFlightOperations.get(key);
   if (!current) return;
+  let ending: OperationState | undefined = current;
+  while (ending && ending.token !== token) ending = ending.previous;
+  if (ending?.retainAfterRemoval && ending.retentionProvider && key.startsWith('tts:')) {
+    try {
+      sessionStorage.removeItem(retentionStorageKey(key));
+    } catch {
+      // A stale marker blocks the same provider rather than claiming settlement.
+    }
+  }
   if (current.token === token) {
     if (current.previous) inFlightOperations.set(key, current.previous);
     else inFlightOperations.delete(key);
@@ -93,8 +174,10 @@ export const confirmCredentialRemoval = (key: string, token: symbol): void => {
   current.previous = previous;
 };
 
-export const credentialOperationInFlight = (key: string): CredentialOperation | undefined =>
-  inFlightOperations.get(key)?.operation;
+export const credentialOperationInFlight = (key: string): CredentialOperation | undefined => {
+  if (key.startsWith('tts:')) ttsCredentialStateAvailable(key);
+  return inFlightOperations.get(key)?.operation;
+};
 
 const queuedRefreshes = new WeakMap<QueryClient, Map<string, number>>();
 const activeRefreshes = new WeakMap<QueryClient, Map<string, Set<Promise<unknown>>>>();
