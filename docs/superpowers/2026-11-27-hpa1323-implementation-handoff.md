@@ -52,6 +52,10 @@ Further inventory remains restricted to user-authorized metadata reads and shoul
 least-privilege read-only identity; item reads, scans, changes or deployment require
 separate authorization/review as appropriate.
 
+An unrelated offline CDK synthesis warned that the configured Node.js 20 Lambda runtime is
+deprecated and reported future create/update cutoff dates. Verify the current AWS schedule
+and plan a runtime upgrade separately; the synthetic warning is not deployed-runtime evidence.
+
 ## Fence and limitations
 
 LLM slots are per subject/provider; TTS has one separate slot per subject.
