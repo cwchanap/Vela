@@ -117,6 +117,7 @@ import {
   type LlmEffort,
   type LlmModelInfo,
   type LlmProvider,
+  type LlmCredentialStatus,
 } from '@vela/common';
 import { effortOptions, registryModels } from '@/utils/llmModelOptions';
 import { useLLMSettingsStore, type LlmThinkingPatch } from '@/stores/llmSettings';
@@ -124,11 +125,13 @@ import { useAuthStore } from '@/stores/auth';
 import { llmClient } from '@/services/llm';
 import {
   beginCredentialOperation,
+  confirmCredentialRemoval,
   credentialOperationInFlight,
   endCredentialOperation,
   llmCredentialOperationKey,
   markCredentialOperationUncertain,
   isCurrentCredentialOperation,
+  refreshCredentialMetadata,
 } from '@/utils/credentialOperations';
 import {
   CredentialMutationOutcomeUnknown,
@@ -235,7 +238,16 @@ async function saveKey() {
     return;
   }
   const expectedGeneration = props.credentialGeneration;
-  if (!props.credentialMetadataReady || !isRevocationGeneration(expectedGeneration)) {
+  const queryKey = llmKeys.credentials(userId);
+  const queryState = queryClient.getQueryState<LlmCredentialStatus>(queryKey);
+  if (
+    !props.credentialMetadataReady ||
+    !isRevocationGeneration(expectedGeneration) ||
+    (queryState &&
+      (queryState.isInvalidated ||
+        queryState.fetchStatus !== 'idle' ||
+        queryState.data?.revocationGenerations?.[props.provider] !== expectedGeneration))
+  ) {
     void queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
     Notify.create({
       type: 'negative',
@@ -252,7 +264,7 @@ async function saveKey() {
   const generation = authStore.sessionGeneration;
   let outcomeUnknown = false;
   try {
-    await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
+    await Promise.resolve();
     if (
       !isCurrentCredentialOperation(opKey, operation) ||
       !sameSession(generation, userId) ||
@@ -270,30 +282,47 @@ async function saveKey() {
         isCurrentCredentialOperation(opKey, operation),
     );
     if (!isCurrentCredentialOperation(opKey, operation)) return;
-    await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
-    if (!isCurrentCredentialOperation(opKey, operation)) return;
-    await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
+    const refreshed = await refreshCredentialMetadata<LlmCredentialStatus>(
+      queryClient,
+      llmKeys.credentials(userId),
+    );
     if (
       !isCurrentCredentialOperation(opKey, operation) ||
       !sameSession(generation, userId) ||
       !sameProvider()
     )
       return;
-    if ((draftKey.value ?? '') === draft) draftKey.value = '';
-    Notify.create({ type: 'positive', message: `${label.value} API key saved`, position: 'top' });
+    const status =
+      refreshed &&
+      Array.isArray(refreshed.configuredProviders) &&
+      isRevocationGeneration(refreshed.revocationGenerations?.[provider])
+        ? refreshed
+        : undefined;
+    const superseded =
+      status &&
+      (!status.configuredProviders.includes(provider) ||
+        status.revocationGenerations?.[provider] !== expectedGeneration);
+    if (!superseded && (draftKey.value ?? '') === draft) draftKey.value = '';
+    Notify.create({
+      type: superseded || !status ? 'warning' : 'positive',
+      message: superseded
+        ? `${label.value} key save was superseded by a later change.`
+        : status
+          ? `${label.value} API key saved`
+          : `${label.value} key save was acknowledged, but current status could not be checked.`,
+      position: 'top',
+    });
   } catch (error) {
-    if (!isCurrentCredentialOperation(opKey, operation)) return;
     if (error instanceof CredentialMutationOutcomeUnknown) {
       outcomeUnknown = true;
       markCredentialOperationUncertain(opKey, operation);
     }
+    if (!isCurrentCredentialOperation(opKey, operation)) return;
     if (
       error instanceof CredentialMutationOutcomeUnknown ||
       (error instanceof CredentialMutationRejected && error.status === 409)
     ) {
-      await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
-      if (!isCurrentCredentialOperation(opKey, operation)) return;
-      await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
+      await refreshCredentialMetadata(queryClient, llmKeys.credentials(userId));
     }
     if (
       !isCurrentCredentialOperation(opKey, operation) ||
@@ -322,7 +351,7 @@ async function removeKey() {
   const generation = authStore.sessionGeneration;
   let outcomeUnknown = false;
   try {
-    await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
+    await Promise.resolve();
     if (
       !isCurrentCredentialOperation(opKey, operation) ||
       !sameSession(generation, userId) ||
@@ -337,10 +366,9 @@ async function removeKey() {
         sameSession(generation, userId) &&
         isCurrentCredentialOperation(opKey, operation),
     );
+    confirmCredentialRemoval(opKey, operation);
     if (!isCurrentCredentialOperation(opKey, operation)) return;
-    await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
-    if (!isCurrentCredentialOperation(opKey, operation)) return;
-    await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
+    await refreshCredentialMetadata(queryClient, llmKeys.credentials(userId));
     if (
       !isCurrentCredentialOperation(opKey, operation) ||
       !sameSession(generation, userId) ||
@@ -353,9 +381,7 @@ async function removeKey() {
     if (error instanceof CredentialMutationOutcomeUnknown) {
       outcomeUnknown = true;
       markCredentialOperationUncertain(opKey, operation);
-      await queryClient.cancelQueries({ queryKey: llmKeys.credentials(userId), exact: true });
-      if (!isCurrentCredentialOperation(opKey, operation)) return;
-      await queryClient.invalidateQueries({ queryKey: llmKeys.credentials(userId) });
+      await refreshCredentialMetadata(queryClient, llmKeys.credentials(userId));
     }
     if (
       !isCurrentCredentialOperation(opKey, operation) ||

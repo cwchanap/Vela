@@ -8,7 +8,7 @@ import {
 } from '../../../vela-api/src/profile-preferences';
 import type { BrowserContext, Page, Route } from '@playwright/test';
 import { resolveTtsSelection, TTS_PROVIDERS } from '@vela/common/contracts/tts';
-import { isRevocationGeneration } from '@vela/common/contracts/llm';
+import { parseExpectedGeneration } from '@vela/common/contracts/llm';
 import {
   legacyLlmMatchesReadSnapshot,
   parseLegacyPreferences,
@@ -415,7 +415,7 @@ const analyzeSseBody = (body: Record<string, unknown>): string => {
 
 const KNOWN_USERS = [SYNTHETIC_USER_A, SYNTHETIC_USER_B];
 
-const authenticateRequest = (authorization: string | null): SyntheticUser | null => {
+export const authenticateRequest = (authorization: string | null): SyntheticUser | null => {
   const token = /^Bearer (.+)$/.exec(authorization ?? '')?.[1];
   if (!token) return null;
   const segments = token.split('.');
@@ -592,7 +592,8 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
       if (!apiKey.trim()) {
         return jsonResponse(route, { error: 'Invalid API key' }, 400);
       }
-      if (!('expectedGeneration' in body) || !isRevocationGeneration(body.expectedGeneration)) {
+      const expectedGeneration = parseExpectedGeneration(body.expectedGeneration);
+      if (expectedGeneration === undefined) {
         return jsonResponse(route, { error: 'Invalid credential generation' }, 400);
       }
       if (state.credentialWriteError !== null) {
@@ -603,8 +604,7 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
         );
       }
       if (
-        body.expectedGeneration !==
-        (state.llmGenerations.get(authUser.userId)?.get(provider) ?? null)
+        expectedGeneration !== (state.llmGenerations.get(authUser.userId)?.get(provider) ?? null)
       ) {
         return jsonResponse(route, { error: 'Credential changed. Refresh and try again.' }, 409);
       }
@@ -911,20 +911,15 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
     // Mirror the API route: a blank/omitted key retains the stored key only
     // for the provider that owns it; any other provider needs a new key.
     const providedKey = typeof body.apiKey === 'string' && body.apiKey.trim().length > 0;
-    if (
-      providedKey &&
-      (!('expectedGeneration' in body) || !isRevocationGeneration(body.expectedGeneration))
-    ) {
+    const expectedGeneration = parseExpectedGeneration(body.expectedGeneration);
+    if (providedKey && expectedGeneration === undefined) {
       return jsonResponse(
         route,
         { error: 'Invalid credential generation', code: 'tts_invalid_provider_configuration' },
         400,
       );
     }
-    if (
-      providedKey &&
-      body.expectedGeneration !== (state.ttsGenerations.get(authUser.userId) ?? null)
-    ) {
+    if (providedKey && expectedGeneration !== (state.ttsGenerations.get(authUser.userId) ?? null)) {
       return jsonResponse(
         route,
         { error: 'TTS settings changed. Refresh and try again.', code: 'tts_settings_conflict' },
@@ -991,6 +986,37 @@ const installMocks = async (context: BrowserContext, state: MockApi): Promise<vo
   await context.route('**/api/**', (route) => handleApiRoute(state, route));
 };
 
+export const installSyntheticAuth = async (
+  context: BrowserContext,
+  state: MockApi,
+  user: SyntheticUser,
+  tokens = makeSyntheticTokens(user),
+): Promise<void> => {
+  await context.addInitScript(
+    ({ bootstrapKey, authKeyPrefix, entries }) => {
+      try {
+        const staged = window.localStorage.getItem(bootstrapKey);
+        const sessionEntries = staged ? (JSON.parse(staged) as Array<[string, string]>) : entries;
+        const staleKeys: string[] = [];
+        for (let i = 0; i < window.localStorage.length; i += 1) {
+          const key = window.localStorage.key(i);
+          if (key && key.startsWith(authKeyPrefix)) staleKeys.push(key);
+        }
+        for (const key of staleKeys) window.localStorage.removeItem(key);
+        for (const [key, value] of sessionEntries) window.localStorage.setItem(key, value);
+      } catch {
+        return;
+      }
+    },
+    {
+      bootstrapKey: SESSION_BOOTSTRAP_KEY,
+      authKeyPrefix: AUTH_KEY_PREFIX,
+      entries: buildSessionEntries(user, tokens),
+    },
+  );
+  await installMocks(context, state);
+};
+
 export interface SyntheticAuthFixtures {
   apiMock: MockApi;
   authedPage: Page;
@@ -1003,33 +1029,7 @@ export const test = base.extend<SyntheticAuthFixtures>({
   authedPage: async ({ context, page, apiMock }, use) => {
     const tokens = makeSyntheticTokens(SYNTHETIC_USER_A);
     apiMock.expectedAuthorization = `Bearer ${tokens.idToken}`;
-    await context.addInitScript(
-      ({ bootstrapKey, authKeyPrefix, entries }) => {
-        try {
-          const staged = window.localStorage.getItem(bootstrapKey);
-          const sessionEntries = staged ? (JSON.parse(staged) as Array<[string, string]>) : entries;
-          const staleKeys: string[] = [];
-          for (let i = 0; i < window.localStorage.length; i += 1) {
-            const key = window.localStorage.key(i);
-            if (key && key.startsWith(authKeyPrefix)) staleKeys.push(key);
-          }
-          for (const key of staleKeys) {
-            window.localStorage.removeItem(key);
-          }
-          for (const [key, value] of sessionEntries) {
-            window.localStorage.setItem(key, value);
-          }
-        } catch {
-          return;
-        }
-      },
-      {
-        bootstrapKey: SESSION_BOOTSTRAP_KEY,
-        authKeyPrefix: AUTH_KEY_PREFIX,
-        entries: buildSessionEntries(SYNTHETIC_USER_A, tokens),
-      },
-    );
-    await installMocks(context, apiMock);
+    await installSyntheticAuth(context, apiMock, SYNTHETIC_USER_A, tokens);
     await use(page);
   },
 });

@@ -5,6 +5,8 @@ import {
   buildSessionEntries,
   makeSyntheticTokens,
   stageSessionFor,
+  authenticateRequest,
+  installSyntheticAuth,
 } from './fixtures/syntheticAuth';
 import { SYNTHETIC_USER_A, SYNTHETIC_USER_B } from './fixtures/syntheticEnv';
 import { waitForPageLoad } from './utils/helpers';
@@ -44,23 +46,41 @@ async function proxyFenceServer(
   context: BrowserContext,
   purpose: 'llm' | 'tts',
   server: Awaited<ReturnType<typeof startFenceServer>>,
+  ownsServer = true,
 ) {
   const pathPrefix = purpose === 'llm' ? '/api/credentials/llm' : '/api/tts/settings';
   let closing = false;
+  let settleRead!: (_outcome: 'delivered' | 'cancelled') => void;
+  const heldReadSettled = new Promise<'delivered' | 'cancelled'>((resolve) => {
+    settleRead = resolve;
+  });
   const pending = new Set<Promise<void>>();
   await context.route(`**${pathPrefix}**`, async (route) => {
     if (closing) return route.abort().catch(() => {});
     const work = (async () => {
       const request = route.request();
+      const user = authenticateRequest(request.headers()['authorization'] ?? null);
+      if (!user) {
+        await route.fulfill({
+          status: 401,
+          contentType: 'application/json',
+          body: '{"error":"Unauthorized"}',
+        });
+        return;
+      }
       const response = await fetch(`${server.url}${new URL(request.url()).pathname}`, {
         method: request.method(),
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-synthetic-subject': user.userId },
         ...(request.postData() ? { body: request.postData() } : {}),
       });
       const body = await response.text();
-      await route
-        .fulfill({ status: response.status, contentType: 'application/json', body })
-        .catch(() => {});
+      const heldRead = response.headers.get('x-fence-held-read') === 'true';
+      try {
+        await route.fulfill({ status: response.status, contentType: 'application/json', body });
+        if (heldRead) settleRead('delivered');
+      } catch {
+        if (heldRead) settleRead('cancelled');
+      }
     })();
     pending.add(work);
     try {
@@ -69,12 +89,13 @@ async function proxyFenceServer(
       pending.delete(work);
     }
   });
-  return async () => {
+  const close = async () => {
     closing = true;
     server.release();
     await Promise.allSettled([...pending]);
-    await server.close();
+    if (ownsServer) await server.close();
   };
+  return Object.assign(close, { heldReadSettled });
 }
 
 const waitForProfilePut = (page: Page) =>
@@ -1030,9 +1051,12 @@ test.describe('Credential revocation fence', () => {
         authedPage: page,
         context,
         apiMock,
+        browser,
       }) => {
         const server = await startFenceServer(purpose);
         const closeServer = await proxyFenceServer(context, purpose, server);
+        let independentContext: BrowserContext | undefined;
+        let closeIndependent: (() => Promise<void>) | undefined;
         try {
           apiMock.seedProfile(SYNTHETIC_USER_A);
           await gotoSettings(page);
@@ -1066,6 +1090,32 @@ test.describe('Credential revocation fence', () => {
           else await gotoSettings(remover);
           await expect(remover.getByTestId('settings-page')).toBeVisible();
           if (purpose === 'llm') await openCard(remover, 'google');
+          if (purpose === 'llm') {
+            await openCard(remover, 'openai');
+            await keyInput(remover, 'openai').fill('synthetic-independent-key');
+            const independentSave = waitForCredentialPut(remover, 'openai');
+            await remover.getByTestId('llm-save-key-openai').click();
+            expect((await independentSave).status()).toBe(200);
+            await expect(
+              remover.getByTestId('llm-card-openai').getByText('Key saved'),
+            ).toBeVisible();
+          } else if (mode === 'second client') {
+            apiMock.seedProfile(SYNTHETIC_USER_B);
+            independentContext = await browser.newContext();
+            await installSyntheticAuth(independentContext, apiMock, SYNTHETIC_USER_B);
+            closeIndependent = await proxyFenceServer(independentContext, purpose, server, false);
+            const independentPage = await independentContext.newPage();
+            await gotoSettings(independentPage);
+            await independentPage
+              .getByTestId('tts-api-key-input')
+              .fill('synthetic-independent-key');
+            const independentSave = independentPage.waitForResponse(
+              (r) => r.url().includes('/api/tts/settings') && r.request().method() === 'POST',
+            );
+            await independentPage.getByTestId('tts-save').click();
+            expect((await independentSave).status()).toBe(200);
+            await expect(independentPage.getByText('Configured', { exact: true })).toBeVisible();
+          }
           const deletion = remover.waitForResponse(
             (r) =>
               r.request().method() === 'DELETE' &&
@@ -1084,12 +1134,60 @@ test.describe('Credential revocation fence', () => {
           if (saveResponse) {
             expect((await saveResponse).status()).toBe(409);
             await expect(
+              page.getByText('Settings changed. Please refresh and try again.'),
+            ).toBeVisible();
+            await expect(
               page.getByTestId(purpose === 'llm' ? 'llm-key-input-google' : 'tts-api-key-input'),
             ).toHaveValue('synthetic-delayed-key');
           }
+          await expect(
+            remover.getByTestId(purpose === 'llm' ? 'llm-remove-key-google' : 'tts-remove-key'),
+          ).toBeEnabled();
           expect(server.key).toBeNull();
           expect(server.generation).toBe(1);
+          expect(
+            server.requests.filter(
+              (r) =>
+                r.subject === SYNTHETIC_USER_A.userId &&
+                r.provider === 'google' &&
+                r.method === (purpose === 'llm' ? 'PUT' : 'POST'),
+            ),
+          ).toHaveLength(1);
+          expect(
+            server.requests.filter(
+              (r) =>
+                r.subject === SYNTHETIC_USER_A.userId &&
+                r.provider === 'google' &&
+                r.method === 'DELETE',
+            ),
+          ).toHaveLength(1);
+          if (purpose === 'llm') {
+            expect(server.slot(SYNTHETIC_USER_A.userId, 'openai')).toEqual({
+              key: 'synthetic-independent-key',
+              generation: null,
+            });
+            expect(
+              server.requests.filter(
+                (r) =>
+                  r.subject === SYNTHETIC_USER_A.userId &&
+                  r.provider === 'openai' &&
+                  r.method === 'PUT',
+              ),
+            ).toHaveLength(1);
+          } else if (mode === 'second client') {
+            expect(server.slot(SYNTHETIC_USER_B.userId)).toEqual({
+              key: 'synthetic-independent-key',
+              generation: null,
+            });
+            expect(
+              server.requests.filter(
+                (r) => r.subject === SYNTHETIC_USER_B.userId && r.method === 'POST',
+              ),
+            ).toHaveLength(1);
+          }
         } finally {
+          await closeIndependent?.();
+          await independentContext?.close();
           await closeServer();
         }
       });
@@ -1107,8 +1205,20 @@ test.describe('Credential revocation fence', () => {
       try {
         apiMock.seedProfile(SYNTHETIC_USER_A);
         server.hold('read');
+        const oldRequestPromise = page.waitForRequest(
+          (request) =>
+            request.method() === 'GET' &&
+            request
+              .url()
+              .includes(purpose === 'llm' ? '/api/credentials/llm' : '/api/tts/settings'),
+        );
         await page.goto('/settings', { waitUntil: 'domcontentloaded' });
         await expect(page.getByTestId('settings-page')).toBeVisible();
+        const oldRequest = await oldRequestPromise;
+        const browserSettled = Promise.race([
+          page.waitForEvent('requestfinished', { predicate: (request) => request === oldRequest }),
+          page.waitForEvent('requestfailed', { predicate: (request) => request === oldRequest }),
+        ]);
         await server.started;
         if (purpose === 'llm') await openCard(page, 'google');
         const deletion = page.waitForResponse(
@@ -1126,6 +1236,8 @@ test.describe('Credential revocation fence', () => {
         expect((await deletion).status()).toBe(200);
         server.release();
         expect(await server.finished).toBe(200);
+        await browserSettled;
+        expect(['delivered', 'cancelled']).toContain(await closeServer.heldReadSettled);
         if (purpose === 'llm') {
           await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
         } else {
@@ -1143,17 +1255,17 @@ test.describe('Credential revocation fence', () => {
       context,
       apiMock,
     }) => {
-      const server = await startFenceServer(purpose);
+      const server = await startFenceServer(purpose, 'synthetic-old-key');
       const closeServer = await proxyFenceServer(context, purpose, server);
       try {
         apiMock.seedProfile(SYNTHETIC_USER_A);
         await gotoSettings(page);
         if (purpose === 'llm') {
           await openCard(page, 'google');
-          await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
+          await expect(page.getByTestId('llm-card-google').getByText('Key saved')).toBeVisible();
           await keyInput(page, 'google').fill('synthetic-key');
         } else {
-          await expect(page.getByText('Not configured', { exact: true })).toBeVisible();
+          await expect(page.getByText('Configured', { exact: true })).toBeVisible();
           await page.getByTestId('tts-api-key-input').fill('synthetic-key');
         }
         server.hold('save-after');
@@ -1186,6 +1298,7 @@ test.describe('Credential revocation fence', () => {
         server.release();
         expect(await server.finished).toBe(200);
         expect((await saveResponse).status()).toBe(200);
+        await expect(page.getByText(/save was superseded by a later change/i)).toBeVisible();
         if (purpose === 'llm') {
           await expect(page.getByTestId('llm-card-google').getByText('No key saved')).toBeVisible();
         } else {
@@ -1193,6 +1306,18 @@ test.describe('Credential revocation fence', () => {
         }
         expect(server.key).toBeNull();
         expect(server.generation).toBe(1);
+        expect(
+          server.requests.filter(
+            (r) =>
+              r.subject === SYNTHETIC_USER_A.userId &&
+              r.method === (purpose === 'llm' ? 'PUT' : 'POST'),
+          ),
+        ).toHaveLength(1);
+        expect(
+          server.requests.filter(
+            (r) => r.subject === SYNTHETIC_USER_A.userId && r.method === 'DELETE',
+          ),
+        ).toHaveLength(1);
       } finally {
         await closeServer();
       }
