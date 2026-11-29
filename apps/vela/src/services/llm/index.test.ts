@@ -258,6 +258,19 @@ describe('llm credential mutation acknowledgements', () => {
     vi.resetAllMocks();
   });
 
+  it.each(['save', 'remove'] as const)('refuses redirects for LLM %s', async (operation) => {
+    fetchMock.mockRejectedValueOnce(new Error('synthetic-key'));
+    const result =
+      operation === 'save'
+        ? llmClient.saveCredential('google', 'synthetic-key', null)
+        : llmClient.removeCredential('google');
+    const error = await result.catch((value) => value);
+    expect(error).toBeInstanceOf(CredentialMutationOutcomeUnknown);
+    expect(error.message).not.toContain('synthetic-key');
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ redirect: 'error' });
+  });
+
   it.each([
     ['save', true],
     ['remove', false],

@@ -304,7 +304,7 @@ async function saveKey() {
       status &&
       (!status.configuredProviders.includes(provider) ||
         status.revocationGenerations?.[provider] !== expectedGeneration);
-    if (!superseded && (draftKey.value ?? '') === draft) draftKey.value = '';
+    if (status && !superseded && (draftKey.value ?? '') === draft) draftKey.value = '';
     Notify.create({
       type: superseded || !status ? 'warning' : 'positive',
       message: superseded

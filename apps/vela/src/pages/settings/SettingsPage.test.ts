@@ -28,22 +28,23 @@ vi.mock('@/services/ttsService', () => ({
 }));
 
 // Mock TTS queries composable
-vi.mock('../../composables/queries/useTTSQueries', () => ({
-  useTTSSettingsQuery: vi.fn(() => ({
-    data: {
-      value: {
+vi.mock('../../composables/queries/useTTSQueries', async () => {
+  const { ref } = await import('vue');
+  return {
+    useTTSSettingsQuery: vi.fn(() => ({
+      data: ref({
         provider: 'elevenlabs',
         voiceId: 'ErXwobaYiN019PkySvjV',
         model: 'eleven_v4',
         hasApiKey: false,
         revocationGeneration: null,
-      },
-    },
-    isPending: { value: false },
-    isError: { value: false },
-    isSuccess: { value: true },
-  })),
-}));
+      }),
+      isPending: ref(false),
+      isError: ref(false),
+      isSuccess: ref(true),
+    })),
+  };
+});
 
 vi.mock('../../composables/queries/useConfiguredLlmProviders', () => ({
   useConfiguredLlmProviders: vi.fn(() => ({

@@ -278,7 +278,10 @@ const ttsSaveBlocked = computed(() => {
 
 const ttsStatusUnknown = computed(
   () =>
-    isAuthenticated.value && (ttsSettingsPending.value === true || ttsSettingsError.value === true),
+    isAuthenticated.value &&
+    (ttsSettingsPending.value === true ||
+      ttsSettingsError.value === true ||
+      !isRevocationGeneration(ttsSettingsData.value?.revocationGeneration)),
 );
 
 const ttsApiKeyLabel = computed(() => selectedProviderInfo.value.apiKeyLabel);
@@ -293,7 +296,7 @@ const ttsApiKeyHint = computed(() => {
 const ttsStatusLabel = computed(() => {
   if (!isAuthenticated.value) return 'Sign in to configure TTS settings';
   if (ttsSettingsPending.value === true) return 'Checking saved TTS settings';
-  if (ttsSettingsError.value === true) return 'TTS key status could not be checked';
+  if (ttsStatusUnknown.value) return 'TTS key status could not be checked';
   return hasSavedKeyForSelectedProvider.value
     ? `TTS configured: ${selectedProviderInfo.value.label}`
     : `No TTS API key saved for ${selectedProviderInfo.value.label}`;

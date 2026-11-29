@@ -149,6 +149,7 @@ async function fetchJsonWithTimeout<T>(
     const res = await Promise.race([
       fetch(input, {
         ...init,
+        ...(credentialMutation ? { redirect: 'error' as const } : {}),
         signal: controller.signal,
         headers,
       }),
