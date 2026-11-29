@@ -173,7 +173,7 @@ const {
   credentialStatusQuery,
   configuredProviders,
   ensureProviderConfigured,
-  refetch: refetchCredentialStatus,
+  refreshConfiguredProviders,
   isPending: credentialsPending,
   isError: credentialsError,
 } = useConfiguredLlmProviders();
@@ -254,6 +254,9 @@ const reseedUntouchedSeed = () => {
   if (
     !current ||
     !chat.activeModelIsSeed ||
+    // An in-flight send already committed this seed: the persisted turn and
+    // the picker must keep the pair the send captured, not a hydrated default.
+    chat.isLoading ||
     chat.isPersistedThread ||
     chat.messages.some((m) => m.type === 'user') ||
     (current.provider === next.provider && current.model === next.model)
@@ -614,6 +617,7 @@ const ensureSendable = async (
   pair: LlmModelPair,
   selection: LlmSelection,
   refreshOnMiss = true,
+  verifiedProviders?: LlmProvider[],
 ): Promise<boolean> => {
   if (credentialsPending.value) {
     $q.notify({
@@ -629,19 +633,30 @@ const ensureSendable = async (
     });
     return false;
   }
-  // Callers that just awaited a status refetch pass refreshOnMiss=false: the
-  // snapshot is already fresh and a missing provider is confirmed.
-  const providerReady = refreshOnMiss
-    ? await ensureProviderConfigured(selection.provider)
-    : configuredProviders.value.includes(selection.provider);
+  // Callers that just awaited a settled status read pass refreshOnMiss=false
+  // with the verified provider list: the snapshot is already fresh and a
+  // missing provider is confirmed. 'unknown' means the check itself could
+  // not complete — inconclusive, never a confirmed miss.
+  let providerReady: boolean;
+  let providerUnconfirmed = false;
+  if (refreshOnMiss) {
+    const check = await ensureProviderConfigured(selection.provider);
+    providerReady = check === 'configured';
+    providerUnconfirmed = check === 'unknown';
+  } else if (verifiedProviders !== undefined) {
+    providerReady = verifiedProviders.includes(selection.provider);
+  } else {
+    providerReady = configuredProviders.value.includes(selection.provider);
+  }
   if (!providerReady) {
     $q.notify({
       type: 'warning',
-      message: credentialsError.value
-        ? 'API key status could not be checked. Retry the check before sending.'
-        : `No API key saved for ${
-            LLM_PROVIDER_REGISTRY[selection.provider].label
-          }. Add one in Settings.`,
+      message:
+        providerUnconfirmed || credentialsError.value
+          ? 'API key status could not be checked. Retry the check before sending.'
+          : `No API key saved for ${
+              LLM_PROVIDER_REGISTRY[selection.provider].label
+            }. Add one in Settings.`,
     });
     return false;
   }
@@ -686,17 +701,16 @@ const onSend = async (draft: string) => {
   // isLoading, so the credential refresh cannot be raced by a mid-check
   // selection change.
   chat.setLoading(true);
-  if (!(await ensureSendable(activePair, activeSelection))) {
-    if (!isStale()) chat.setLoading(false);
-    return;
-  }
-  if (isStale()) return;
-  chat.addMessage({ type: 'user', content });
-  if (input.value === submittedInput) input.value = '';
-  chat.setTyping(true);
-  await scrollToBottom();
-
   try {
+    // The credential check awaits inside the lock: every exit — decline,
+    // throw or supersession — must release it from the finally below.
+    if (!(await ensureSendable(activePair, activeSelection))) return;
+    if (isStale()) return;
+    chat.addMessage({ type: 'user', content });
+    if (input.value === submittedInput) input.value = '';
+    chat.setTyping(true);
+    await scrollToBottom();
+
     const turns: Array<{ message: string; isUser: boolean }> = [{ message: content, isUser: true }];
     let saveCid = cid;
     const firstSave = await persistMessage(saveCid, uid, content, true, isStale, activePair);
@@ -731,12 +745,25 @@ const onSend = async (draft: string) => {
     // immediately before generation: Settings key/effort edits during the
     // awaited save above must not leak into this request.
     const requestSelection = llmSettings.selectionFor(activePair);
-    await refetchCredentialStatus();
-    // The awaited refetch is another suspension point: A→B and even A→B→A
+    // One verified status read: a Settings save can supersede a raw refetch,
+    // so the settled path waits for the replacement read and consumes only a
+    // non-invalidated snapshot instead of abandoning a persisted turn.
+    const verifiedProviders = await refreshConfiguredProviders();
+    // The awaited read is another suspension point: A→B and even A→B→A
     // must not start paid generation or surface guidance in the replacement
     // session merely because the subject string matches again.
     if (isStale()) return;
-    if (!(await ensureSendable(activePair, requestSelection, false))) return;
+    if (verifiedProviders === undefined) {
+      $q.notify({
+        type: 'warning',
+        message: 'API key status could not be checked. Retry the check before sending.',
+      });
+      return;
+    }
+    if (!(await ensureSendable(activePair, requestSelection, false, verifiedProviders))) return;
+    // The awaited check is the last suspension point before paid generation:
+    // re-verify the operation identity so a superseded send never generates.
+    if (isStale()) return;
     const thinking = thinkingOverride ?? requestSelection.thinking;
     // Snapshot immediately before generate: cache evidence is dated from
     // request start, not response completion.

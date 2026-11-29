@@ -670,16 +670,17 @@ async function handleAskAI(entry: MyDictionaryEntry) {
   const pair = { provider: activeSelection.provider, model: activeSelection.model };
   // A missing provider on an otherwise successful snapshot gets one fresh
   // read before declining — the key may postdate the cached status.
-  const providerReady = await ensureProviderConfigured(pair.provider);
+  const providerCheck = await ensureProviderConfigured(pair.provider);
   // A newer ask or a closed dialog aborts this controller while the refresh
   // awaits; the session check alone cannot see that supersession.
   if (controller.signal.aborted || !isInitiatingSession()) return;
-  if (!providerReady) {
+  if (providerCheck !== 'configured') {
     $q.notify({
       type: 'warning',
-      message: credentialsError.value
-        ? 'API key status could not be checked. Retry the check in Settings or Chat before analyzing.'
-        : 'No API key saved for this provider. Add one in Settings.',
+      message:
+        providerCheck === 'unknown' || credentialsError.value
+          ? 'API key status could not be checked. Retry the check in Settings or Chat before analyzing.'
+          : 'No API key saved for this provider. Add one in Settings.',
       position: 'top',
     });
     return;
