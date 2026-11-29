@@ -187,9 +187,20 @@ approved version-storage and cleanup change, a safe preservation or migration of
 and unchanged external concurrency behavior. Existing string-version rows could block otherwise
 unrelated updates until repaired. The index can copy valid numeric values and user identifiers, and
 building it reads the table; privacy, availability, cost, rollback, and control-plane risks need review.
-Older or direct writers that replace `preferences` without writing the version remain a bypass. As
-with the TTS candidate, the effect on already-admitted writes has not been established, and no index
-or data test has been created. Both candidates remain unreviewed and do not release the cutover hold.
+Older or direct writers that replace `preferences` without writing the version remain a bypass. In
+particular, the repository version `52d9b882^` accepts LLM keys in preferences and issues an
+unconditional profile update without setting `preferences_version`. If such a write can still commit
+after the guard is active, an item with a missing or valid numeric version does not violate this index.
+The same version also creates default profiles using an unconditional `PutItem` without a version
+attribute; a delayed put could replace a subsequently created profile without violating that index.
+These are repository counterexamples, not evidence that this version was deployed or has a pending
+write. Indexing `preferences` itself with an incompatible scalar type would instead reject the
+supported preferences map, including targeted cleanup that leaves the map in place, and would require
+a different, separately approved storage and cleanup design.
+
+As with the TTS candidate, the effect on already-admitted writes has not been established, and no
+index or data test has been created. Both candidates remain unreviewed and do not release the cutover
+hold.
 
 #### Questions requiring authoritative clarification
 
