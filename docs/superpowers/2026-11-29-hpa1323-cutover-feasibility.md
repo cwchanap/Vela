@@ -118,6 +118,13 @@ behavior, not a claim about the deployed service.
   reads the existing string key and passes it to the same unconditional plaintext update as a nonblank
   save. If such an older write is still outstanding, it could restore the key after cleanup. This source
   history does not establish that the older version was deployed or has a pending write.
+- **TTS mixed-version impact.** The current backend encrypts and decrypts with the provider in the KMS
+  encryption context. If a late old write changes the row's provider while retaining ciphertext created
+  for a different provider, a cache miss should fail KMS decryption before any provider request; the
+  route returns a credential-service error on decrypt failure. Cached playback bypasses decryption.
+  Settings status checks ciphertext presence, not whether it matches the stored provider, and can still
+  report configured. This does not prevent plaintext reintroduction or replace the cutover gate. Local
+  tests use mocks and do not establish real KMS or deployed behavior.
 - **Known and unknown retries.** The old web query defaults configure one mutation retry, and the old
   TTS settings mutations do not override it. The baseline DynamoDB client also did not disable SDK
   retries. Those are facts about old source, not proof about deployed behavior: actual shipped clients,
