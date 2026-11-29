@@ -636,6 +636,106 @@ describe('LlmProviderCard', () => {
     unsubscribe();
   });
 
+  it.each([
+    ['success', 'success'],
+    ['conflict', 'success'],
+    ['unknown', 'success'],
+    ['success', 'failure'],
+    ['conflict', 'failure'],
+    ['unknown', 'failure'],
+  ] as const)(
+    'reverse-order LLM %s save does not cancel confirmed removal read (%s)',
+    async (saveResult, readResult) => {
+      const userId = `llm-reverse-${saveResult}-${readResult}`;
+      signIn(userId);
+      const key = llmKeys.credentials(userId);
+      const before = { configuredProviders: ['google'], revocationGenerations: { google: null } };
+      const removed = { configuredProviders: [], revocationGenerations: { google: 1 } };
+      queryClient.setQueryData(key, before);
+      let resolveRead!: (_value: typeof removed) => void;
+      let rejectRead!: (_error: Error) => void;
+      let readSignal!: AbortSignal;
+      const fetchStatus = vi.fn(({ signal }: { signal: AbortSignal }) => {
+        readSignal ??= signal;
+        return new Promise<typeof removed>((resolve, reject) => {
+          resolveRead = resolve;
+          rejectRead = reject;
+        });
+      });
+      const observer = new QueryObserver(queryClient, {
+        queryKey: key,
+        queryFn: fetchStatus,
+        staleTime: Infinity,
+        retry: false,
+      });
+      let finishSave!: (_value: { provider: 'google'; configured: true }) => void;
+      let failSave!: (_error: Error) => void;
+      vi.mocked(llmClient.saveCredential).mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finishSave = resolve;
+            failSave = reject;
+          }),
+      );
+      wrapper = mountCard('google', 'saved');
+      const updateCard = () => {
+        const result = observer.getCurrentResult();
+        void wrapper?.setProps({
+          credentialState: result.isError
+            ? 'unknown'
+            : result.data?.configuredProviders.includes('google')
+              ? 'saved'
+              : 'missing',
+          credentialGeneration: result.data?.revocationGenerations.google,
+          credentialMetadataReady: result.isSuccess && !result.isStale && !result.isFetching,
+        });
+      };
+      const unsubscribe = observer.subscribe(updateCard);
+      wrapper.vm.draftKey = 'synthetic-key';
+      const save = wrapper.vm.saveKey();
+      await flushPromises();
+      const remove = wrapper.vm.removeKey();
+      await flushPromises();
+      expect(fetchStatus).toHaveBeenCalledTimes(1);
+      if (saveResult === 'success') finishSave({ provider: 'google', configured: true });
+      else
+        failSave(
+          saveResult === 'conflict'
+            ? new CredentialMutationRejected(409)
+            : new CredentialMutationOutcomeUnknown(),
+        );
+      await flushPromises();
+      expect(readSignal.aborted).toBe(false);
+      expect(fetchStatus).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+      if (readResult === 'success') resolveRead(removed);
+      else rejectRead(new Error('synthetic read failure'));
+      await Promise.all([save, remove]);
+      await flushPromises();
+      expect(queryClient.getQueryData(key)).toEqual(readResult === 'success' ? removed : before);
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(readResult === 'failure');
+      expect(observer.getCurrentResult().isError).toBe(readResult === 'failure');
+      expect(wrapper.vm.draftKey).toBe('synthetic-key');
+      expect(wrapper.text()).toContain(
+        readResult === 'success' ? 'No key saved' : 'Key status unknown',
+      );
+      wrapper.unmount();
+      wrapper = mountCard();
+      updateCard();
+      await flushPromises();
+      expect(wrapper.text()).toContain(
+        readResult === 'success' ? 'No key saved' : 'Key status unknown',
+      );
+      if (readResult === 'failure') {
+        fetchStatus.mockRejectedValue(new Error('synthetic read failure'));
+        wrapper.vm.draftKey = 'new-draft';
+        await wrapper.vm.saveKey();
+        expect(llmClient.saveCredential).toHaveBeenCalledTimes(1);
+      }
+      unsubscribe();
+    },
+  );
+
   it('confirmed LLM removal supersedes an in-flight save refresh', async () => {
     signIn('llm-cache-confirmed-removal');
     const key = llmKeys.credentials('llm-cache-confirmed-removal');

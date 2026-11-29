@@ -131,6 +131,7 @@ import {
   llmCredentialOperationKey,
   markCredentialOperationUncertain,
   isCurrentCredentialOperation,
+  credentialOperationHasConfirmedRemoval,
   refreshCredentialMetadata,
 } from '@/utils/credentialOperations';
 import {
@@ -281,7 +282,8 @@ async function saveKey() {
         sameSession(generation, userId) &&
         isCurrentCredentialOperation(opKey, operation),
     );
-    // A settled save can change cached truth even when Remove owns the form.
+    // A confirmed DELETE already covers this key-bearing save.
+    if (credentialOperationHasConfirmedRemoval(opKey, operation)) return;
     const refreshed = await refreshCredentialMetadata<LlmCredentialStatus>(
       queryClient,
       llmKeys.credentials(userId),
@@ -318,8 +320,9 @@ async function saveKey() {
       markCredentialOperationUncertain(opKey, operation);
     }
     if (
-      error instanceof CredentialMutationOutcomeUnknown ||
-      (error instanceof CredentialMutationRejected && error.status === 409)
+      !credentialOperationHasConfirmedRemoval(opKey, operation) &&
+      (error instanceof CredentialMutationOutcomeUnknown ||
+        (error instanceof CredentialMutationRejected && error.status === 409))
     ) {
       await refreshCredentialMetadata(queryClient, llmKeys.credentials(userId));
     }

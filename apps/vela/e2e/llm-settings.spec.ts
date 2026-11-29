@@ -537,12 +537,28 @@ test.describe('LLM Settings - Default model pair', () => {
     apiMock.dictionaryEntries = [dictionaryEntry(SYNTHETIC_USER_A.userId)];
     await gotoSettings(page);
 
-    // Only configured providers appear in the default-model options.
+    // The saved selection remains visible even though Google has no key.
+    await expect(page.getByText('Active: Google • gemini-3.8-flash')).toBeVisible();
+    await expect(page.getByText('No API key saved for Google')).toBeVisible();
+    await expect(page.getByRole('combobox', { name: 'Default model' })).toHaveValue(
+      'Google — gemini-3.8-flash',
+    );
     await page.getByTestId('llm-default-model-select').click();
     await expect(
       page.getByRole('option', { name: 'Google — gemini-3.8-flash', exact: true }),
+    ).toHaveAttribute('aria-selected', 'true');
+    await expect(
+      page.getByRole('option', { name: 'Google — gemini-4-argon', exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole('option', { name: 'OpenAI — gpt-6.1-sol', exact: true }),
     ).toHaveCount(0);
     await page.getByRole('option', { name: 'Anthropic — claude-opus-5-5', exact: true }).click();
+    await expect(page.getByRole('combobox', { name: 'Default model' })).toHaveValue(
+      'Anthropic — claude-opus-5-5',
+    );
+    await expect(page.getByText('Active: Google • gemini-3.8-flash')).toBeVisible();
+    expect(apiMock.profilePuts).toHaveLength(0);
     const putResponse = waitForProfilePut(page);
     await page.getByTestId('llm-default-save').click();
     await putResponse;

@@ -5,7 +5,8 @@
       Configure a TTS provider for pronunciation features. Audio is AI-generated.
     </div>
     <div v-if="uncertainTts" role="alert" class="text-warning">
-      The last change may still complete. Remove the saved TTS key to fence an uncertain save.
+      The last change may still complete. Remove the saved TTS key to fence an uncertain key save.
+      An uncertain settings-only save may still change selections if another key is saved.
     </div>
 
     <div class="row q-col-gutter-md">
@@ -149,7 +150,10 @@ import {
   ttsCredentialOperationKey,
   markCredentialOperationUncertain,
   isCurrentCredentialOperation,
+  credentialOperationHasConfirmedRemoval,
+  credentialMetadataRefreshQueued,
   refreshCredentialMetadata,
+  refreshCredentialMetadataAfterCurrent,
 } from '@/utils/credentialOperations';
 import {
   CredentialMutationOutcomeUnknown,
@@ -360,6 +364,14 @@ const saveSettingsHandler = async () => {
 
   const expectedGeneration = ttsSettingsData.value?.revocationGeneration;
   const queryState = queryClient.getQueryState<TtsSettings>(ttsKeys.settings(userId));
+  if (credentialMetadataRefreshQueued(queryClient, ttsKeys.settings(userId))) {
+    Notify.create({
+      type: 'negative',
+      message: 'Check saved TTS key status, then click Save again.',
+      position: 'top',
+    });
+    return;
+  }
   if (
     apiKey &&
     (ttsSettingsPending.value ||
@@ -382,7 +394,7 @@ const saveSettingsHandler = async () => {
   }
 
   const opKey = ttsCredentialOperationKey(userId);
-  const operation = beginCredentialOperation(opKey, 'save');
+  const operation = beginCredentialOperation(opKey, 'save', !apiKey);
   if (!operation) return;
 
   const generation = authStore.sessionGeneration;
@@ -410,7 +422,11 @@ const saveSettingsHandler = async () => {
       apiKey ? expectedGeneration : undefined,
       () => sameSession() && isCurrent(),
     );
-    // A settled save can change cached truth even when Remove owns the form.
+    if (credentialOperationHasConfirmedRemoval(opKey, operation)) {
+      if (!apiKey)
+        await refreshCredentialMetadataAfterCurrent(queryClient, ttsKeys.settings(userId));
+      return;
+    }
     const refreshed = await refreshCredentialMetadata<TtsSettings>(
       queryClient,
       ttsKeys.settings(userId),
@@ -458,7 +474,11 @@ const saveSettingsHandler = async () => {
       error instanceof CredentialMutationOutcomeUnknown ||
       (error instanceof CredentialMutationRejected && error.status === 409)
     ) {
-      await refreshCredentialMetadata(queryClient, ttsKeys.settings(userId));
+      if (!credentialOperationHasConfirmedRemoval(opKey, operation)) {
+        await refreshCredentialMetadata(queryClient, ttsKeys.settings(userId));
+      } else if (!apiKey) {
+        await refreshCredentialMetadataAfterCurrent(queryClient, ttsKeys.settings(userId));
+      }
     }
     if (!isCurrent() || !sameSession()) return;
     Notify.create({
