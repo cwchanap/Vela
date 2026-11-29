@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 
 vi.mock('aws-amplify/auth', () => ({
   fetchAuthSession: vi.fn(),
@@ -196,6 +198,75 @@ describe('httpJsonAuth', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['PUT', '/api/credentials/llm/google'],
+    ['DELETE', '/api/credentials/llm/google'],
+    ['POST', '/api/tts/settings'],
+    ['DELETE', '/api/tts/settings/key'],
+  ])('refuses redirects for credential %s %s and keeps failures unknown', async (method, url) => {
+    mockFetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },
+    } as any);
+    const sentinel = 'synthetic-secret';
+    const redirected = vi.fn();
+    const fetchMock = vi.fn((_url: RequestInfo, init?: RequestInit) => {
+      if (init?.redirect === 'error') return Promise.reject(new Error(sentinel));
+      redirected();
+      return Promise.resolve({ ok: false, status: 400 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const error = await httpJsonAuth(
+      url,
+      { method, body: method === 'DELETE' ? undefined : sentinel, redirect: 'follow' },
+      'user-a',
+      true,
+    ).catch((value) => value);
+    expect(error).toBeInstanceOf(CredentialMutationOutcomeUnknown);
+    expect(error.message).not.toContain(sentinel);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[1]?.redirect).toBe('error');
+    expect(redirected).not.toHaveBeenCalled();
+  });
+
+  it.each([307, 308])('does not follow an actual loopback HTTP %i redirect', async (status) => {
+    mockFetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },
+    } as any);
+    let sourceCalls = 0;
+    let targetCalls = 0;
+    const server = createServer((req, res) => {
+      if (req.url === '/target') {
+        targetCalls++;
+        res.writeHead(400).end();
+      } else {
+        sourceCalls++;
+        res.writeHead(status, { Location: '/target' }).end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      for (const method of ['PUT', 'POST', 'DELETE']) {
+        const error = await httpJsonAuth(
+          `${origin}/source`,
+          { method, ...(method === 'DELETE' ? {} : { body: 'synthetic-secret' }) },
+          'user-a',
+          true,
+        ).catch((value) => value);
+        expect(error).toBeInstanceOf(CredentialMutationOutcomeUnknown);
+        expect(error.message).not.toContain('synthetic-secret');
+      }
+      expect(sourceCalls).toBe(3);
+      expect(targetCalls).toBe(0);
+      await fetch(`${origin}/source`, { method: 'POST', body: 'synthetic-control' });
+      expect(targetCalls).toBe(1);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
   });
 
   it('requires HTTP 200 for credential mutations without changing other JSON requests', async () => {

@@ -873,8 +873,11 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
     });
   }
 
-  if (path === '/api/tts/settings' && method === 'GET') {
-    if (state.ttsSettingsGetError !== null) {
+  if (
+    (path === '/api/tts/settings' || path === '/api/tts/settings/selection') &&
+    method === 'GET'
+  ) {
+    if (path === '/api/tts/settings' && state.ttsSettingsGetError !== null) {
       return jsonResponse(
         route,
         { error: 'Credential service temporarily unavailable. Please try again.' },
@@ -890,7 +893,9 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
       : 'elevenlabs';
     return jsonResponse(route, {
       hasApiKey: row?.hasApiKey === true,
-      revocationGeneration: state.ttsGenerations.get(authUser.userId) ?? null,
+      ...(path === '/api/tts/settings'
+        ? { revocationGeneration: state.ttsGenerations.get(authUser.userId) ?? null }
+        : {}),
       ...resolveTtsSelection(provider, row?.model ?? null, row?.voiceId ?? null),
     });
   }

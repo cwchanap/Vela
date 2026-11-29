@@ -78,7 +78,7 @@ describe('mobile service provisioning', () => {
     });
 
     expect(getJson).toHaveBeenCalledWith('srs/stats', {});
-    expect(getJson).toHaveBeenCalledWith('tts/settings');
+    expect(getJson).toHaveBeenCalledWith('tts/settings/selection');
     expect(postJson).toHaveBeenCalledWith(
       'tts/generate',
       { vocabularyId: '水:ミズ', text: '水' },

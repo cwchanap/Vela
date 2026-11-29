@@ -5,15 +5,18 @@ import {
   CredentialMutationRejected,
   getAuthHeaders,
   httpJsonAuth,
+  isAccountChangedError,
 } from '../utils/httpClient';
 import {
   effectiveSettingsMatch,
   isRevocationGeneration,
   parseGeneratePronunciationResponse,
   parseTtsAudioUrlResponse,
+  parseTtsSelectionMetadata,
   parseTtsSettings,
   type GeneratePronunciationResponse,
   type TtsSettings,
+  type TtsSelectionMetadata,
   type RevocationGeneration,
 } from '@vela/common';
 
@@ -124,7 +127,7 @@ export async function generatePronunciation(
 ): Promise<TTSResponse> {
   // Fetch current TTS settings to ensure proper cache partitioning
   // This prevents stale audio URLs when settings change in another tab/device
-  const settings = await getTTSSettings(userId);
+  const settings = await getTTSSelection(userId);
   const cacheKey = generateCacheKey(
     userId,
     vocabularyId,
@@ -210,7 +213,7 @@ export async function getAudioUrl(vocabularyId: string, userId: string): Promise
   }
 
   // Fetch current TTS settings to ensure proper cache partitioning
-  const settings = await getTTSSettings(userId);
+  const settings = await getTTSSelection(userId);
   const cacheKey = generateCacheKey(
     userId,
     vocabularyId,
@@ -323,8 +326,22 @@ function assertTtsMutationAcknowledged(value: unknown): void {
  * Get TTS settings for a user
  */
 export async function getTTSSettings(expectedUserId?: string): Promise<TTSSettings> {
-  const data = await httpJsonAuth<unknown>(getApiUrl('tts/settings'), undefined, expectedUserId);
-  return parseTtsSettings(data);
+  try {
+    const data = await httpJsonAuth<unknown>(getApiUrl('tts/settings'), undefined, expectedUserId);
+    return parseTtsSettings(data);
+  } catch (error) {
+    if (isAccountChangedError(error)) throw error;
+    return getTTSSelection(expectedUserId);
+  }
+}
+
+async function getTTSSelection(expectedUserId?: string): Promise<TtsSelectionMetadata> {
+  const data = await httpJsonAuth<unknown>(
+    getApiUrl('tts/settings/selection'),
+    undefined,
+    expectedUserId,
+  );
+  return parseTtsSelectionMetadata(data);
 }
 
 /**

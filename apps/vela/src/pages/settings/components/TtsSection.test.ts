@@ -202,6 +202,38 @@ describe('TtsSection', () => {
     );
   });
 
+  it('retains the same-provider key from a fresh selection while fence status is unknown', async () => {
+    const userId = 'selection-only-retention';
+    authStore.user = { id: userId, email: 'test@example.com', avatar_url: null, preferences: null };
+    authStore.setSession({ user: authStore.user });
+    const selection = {
+      provider: 'elevenlabs',
+      voiceId: 'ErXwobaYiN019PkySvjV',
+      model: 'eleven_v4',
+      hasApiKey: true,
+      revocationGeneration: undefined,
+    };
+    settingsData.value = selection;
+    queryClient.setQueryData(ttsKeys.settings(userId), selection);
+    await flushPromises();
+    expect(wrapper.text()).toContain('Status unknown');
+    wrapper.vm.ttsModel = 'eleven_multilingual_v2';
+    await wrapper.vm.saveSettingsHandler();
+    expect(saveTTSSettings).toHaveBeenCalledWith(
+      'elevenlabs',
+      undefined,
+      selection.voiceId,
+      'eleven_multilingual_v2',
+      userId,
+      undefined,
+      expect.any(Function),
+    );
+    wrapper.vm.ttsApiKeyInput = 'replacement';
+    await wrapper.vm.saveSettingsHandler();
+    expect(saveTTSSettings).toHaveBeenCalledTimes(1);
+    expect(wrapper.vm.ttsApiKeyInput).toBe('replacement');
+  });
+
   it('rejects a save when the displayed selections lag behind fresh query data', async () => {
     const userId = 'round4-lagging-selection';
     authStore.user = { id: userId, email: 'test@example.com', avatar_url: null, preferences: null };

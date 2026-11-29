@@ -168,13 +168,76 @@ describe('LlmProviderCard', () => {
       expect.any(Function),
     );
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: llmKeys.credentials('user-1') });
-    expect(wrapper.vm.draftKey).toBe('');
+    expect(wrapper.vm.draftKey).toBe('sk-test-credential');
     expect(Notify.create).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'warning',
         message: expect.stringContaining('acknowledged'),
       }),
     );
+  });
+
+  it('preserves the first draft when overlapping provider acknowledgements replace its read', async () => {
+    const key = llmKeys.credentials('user-1');
+    const before = {
+      configuredProviders: [] as string[],
+      revocationGenerations: { google: null, openai: null },
+    };
+    const after = {
+      configuredProviders: ['openai'],
+      revocationGenerations: { google: 1, openai: null },
+    };
+    queryClient.setQueryData(key, before);
+    let resolveOld!: (_value: typeof before) => void;
+    let resolveNew!: (_value: typeof after) => void;
+    const fetchStatus = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveOld = resolve)))
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveNew = resolve)));
+    const observer = new QueryObserver(queryClient, {
+      queryKey: key,
+      queryFn: fetchStatus,
+      staleTime: Infinity,
+      retry: false,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    let finishGoogle!: (_value: { provider: 'google'; configured: true }) => void;
+    let finishOpenai!: (_value: { provider: 'openai'; configured: true }) => void;
+    vi.mocked(llmClient.saveCredential)
+      .mockImplementationOnce(() => new Promise((resolve) => (finishGoogle = resolve)))
+      .mockImplementationOnce(() => new Promise((resolve) => (finishOpenai = resolve)));
+    wrapper = mountCard('google', 'missing');
+    const openai = mountCard('openai', 'missing');
+    try {
+      wrapper.vm.draftKey = 'google-draft';
+      openai.vm.draftKey = 'openai-draft';
+      const googleSave = wrapper.vm.saveKey();
+      const openaiSave = openai.vm.saveKey();
+      await flushPromises();
+      finishGoogle({ provider: 'google', configured: true });
+      await flushPromises();
+      expect(fetchStatus).toHaveBeenCalledTimes(1);
+      // Another client removed Google before OpenAI's acknowledgement.
+      finishOpenai({ provider: 'openai', configured: true });
+      await flushPromises();
+      expect(fetchStatus).toHaveBeenCalledTimes(2);
+      resolveOld({
+        configuredProviders: ['google'],
+        revocationGenerations: before.revocationGenerations,
+      });
+      await flushPromises();
+      resolveNew(after);
+      await Promise.all([googleSave, openaiSave]);
+      expect(queryClient.getQueryData(key)).toEqual(after);
+      expect(wrapper.vm.draftKey).toBe('google-draft');
+      expect(openai.vm.draftKey).toBe('');
+      expect(Notify.create).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'positive', message: 'Google API key saved' }),
+      );
+    } finally {
+      unsubscribe();
+      openai.unmount();
+    }
   });
 
   it('cancels a pre-save metadata GET before refetching a first save', async () => {

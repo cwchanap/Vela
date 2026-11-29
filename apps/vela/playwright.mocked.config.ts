@@ -29,6 +29,13 @@ export default defineConfig({
   ],
   use: {
     baseURL: 'http://localhost:9000',
+    launchOptions: {
+      args: [
+        '--disable-background-networking',
+        '--no-proxy-server',
+        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
+      ],
+    },
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
@@ -46,6 +53,7 @@ export default defineConfig({
     env: {
       ...SYNTHETIC_COGNITO_ENV,
       VITE_DEV_MODE: 'false',
+      BROWSER: 'none',
     },
     reuseExistingServer: false,
     timeout: 120 * 1000,

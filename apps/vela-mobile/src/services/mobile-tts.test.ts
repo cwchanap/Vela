@@ -89,13 +89,30 @@ describe('MobileTtsService', () => {
     vi.useRealTimers();
   });
 
+  it('replays server and memory cached audio without reading failed credential status', async () => {
+    api.getJson.mockImplementation(async (path) => {
+      if (path === 'tts/settings') throw new Error('corrupt generation');
+      expect(path).toBe('tts/settings/selection');
+      return CONFIGURED_SETTINGS;
+    });
+    api.postJson.mockResolvedValue(generated(HTTPS_AUDIO, true));
+    const service = createMobileTtsService(api);
+    await expect(service.preparePronunciation(INPUT)).resolves.toMatchObject({
+      source: 'server-cache',
+    });
+    await expect(service.preparePronunciation(INPUT)).resolves.toMatchObject({
+      source: 'memory-cache',
+    });
+    expect(api.postJson).toHaveBeenCalledTimes(1);
+  });
+
   it('uses the default settings timeout and exactly 45 seconds for generation', async () => {
     const service = createMobileTtsService(api);
 
     await service.preparePronunciation(INPUT);
 
     expect(MOBILE_TTS_GENERATE_TIMEOUT_MS).toBe(45_000);
-    expect(api.getJson).toHaveBeenCalledWith('tts/settings');
+    expect(api.getJson).toHaveBeenCalledWith('tts/settings/selection');
     expect(api.postJson).toHaveBeenCalledWith(
       'tts/generate',
       { vocabularyId: '水:ミズ', text: '水' },

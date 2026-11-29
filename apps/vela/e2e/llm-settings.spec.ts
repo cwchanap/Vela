@@ -354,6 +354,40 @@ test.describe('LLM Settings - Credential lifecycle', () => {
 });
 
 test.describe('LLM Settings - Same-provider purpose independence', () => {
+  test('retains TTS selections with unknown fence status but blocks key replacement', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A);
+    apiMock.seedTtsSettings(SYNTHETIC_USER_A, {
+      provider: 'elevenlabs',
+      hasApiKey: true,
+    });
+    apiMock.ttsSettingsGetError = 503;
+    await gotoSettings(page);
+    await expect(page.getByText('Status unknown', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('tts-save')).toBeEnabled();
+    await page.getByTestId('tts-voice-id-input').fill('synthetic-voice');
+    const save = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === '/api/tts/settings' &&
+        response.request().method() === 'POST',
+    );
+    await page.getByTestId('tts-save').click();
+    expect((await save).status()).toBe(200);
+    await expect(page.getByText('Status unknown', { exact: true })).toBeVisible();
+    expect(apiMock.ttsSettingsPosts).toHaveLength(1);
+    expect(apiMock.ttsSettingsPosts[0]?.body).not.toHaveProperty('apiKey');
+    expect(apiMock.ttsSettingsPosts[0]?.body).not.toHaveProperty('expectedGeneration');
+    await page.getByTestId('tts-api-key-input').fill('synthetic-replacement');
+    await page.getByTestId('tts-save').click();
+    await expect(
+      page.getByText('Check saved TTS key status, then click Save again.'),
+    ).toBeVisible();
+    expect(apiMock.ttsSettingsPosts).toHaveLength(1);
+    await expect(page.getByTestId('tts-api-key-input')).toHaveValue('synthetic-replacement');
+  });
+
   test('keeps same-provider LLM and TTS keys independent across save and removal', async ({
     authedPage: page,
     apiMock,

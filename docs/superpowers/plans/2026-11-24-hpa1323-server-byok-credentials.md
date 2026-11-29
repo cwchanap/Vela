@@ -202,6 +202,16 @@ For the mocked browser race, cover **both** a real reload and an independent sec
 
 **Verification before the implementation commit:** run focused tests first, then the full affected local gates. The following commands are for future implementation, not claims about this docs-only revision:
 
+Final local review adds authenticated `GET /api/tts/settings/selection` for
+selection and key-presence only, independent of the fence. Playback uses it;
+Settings may use a fresh selection-only read for blank-key retention when status
+fails, displaying unknown and refusing key-bearing writes without a valid
+generation. Credential mutations refuse redirects; a canceled or failed
+post-save LLM status refresh must preserve its draft. Verify these with the
+explicitly named tests and loopback/mocked browser scope recorded in the local
+fix report. The commands below do not override the current prohibition on broad
+discovery or cleanup tests.
+
 ```bash
 bun --cwd=apps/vela-api test test/credential-sdk-retry.test.ts
 bun --cwd=apps/vela-api test test/dynamodb.test.ts test/routes/credentials.test.ts test/routes/tts.test.ts test/routes/byok-isolation.test.ts
