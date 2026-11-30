@@ -1,6 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach, mock } from 'bun:test';
 import { Hono } from 'hono';
-import type { AuthContext } from '../../src/middleware/auth';
+import type { AuthContext } from '../../src/middleware/auth-impl';
 
 // Mock aws-jwt-verify before importing auth
 const mockVerify = mock(() => Promise.resolve({ sub: 'user-123', email: 'user@example.com' }));
@@ -11,7 +11,7 @@ mock.module('aws-jwt-verify', () => ({
 }));
 
 // Import AFTER mocking so the module uses the mocked CognitoJwtVerifier
-const { requireAuth, initializeAuthVerifier } = await import('../../src/middleware/auth');
+const { requireAuth, initializeAuthVerifier } = await import('../../src/middleware/auth-impl');
 
 /** Captures console.warn output and provides a restore function. */
 function suppressConsoleWarn(): { messages: string[]; restore: () => void } {
