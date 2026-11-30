@@ -1,7 +1,7 @@
 import { Stack, StackProps, Duration } from 'aws-cdk-lib';
 import { Function, Runtime, Code } from 'aws-cdk-lib/aws-lambda';
 import { RestApi, LambdaIntegration, Cors } from 'aws-cdk-lib/aws-apigateway';
-import { PolicyStatement, Effect } from 'aws-cdk-lib/aws-iam';
+import { Policy, PolicyStatement, Effect } from 'aws-cdk-lib/aws-iam';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { AuthStack } from './auth-stack';
@@ -75,11 +75,12 @@ export class ApiStack extends Stack {
         SAVED_SENTENCES_TABLE_NAME: database.savedSentencesTable.tableName,
         TTS_SETTINGS_TABLE_NAME: database.ttsSettingsTable.tableName,
         USER_VOCABULARY_PROGRESS_TABLE_NAME: database.userVocabularyProgressTable.tableName,
+        LLM_CREDENTIALS_TABLE_NAME: database.llmCredentialsTable.tableName,
+        CREDENTIALS_KMS_KEY_ARN: database.credentialsKmsKey.keyArn,
         TTS_AUDIO_BUCKET_NAME: ttsAudioBucketName,
         AURORA_DB_CLUSTER_ARN: database.dbClusterArn,
         AURORA_DB_ENDPOINT: database.dbClusterEndpoint,
         AURORA_DB_NAME: 'vela',
-        ELEVENLABS_API_KEY: process.env.ELEVENLABS_API_KEY || '',
         VITE_COGNITO_USER_POOL_ID: auth.userPool.userPoolId,
         VITE_COGNITO_USER_POOL_CLIENT_ID: auth.userPoolClient.userPoolClientId,
         COGNITO_CLIENT_ID: auth.userPoolClient.userPoolClientId,
@@ -98,8 +99,32 @@ export class ApiStack extends Stack {
     database.gameSessionsTable.grantReadWriteData(apiLambda);
     database.dailyProgressTable.grantReadWriteData(apiLambda);
     database.savedSentencesTable.grantReadWriteData(apiLambda);
-    database.ttsSettingsTable.grantReadWriteData(apiLambda);
     database.userVocabularyProgressTable.grantReadWriteData(apiLambda);
+
+    const apiLambdaRole = apiLambda.role;
+    if (!apiLambdaRole) {
+      throw new Error('VelaApiFunction must have a role for credential permissions');
+    }
+    new Policy(this, 'VelaApiCredentialsPolicy', {
+      roles: [apiLambdaRole],
+      statements: [
+        new PolicyStatement({
+          effect: Effect.ALLOW,
+          actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem', 'dynamodb:Query'],
+          resources: [database.llmCredentialsTable.tableArn],
+        }),
+        new PolicyStatement({
+          effect: Effect.ALLOW,
+          actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
+          resources: [database.ttsSettingsTable.tableArn],
+        }),
+        new PolicyStatement({
+          effect: Effect.ALLOW,
+          actions: ['kms:Encrypt', 'kms:Decrypt'],
+          resources: [database.credentialsKmsKey.keyArn],
+        }),
+      ],
+    });
 
     apiLambda.addToRolePolicy(
       new PolicyStatement({

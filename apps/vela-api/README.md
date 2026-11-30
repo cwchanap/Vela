@@ -28,15 +28,14 @@ Send chat requests to LLM providers (Google Gemini, OpenAI, Anthropic, or OpenRo
     {"role": "assistant", "content": "Hi there!"}
   ],
   "thinking": "low",
-  "maxTokens": 4096,
-  "apiKey": "user-provided key (required for OpenAI/Anthropic)"
+  "maxTokens": 4096
 }
 ```
 
-- Provider, model, and thinking values are validated against the shared `@vela/common` registry; unsupported values are rejected with 400 naming the rejected model. OpenRouter accepts any model ID. `temperature` is no longer accepted.
+- Provider, model, and thinking values are validated against the shared `@vela/common` registry; unsupported values are rejected with 400. Fixed-registry model errors list supported model IDs without reflecting the rejected input. OpenRouter accepts any model ID. `temperature` is no longer accepted.
 - Leading non-user messages (e.g. the web chat greeting) are stripped and all system instructions are combined server-side.
 - `maxTokens` is capped at the chat budget (4096).
-- Credentials: the user-provided `apiKey` takes precedence; Google and OpenRouter fall back to the server-side key only for authenticated requests. OpenAI and Anthropic always require a user-provided key.
+- Credentials: the authenticated user's saved provider credential is resolved on the server. Request-body `apiKey` is rejected; a missing credential returns 400 with `llm_not_configured`, and no shared server-funded fallback is used.
 - Responds with `{ "text": string, "usage": { "inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens" } }`. Vendor payloads, thinking traces, and API keys are never echoed.
 
 ### Chat History API
@@ -108,15 +107,12 @@ Delete a saved sentence.
 
 The following environment variables are required:
 
-### LLM Chat
+### LLM Credentials
 
-**Server-side API keys (recommended):**
+LLM provider keys are user-supplied through the authenticated Settings credential endpoints and stored encrypted. The API does not use shared server-side `GOOGLE_API_KEY` or `OPENROUTER_API_KEY` fallbacks.
 
-- `GOOGLE_API_KEY`: Google Gemini API key for all users (optional)
-- `OPENROUTER_API_KEY`: OpenRouter API key for all users (optional)
-
-If server-side API keys are configured, they will be used for all requests. Users can optionally provide their own API keys in the request body to override server defaults.
-
+- `LLM_CREDENTIALS_TABLE_NAME`: optional DynamoDB table override for per-user/per-provider LLM credential ciphertext; the table resolver defaults to `vela-llm-credentials`, while deployed CDK injects the concrete table name
+- `CREDENTIALS_KMS_KEY_ARN`: required KMS key used to encrypt and decrypt credential submissions; credential operations fail closed when absent
 - `APP_NAME`: Application name for OpenRouter headers
 
 ### AWS Configuration
@@ -169,4 +165,12 @@ This API replaces the original Cloudflare Worker implementation and migrates:
 2. **Chat History functionality** from `apps/vela/src/api/chat-history.ts`
 3. **Worker routing** from `packages/cdk/worker/index.ts`
 
-All endpoints maintain the same interface for backward compatibility with the frontend application.
+Most endpoints maintain their existing frontend interface. The server-side BYOK cutover intentionally changed credential handling: ordinary inference requests no longer accept API keys, and saved keys are managed only through the authenticated credential/TTS settings endpoints.
+
+Authenticated `GET /api/tts/settings/selection` returns only `provider`, `model`,
+`voiceId`, and `hasApiKey`, with a strongly consistent, private no-store read.
+It excludes the revocation generation and key material, so cached-audio lookup
+and same-provider settings-only retention remain usable if a corrupt fence
+prevents `GET /api/tts/settings` from returning credential status. It is not a
+precondition for a key save: those still require a valid generation from the
+status endpoint, and DELETE remains fail-closed.

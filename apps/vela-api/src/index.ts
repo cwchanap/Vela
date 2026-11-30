@@ -11,6 +11,7 @@ import srsRouter from './routes/srs';
 import dictionaryRouter from './routes/dictionary';
 import vocabularyRouter from './routes/vocabulary';
 import createTTSRoute from './routes/tts';
+import { credentials } from './routes/credentials';
 import { dsqlHealth } from './routes/dsql-health';
 import type { Env } from './types';
 import { buildEnv } from './env';
@@ -126,6 +127,9 @@ app.route('/api/profiles', profiles);
 
 const tts = createTTSRoute(appEnv);
 app.route('/api/tts', tts);
+
+// Mount server-side credential management routes
+app.route('/api/credentials', credentials);
 
 // Mount the auth routes
 app.route('/api/auth', auth);

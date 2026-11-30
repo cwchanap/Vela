@@ -3,6 +3,7 @@ import {
   ChatHistoryItemSchema,
   ChatMessageSchema,
   LLMBridgeRequestSchema,
+  AnalyzeSentenceRequestSchema,
   jlptField,
   UserIdQuerySchema,
   ThreadIdQuerySchema,
@@ -222,6 +223,42 @@ describe('LLMBridgeRequestSchema', () => {
       appName: 'vela',
     });
     expect(result.success).toBe(true);
+  });
+
+  test('rejects a retired client apiKey with a fixed redacted message', () => {
+    const sentinel = 'sk-validation-sentinel';
+    const result = LLMBridgeRequestSchema.safeParse({
+      provider: 'google',
+      prompt: 'Hello',
+      apiKey: sentinel,
+    });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.message).toBe('API keys must be configured in Settings');
+    expect(JSON.stringify(result.error?.issues)).not.toContain(sentinel);
+  });
+});
+
+describe('AnalyzeSentenceRequestSchema', () => {
+  test('rejects a retired client apiKey with a fixed redacted message', () => {
+    const sentinel = 'sk-analysis-sentinel';
+    const result = AnalyzeSentenceRequestSchema.safeParse({
+      sentence: '日本語',
+      provider: 'google',
+      apiKey: sentinel,
+    });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.message).toBe('API keys must be configured in Settings');
+    expect(JSON.stringify(result.error?.issues)).not.toContain(sentinel);
+  });
+
+  test('does not echo unsupported provider input', () => {
+    const sentinel = 'sk-provider-sentinel';
+    const result = AnalyzeSentenceRequestSchema.safeParse({
+      sentence: '日本語',
+      provider: sentinel,
+    });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.message).not.toContain(sentinel);
   });
 });
 

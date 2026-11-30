@@ -153,7 +153,7 @@ describe('normalizeLlmRequest — prompt handling', () => {
 });
 
 describe('normalizeLlmRequest — model validation', () => {
-  test('rejects a model from a different provider with the model ID in the error', () => {
+  test('rejects a model from a different provider without reflecting the rejected ID', () => {
     const result = normalizeLlmRequest({
       provider: 'google',
       model: 'gpt-5.6-sol',
@@ -163,7 +163,7 @@ describe('normalizeLlmRequest — model validation', () => {
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.status).toBe(400);
-      expect(result.error).toContain('gpt-5.6-sol');
+      expect(result.error).not.toContain('gpt-5.6-sol');
       expect(result.error).toContain('gemini-3.8-flash');
     }
   });
@@ -178,7 +178,7 @@ describe('normalizeLlmRequest — model validation', () => {
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.status).toBe(400);
-      expect(result.error).toContain('gemini-2.5-flash-lite');
+      expect(result.error).not.toContain('gemini-2.5-flash-lite');
       expect(result.error).toContain('gemini-4-argon');
     }
   });
@@ -236,7 +236,7 @@ describe('normalizeLlmRequest — thinking/effort resolution', () => {
     expect(value.effort).toBe('xhigh');
   });
 
-  test('rejects an unsupported effort with the model ID in the error', () => {
+  test('rejects an unsupported effort without reflecting the rejected value', () => {
     const google = normalizeLlmRequest({
       provider: 'google',
       model: 'gemini-3.8-flash',
@@ -247,7 +247,7 @@ describe('normalizeLlmRequest — thinking/effort resolution', () => {
     if (!google.ok) {
       expect(google.status).toBe(400);
       expect(google.error).toContain('gemini-3.8-flash');
-      expect(google.error).toContain('max');
+      expect(google.error).not.toContain('max');
     }
 
     const solWithoutNone = normalizeLlmRequest({
@@ -259,7 +259,7 @@ describe('normalizeLlmRequest — thinking/effort resolution', () => {
     expect(solWithoutNone.ok).toBe(false);
     if (!solWithoutNone.ok) {
       expect(solWithoutNone.error).toContain('gpt-6.1-sol');
-      expect(solWithoutNone.error).toContain('none');
+      expect(solWithoutNone.error).not.toContain('none');
     }
 
     const anthropicWithoutNone = normalizeLlmRequest({

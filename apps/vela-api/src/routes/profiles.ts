@@ -16,6 +16,7 @@ import type { Env } from '../types';
 import { profiles as profilesDB, type Profile } from '../dynamodb';
 import { requireAuth, type AuthContext } from '../middleware/auth';
 import { UserIdQuerySchema } from '../validation';
+import { sanitizeError } from '../utils/sanitize-error';
 
 // Validation schemas
 const UpdateProfileSchema = z.object({
@@ -86,7 +87,7 @@ const createProfilesRoute = (env: Env) => {
       const sanitized = sanitizePreferencesForRead(rawPreferences);
 
       if (!sanitized) {
-        console.error('Invalid preferences data for user_id:', user_id);
+        console.error('Invalid preferences data');
         return c.json({ error: 'Invalid preferences data' }, 500);
       }
 
@@ -100,103 +101,115 @@ const createProfilesRoute = (env: Env) => {
           : profile,
       });
     } catch (e) {
-      console.error('profiles get error', e);
-      const msg = e instanceof Error ? e.message : 'Unknown error';
-      return c.json({ error: msg }, 500);
+      console.error('profiles get error', sanitizeError(e, 'profile_get'));
+      return c.json({ error: 'Failed to load profile' }, 500);
     }
   });
 
-  profiles.put('/update', zValidator('json', UpdateProfileSchema), async (c) => {
-    try {
-      // Use authenticated user's ID from context instead of trusting client-supplied user_id
-      const authenticatedUserId = c.get('userId');
-      const profileData = c.req.valid('json');
-      // llm_write_contract is request metadata: destructured out, never stored.
-      const { user_id, expected_preferences_version, llm_write_contract, ...updates } = profileData;
-
-      // Authorization check: ensure client can only update their own profile
-      if (user_id !== authenticatedUserId) {
-        return c.json({ error: "Forbidden: Cannot update another user's profile" }, 403);
+  profiles.put(
+    '/update',
+    zValidator('json', UpdateProfileSchema, (result, c) => {
+      if (!result.success) {
+        return c.json({ error: 'Invalid profile update' }, 400);
       }
+    }),
+    async (c) => {
+      try {
+        // Use authenticated user's ID from context instead of trusting client-supplied user_id
+        const authenticatedUserId = c.get('userId');
+        const profileData = c.req.valid('json');
+        // llm_write_contract is request metadata: destructured out, never stored.
+        const { user_id, expected_preferences_version, llm_write_contract, ...updates } =
+          profileData;
 
-      // Normalize preferences if they are being updated
-      if (updates.preferences) {
-        if (expected_preferences_version === undefined) {
-          return c.json({ error: 'Reload your profile before saving preferences' }, 428);
+        // Authorization check: ensure client can only update their own profile
+        if (user_id !== authenticatedUserId) {
+          return c.json({ error: "Forbidden: Cannot update another user's profile" }, 403);
         }
-        updates.preferences = normalizePreferences(updates.preferences);
 
-        // Validate the normalized preferences before persisting
-        const parsedPreferences = PreferencesSchema.safeParse(updates.preferences);
-
-        if (!parsedPreferences.success) {
-          console.error('Invalid preferences data for user_id:', user_id, parsedPreferences.error);
-          return c.json({ error: 'Invalid preferences data' }, 400);
-        }
-
-        updates.preferences = parsedPreferences.data;
-        const existing = await profilesDB.get(user_id);
-        // A tab that read an older API cannot prove its LLM snapshot is
-        // complete, so refuse LLM changes without the write marker. Old tabs
-        // still send their full cached preferences on unrelated saves, so if
-        // llm matches what GET would return for the stored profile, ignore it
-        // and let preserveStoredLlm retain the raw stored subtree.
-        if (replacesLlm(updates.preferences) && llm_write_contract === undefined) {
-          if (
-            updates.preferences.llm !== undefined &&
-            !llmMatchesReadSnapshot(updates.preferences.llm, existing?.preferences)
-          ) {
-            return c.json({ error: 'Reload the app before saving LLM settings' }, 428);
+        // Normalize preferences if they are being updated
+        if (updates.preferences) {
+          if (expected_preferences_version === undefined) {
+            return c.json({ error: 'Reload your profile before saving preferences' }, 428);
           }
-          delete (updates.preferences as Record<string, unknown>).llm;
-        }
-        preserveStoredLlm(updates.preferences as Record<string, unknown>, existing?.preferences);
-      }
+          updates.preferences = normalizePreferences(updates.preferences);
 
-      // Add updated_at timestamp
-      const timestampedUpdates = { ...updates, updated_at: new Date().toISOString() };
-      const updatedProfile = updates.preferences
-        ? await profilesDB.update(user_id, timestampedUpdates, expected_preferences_version)
-        : await profilesDB.update(user_id, timestampedUpdates);
+          // Validate the normalized preferences before persisting
+          const parsedPreferences = PreferencesSchema.safeParse(updates.preferences);
 
-      if (updatedProfile) {
-        // Response metadata read from storage is never trusted. Strip it
-        // before handling the committed record and add it back only after
-        // sanitization succeeds.
-        delete updatedProfile.preferences_read_contract;
-        // The update already committed, so a malformed stored preference must
-        // not turn this success response into an error. Sanitize when possible
-        // (including profiles with no stored preferences yet) and fall back to
-        // the committed record otherwise. Only a complete, sanitized response
-        // advertises the read contract.
-        try {
-          const sanitized = sanitizePreferencesForRead(updatedProfile.preferences);
-          if (sanitized) {
-            updatedProfile.preferences = sanitized.preferences;
-            if (sanitized.isCompleteLlmSnapshot) {
-              updatedProfile.preferences_read_contract = PREFERENCES_READ_CONTRACT;
+          if (!parsedPreferences.success) {
+            console.error('Invalid preferences data');
+            return c.json({ error: 'Invalid preferences data' }, 400);
+          }
+
+          updates.preferences = parsedPreferences.data;
+          const existing = await profilesDB.get(user_id);
+          // A tab that read an older API cannot prove its LLM snapshot is
+          // complete, so refuse LLM changes without the write marker. Old tabs
+          // still send their full cached preferences on unrelated saves, so if
+          // llm matches what GET would return for the stored profile, ignore it
+          // and let preserveStoredLlm retain the non-secret projection.
+          if (replacesLlm(updates.preferences) && llm_write_contract === undefined) {
+            if (
+              updates.preferences.llm !== undefined &&
+              !llmMatchesReadSnapshot(updates.preferences.llm, existing?.preferences)
+            ) {
+              return c.json({ error: 'Reload the app before saving LLM settings' }, 428);
             }
-          } else {
-            console.error('Committed preferences failed sanitization for user_id:', user_id);
+            delete (updates.preferences as Record<string, unknown>).llm;
           }
-        } catch (sanitizeError) {
-          console.error(
-            'Preferences sanitization threw for committed profile, user_id:',
-            user_id,
-            sanitizeError,
-          );
+          preserveStoredLlm(updates.preferences as Record<string, unknown>, existing?.preferences);
         }
+
+        // Add updated_at timestamp
+        const timestampedUpdates = { ...updates, updated_at: new Date().toISOString() };
+        let updatedProfile = updates.preferences
+          ? await profilesDB.update(user_id, timestampedUpdates, expected_preferences_version)
+          : await profilesDB.update(user_id, timestampedUpdates);
+
+        if (updatedProfile) {
+          // Response metadata read from storage is never trusted. Strip it
+          // before handling the committed record and add it back only after
+          // sanitization succeeds.
+          delete updatedProfile.preferences_read_contract;
+          // The update already committed, so a malformed stored preference must
+          // not turn this success response into an error. Sanitize when possible
+          // (including profiles with no stored preferences yet) and fall back to
+          // a projection without preferences otherwise. Only a complete,
+          // sanitized response advertises the read contract.
+          const responseProfile = { ...updatedProfile };
+          try {
+            const sanitized = sanitizePreferencesForRead(updatedProfile.preferences);
+            if (sanitized) {
+              responseProfile.preferences = sanitized.preferences;
+              if (sanitized.isCompleteLlmSnapshot) {
+                responseProfile.preferences_read_contract = PREFERENCES_READ_CONTRACT;
+              }
+            } else {
+              console.error('Committed preferences failed sanitization');
+              delete responseProfile.preferences;
+              delete responseProfile.preferences_read_contract;
+            }
+          } catch (sanitizeFailure) {
+            console.error(
+              'Preferences sanitization threw for committed profile',
+              sanitizeError(sanitizeFailure, 'profile_sanitize'),
+            );
+            delete responseProfile.preferences;
+            delete responseProfile.preferences_read_contract;
+          }
+          updatedProfile = responseProfile;
+        }
+        return c.json({ success: true, profile: updatedProfile });
+      } catch (e) {
+        if (e instanceof Error && e.name === 'ConditionalCheckFailedException') {
+          return c.json({ error: 'Preferences changed elsewhere' }, 409);
+        }
+        console.error('profiles update error', sanitizeError(e, 'profile_update'));
+        return c.json({ error: 'Failed to update profile' }, 500);
       }
-      return c.json({ success: true, profile: updatedProfile });
-    } catch (e) {
-      if (e instanceof Error && e.name === 'ConditionalCheckFailedException') {
-        return c.json({ error: 'Preferences changed elsewhere' }, 409);
-      }
-      console.error('profiles update error', e);
-      const msg = e instanceof Error ? e.message : 'Unknown error';
-      return c.json({ error: msg }, 500);
-    }
-  });
+    },
+  );
 
   profiles.post(
     '/create',
@@ -265,9 +278,8 @@ const createProfilesRoute = (env: Env) => {
 
         return c.json({ success: true });
       } catch (e) {
-        console.error('profiles create error', e);
-        const msg = e instanceof Error ? e.message : 'Unknown error';
-        return c.json({ error: msg }, 500);
+        console.error('profiles create error', sanitizeError(e, 'profile_create'));
+        return c.json({ error: 'Failed to create profile' }, 500);
       }
     },
   );

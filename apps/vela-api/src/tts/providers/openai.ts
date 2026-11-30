@@ -28,7 +28,7 @@ export const OPENAI_REALTIME_MAX_PAYLOAD_BYTES = MAX_TTS_AUDIO_BASE64_CHARS + 64
 function createRealtimeClient(apiKey: string, model: string): OpenAIRealtimeWS {
   return new OpenAIRealtimeWS(
     { model, options: { maxPayload: OPENAI_REALTIME_MAX_PAYLOAD_BYTES } },
-    new OpenAI({ apiKey }),
+    new OpenAI({ apiKey, logLevel: 'off' }),
   );
 }
 

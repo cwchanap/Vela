@@ -120,7 +120,10 @@ export function createOpenAiMapper(): VendorEventMapper<OpenAiStreamEvent> {
 export async function* streamOpenAiResponses(
   input: LlmStreamInput,
   createClient: SdkClientFactory<OpenAI> = (apiKey) =>
-    new OpenAI({ apiKey: apiKey, maxRetries: 0 }),
+    // Payload logging off: OPENAI_LOG=debug would otherwise let the SDK log
+    // raw upstream error bodies (non-JSON error text) before the adapter's
+    // sanitizeProviderError runs.
+    new OpenAI({ apiKey: apiKey, maxRetries: 0, logLevel: 'off' }),
 ): AsyncIterable<LlmEvent> {
   const mapper = createOpenAiMapper();
   const signal = withRequestTimeout(input.signal);
