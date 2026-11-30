@@ -363,6 +363,8 @@ describe('AIChatPage', () => {
     global.fetch = originalFetch;
     // An offline pin must never leak into later tests' refetches.
     onlineManager.setOnline(true);
+    // A hidden-tab pin must never leak into later tests' focus handling.
+    focusManager.setFocused(undefined);
   });
 
   // Type definition for mock user
@@ -867,6 +869,54 @@ describe('AIChatPage', () => {
       ).toBe(true);
       expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
       onlineManager.setOnline(true);
+    });
+
+    it('surfaces a failed save while hidden and offline and leaves no paused mutation', async () => {
+      // The production client retries mutations once; mirror that here so a
+      // hidden-tab pause would strand the send (the shared test client runs
+      // mutations with retry unset). retryDelay 0 keeps any resume instant.
+      queryClient = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+          mutations: { retry: 1, retryDelay: 0 },
+        },
+      });
+      const saveGate = deferred<void>();
+      saveDelay = saveGate.promise;
+      mockLLMResponse('Reply despite hidden offline save');
+      mountComponent();
+      const chatStore = useChatStore();
+      await flushPromises();
+
+      const sendPromise = sendMessage('hidden offline save');
+      await vi.waitFor(() => {
+        expect(saveBodies.some((body) => body.is_user === true)).toBe(true);
+      });
+
+      // The save is on the wire when the tab hides and the connection drops;
+      // fail the attempt, then return to the tab while still offline. A
+      // retried mutation pauses on the focus gate and only reconnect resumes
+      // it — the composer would stay locked with no error.
+      onlineManager.setOnline(false);
+      focusManager.setFocused(false);
+      saveGate.reject(new Error('network down'));
+      await sendPromise;
+      await vi.waitFor(() => expect(chatStore.isLoading).toBe(false), { timeout: 3000 });
+      focusManager.setFocused(true);
+      await flushPromises();
+
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'warning', message: 'Failed to save chat history' }),
+      );
+      // The save settled on its first failure — no retry exists to pause,
+      // so no paused mutation lingers in the cache.
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(queryClient.isMutating()).toBe(0);
+      expect(
+        chatStore.messages.some((m) => m.content === 'Reply despite hidden offline save'),
+      ).toBe(true);
+      onlineManager.setOnline(true);
+      focusManager.setFocused(undefined);
     });
 
     it('should keep the AI reply when the assistant save fails', async () => {
