@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   LLM_PROVIDER_REGISTRY,
   LLM_PROVIDERS,
+  parseExpectedGeneration,
   type LlmCredentialMutationResult,
   type LlmCredentialStatus,
   type LlmEvent,
@@ -126,6 +127,32 @@ describe('LLM_PROVIDER_REGISTRY', () => {
       expect(openrouter.defaultModel).toBe('openai/gpt-oss-20b:free');
       expect(openrouter.cacheTtlSeconds).toBeNull();
     });
+  });
+});
+
+describe('parseExpectedGeneration', () => {
+  it.each([
+    ['0', 0],
+    ['1', 1],
+    ['9007199254740991', Number.MAX_SAFE_INTEGER],
+  ] as const)('parses canonical generation string %s losslessly', (input, expected) => {
+    expect(parseExpectedGeneration(input)).toBe(expected);
+  });
+
+  it('parses explicit null as an absent precondition', () => {
+    expect(parseExpectedGeneration(null)).toBeNull();
+  });
+
+  it.each([
+    ['an above-safe-integer string', '9007199254740992'],
+    ['a numeric string that cannot round-trip through Number', '9007199254740993'],
+    ['a negative string', '-1'],
+    ['a leading-zero string', '01'],
+    ['a decimal string', '1.0'],
+    ['a number input', 1],
+    ['an undefined input', undefined],
+  ] as const)('rejects %s', (_caseName, input) => {
+    expect(parseExpectedGeneration(input)).toBeUndefined();
   });
 });
 
