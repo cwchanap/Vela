@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import type { OpenAI } from 'openai';
+import OpenAI from 'openai';
 import {
   createOpenAiMapper,
   streamOpenAiResponses,
@@ -267,5 +267,47 @@ describe('openai adapter', () => {
       { type: 'text', text: 'partial' },
       { type: 'error', message: 'OpenAI request timed out' },
     ]);
+  });
+
+  test('real SDK logs no raw upstream error body when payload logging is off', async () => {
+    // Real openai SDK with a mocked transport: at 'debug' level — what
+    // OPENAI_LOG=debug selects — the SDK logs a non-JSON upstream error body
+    // verbatim before the adapter's sanitizeProviderError runs. Unique logger
+    // objects avoid the SDK's module-global console cache.
+    const SENTINEL = 'sk-SENTINEL-UPSTREAM-ECHO-7f3a2b';
+    const makeClient = (options: Record<string, unknown>) => {
+      const logged: unknown[][] = [];
+      const logger = {
+        error: (...args: unknown[]) => logged.push(args),
+        warn: (...args: unknown[]) => logged.push(args),
+        info: (...args: unknown[]) => logged.push(args),
+        debug: (...args: unknown[]) => logged.push(args),
+      };
+      const client = new OpenAI({
+        apiKey: 'o-key',
+        maxRetries: 0,
+        fetch: async () =>
+          new Response(`upstream failure echoing saved key material ${SENTINEL}`, {
+            status: 400,
+            headers: { 'content-type': 'text/plain' },
+          }),
+        ...options,
+        logger,
+      });
+      return { client, logged };
+    };
+
+    // SDK debug level (OPENAI_LOG=debug): the raw error body IS logged — the
+    // reason the adapter must disable payload logging.
+    const sdkDebug = makeClient({ logLevel: 'debug' });
+    await collectEvents(streamOpenAiResponses(baseInput, () => sdkDebug.client));
+    expect(JSON.stringify(sdkDebug.logged)).toContain(SENTINEL);
+
+    // logLevel 'off' — the adapter's construction: nothing raw reaches the
+    // logger and the failure still surfaces as one sanitized error event.
+    const silenced = makeClient({ logLevel: 'off' });
+    const events = await collectEvents(streamOpenAiResponses(baseInput, () => silenced.client));
+    expect(events).toEqual([{ type: 'error', message: 'OpenAI request failed (400)' }]);
+    expect(JSON.stringify(silenced.logged)).not.toContain(SENTINEL);
   });
 });

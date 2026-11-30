@@ -17,6 +17,7 @@ let gameSessions: typeof import('../src/dynamodb').gameSessions;
 let dailyProgress: typeof import('../src/dynamodb').dailyProgress;
 let myDictionaries: typeof import('../src/dynamodb').myDictionaries;
 let ttsSettings: typeof import('../src/dynamodb').ttsSettings;
+let llmCredentials: typeof import('../src/dynamodb').llmCredentials;
 const globalMock = globalThis as typeof globalThis & {
   __dynamoMockSend?: ReturnType<typeof vi.fn>;
   __dynamoMockPutCommand?: ReturnType<typeof vi.fn>;
@@ -105,6 +106,7 @@ vi.mock('@aws-sdk/lib-dynamodb', () => ({
   dailyProgress,
   myDictionaries,
   ttsSettings,
+  llmCredentials,
 } = await import('../src/dynamodb'));
 
 describe('DynamoDB Operations', () => {
@@ -1243,12 +1245,220 @@ describe('DynamoDB Operations', () => {
     });
   });
 
+  describe('LLM Credentials', () => {
+    test('paginates same-image presence and generation without returning ciphertext', async () => {
+      mockSend
+        .mockResolvedValueOnce({
+          Items: [
+            {
+              provider: 'google',
+              revocation_generation: 1,
+              encrypted_api_key: new Uint8Array([1]),
+            },
+          ],
+          LastEvaluatedKey: { user_id: mockUserId, provider: 'google' },
+        })
+        .mockResolvedValueOnce({
+          Items: [{ provider: 'openai' }],
+          LastEvaluatedKey: undefined,
+        });
+
+      const result = await llmCredentials.listMetadata(mockUserId);
+      expect(result).toEqual([
+        { provider: 'google', generation: 1, configured: true },
+        { provider: 'openai', generation: null, configured: false },
+      ]);
+      expect(mockQueryCommand).toHaveBeenCalledTimes(2);
+      expect(mockQueryCommand.mock.calls[1][0]).toEqual(
+        expect.objectContaining({
+          ExclusiveStartKey: { user_id: mockUserId, provider: 'google' },
+          ProjectionExpression: '#provider, revocation_generation, encrypted_api_key',
+        }),
+      );
+      for (const [input] of mockQueryCommand.mock.calls) {
+        expect(input).toMatchObject({
+          TableName: 'vela-llm-credentials',
+          KeyConditionExpression: 'user_id = :userId',
+          ExpressionAttributeValues: { ':userId': mockUserId },
+          ConsistentRead: true,
+        });
+      }
+      expect(JSON.stringify(result)).not.toContain('encrypted_api_key');
+    });
+
+    test.each([null, '1', -1, 0.5, Number.MAX_SAFE_INTEGER + 1, {}])(
+      'fails closed for corrupt persisted LLM generation %s',
+      async (generation) => {
+        mockSend.mockResolvedValueOnce({
+          Items: [{ provider: 'openai', revocation_generation: generation }],
+        });
+        await expect(llmCredentials.listMetadata(mockUserId)).rejects.toThrow(
+          'DynamoDB operation failed',
+        );
+      },
+    );
+
+    test('gets one credential by user and provider with a strongly consistent read', async () => {
+      const ciphertext = new Uint8Array([1, 2, 3]);
+      mockSend.mockResolvedValueOnce({
+        Item: {
+          user_id: mockUserId,
+          provider: 'openai',
+          encrypted_api_key: ciphertext,
+          created_at: 1,
+          updated_at: 2,
+        },
+      });
+
+      const result = await llmCredentials.get(mockUserId, 'openai');
+
+      expect(mockGetCommand).toHaveBeenCalledWith(
+        expect.objectContaining({
+          TableName: 'vela-llm-credentials',
+          Key: { user_id: mockUserId, provider: 'openai' },
+          ConsistentRead: true,
+        }),
+      );
+      expect(result?.encrypted_api_key).toBe(ciphertext);
+    });
+
+    test('get normalizes a stored revocation generation and rejects a corrupt one', async () => {
+      mockSend.mockResolvedValueOnce({
+        Item: {
+          user_id: mockUserId,
+          provider: 'openai',
+          encrypted_api_key: new Uint8Array([1]),
+          revocation_generation: 4,
+        },
+      });
+      const result = await llmCredentials.get(mockUserId, 'openai');
+      expect(result?.revocation_generation).toBe(4);
+
+      mockSend.mockResolvedValueOnce({
+        Item: {
+          user_id: mockUserId,
+          provider: 'openai',
+          encrypted_api_key: new Uint8Array([1]),
+          revocation_generation: 'corrupt',
+        },
+      });
+      await expect(llmCredentials.get(mockUserId, 'openai')).rejects.toThrow(
+        'DynamoDB operation failed',
+      );
+    });
+
+    test('getRevocationGeneration reads only the fence with a consistent read', async () => {
+      mockSend.mockResolvedValueOnce({ Item: { revocation_generation: 7 } });
+      await expect(llmCredentials.getRevocationGeneration(mockUserId, 'openai')).resolves.toBe(7);
+      expect(mockGetCommand).toHaveBeenCalledWith(
+        expect.objectContaining({
+          TableName: 'vela-llm-credentials',
+          Key: { user_id: mockUserId, provider: 'openai' },
+          ConsistentRead: true,
+          ProjectionExpression: 'revocation_generation',
+        }),
+      );
+
+      mockSend.mockResolvedValueOnce({ Item: undefined });
+      await expect(
+        llmCredentials.getRevocationGeneration(mockUserId, 'openai'),
+      ).resolves.toBeNull();
+      mockSend.mockResolvedValueOnce({ Item: {} });
+      await expect(
+        llmCredentials.getRevocationGeneration(mockUserId, 'openai'),
+      ).resolves.toBeNull();
+    });
+
+    test('puts scoped binary ciphertext in one update while preserving created_at', async () => {
+      mockSend.mockResolvedValueOnce({});
+      const ciphertext = new Uint8Array([9, 8, 7, 6]);
+
+      await llmCredentials.put({
+        user_id: mockUserId,
+        provider: 'anthropic',
+        encrypted_api_key: ciphertext,
+        expectedGeneration: null,
+      });
+
+      expect(mockUpdateCommand).toHaveBeenCalledTimes(1);
+      const input = mockUpdateCommand.mock.calls[0][0];
+      expect(input).toEqual(
+        expect.objectContaining({
+          TableName: 'vela-llm-credentials',
+          Key: { user_id: mockUserId, provider: 'anthropic' },
+        }),
+      );
+      expect(input.UpdateExpression).toBe(
+        'SET encrypted_api_key = :encrypted_api_key, updated_at = :updated_at, created_at = if_not_exists(created_at, :created_at)',
+      );
+      expect(input.ExpressionAttributeValues[':encrypted_api_key']).toBe(ciphertext);
+      expect(typeof input.ExpressionAttributeValues[':created_at']).toBe('number');
+      expect(typeof input.ExpressionAttributeValues[':updated_at']).toBe('number');
+      expect(input.ExpressionAttributeValues).not.toHaveProperty(':api_key');
+    });
+
+    test('deletes an absent LLM credential by creating a generation tombstone', async () => {
+      mockSend.mockResolvedValueOnce({}).mockResolvedValueOnce({});
+
+      await llmCredentials.delete(mockUserId, 'openrouter');
+
+      expect(mockDeleteCommand).not.toHaveBeenCalled();
+      expect(mockGetCommand).toHaveBeenCalledWith(
+        expect.objectContaining({ ConsistentRead: true }),
+      );
+      expect(mockUpdateCommand).toHaveBeenCalledWith(
+        expect.objectContaining({
+          TableName: 'vela-llm-credentials',
+          Key: { user_id: mockUserId, provider: 'openrouter' },
+          ConditionExpression: 'attribute_not_exists(revocation_generation)',
+          UpdateExpression: 'SET revocation_generation = :next_generation REMOVE encrypted_api_key',
+          ExpressionAttributeValues: { ':next_generation': 1 },
+        }),
+      );
+    });
+
+    test('sanitizes secret-bearing DynamoDB error names and messages', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const SECRET_MARKER = 'sk-dynamodb-error-secret-XYZ';
+      const storageError = new Error(`storage body contained ${SECRET_MARKER}`);
+      storageError.name = `HostileDynamoError:${SECRET_MARKER}`;
+      mockSend.mockRejectedValueOnce(storageError);
+
+      await expect(llmCredentials.get(mockUserId, 'openai')).rejects.toThrow(
+        'DynamoDB operation failed',
+      );
+
+      const serializedLogs = errorSpy.mock.calls
+        .flat()
+        .map((entry) => (typeof entry === 'string' ? entry : JSON.stringify(entry)))
+        .join('\n');
+      expect(serializedLogs).not.toContain(SECRET_MARKER);
+      errorSpy.mockRestore();
+    });
+  });
+
   describe('TTS Settings', () => {
-    test('should get TTS settings by userId', async () => {
+    test('selection read is strongly consistent and carries the revocation fence', async () => {
+      mockSend.mockResolvedValueOnce({ Item: undefined });
+      await ttsSettings.getSettings(mockUserId);
+      expect(mockGetCommand).toHaveBeenCalledTimes(1);
+      const command = mockGetCommand.mock.calls[0][0];
+      expect(command).toMatchObject({
+        TableName: 'vela-tts-settings',
+        Key: { user_id: mockUserId },
+        ConsistentRead: true,
+      });
+      // /generate snapshots this fence with the ciphertext so a post-decrypt
+      // re-check can detect a removal that landed mid-request.
+      expect(command.ProjectionExpression).toContain('revocation_generation');
+    });
+
+    test('should get TTS settings by userId with a strongly consistent read', async () => {
+      const ciphertext = new Uint8Array([1, 2, 3]);
       const mockTtsSettings = {
         user_id: mockUserId,
         provider: 'elevenlabs',
-        api_key: 'key-123',
+        encrypted_api_key: ciphertext,
         voice_id: 'voice-1',
         model: null,
       };
@@ -1266,24 +1476,35 @@ describe('DynamoDB Operations', () => {
       expect(result).toEqual(mockTtsSettings);
     });
 
-    test('should put TTS settings', async () => {
+    test('put writes provider, ciphertext, voice, and model in one update and removes legacy api_key', async () => {
       mockSend.mockResolvedValueOnce({});
-      const settings = {
+      const ciphertext = new Uint8Array([9, 8, 7]);
+
+      await ttsSettings.put({
         user_id: mockUserId,
         provider: 'elevenlabs',
-        api_key: 'new-key',
+        encrypted_api_key: ciphertext,
+        expectedGeneration: null,
         voice_id: 'voice-2',
-        model: 'eleven_monolingual_v1',
-      };
+        model: 'eleven_multilingual_v2',
+      });
 
-      await ttsSettings.put(settings);
-
-      expect(mockUpdateCommand).toHaveBeenCalledWith(
+      expect(mockUpdateCommand).toHaveBeenCalledTimes(1);
+      const input = mockUpdateCommand.mock.calls[0][0];
+      expect(input).toEqual(
         expect.objectContaining({
           TableName: 'vela-tts-settings',
           Key: { user_id: mockUserId },
         }),
       );
+      expect(input.UpdateExpression).toBe(
+        'SET #provider = :provider, encrypted_api_key = :encrypted_api_key, voice_id = :voice_id, #model = :model, updated_at = :updated_at, created_at = if_not_exists(created_at, :created_at) REMOVE api_key',
+      );
+      expect(input.ExpressionAttributeValues[':provider']).toBe('elevenlabs');
+      expect(input.ExpressionAttributeValues[':encrypted_api_key']).toBe(ciphertext);
+      expect(input.ExpressionAttributeValues[':voice_id']).toBe('voice-2');
+      expect(input.ExpressionAttributeValues[':model']).toBe('eleven_multilingual_v2');
+      expect(input.ExpressionAttributeValues).not.toHaveProperty(':api_key');
     });
 
     test('should throw when user_id missing', async () => {
@@ -1291,7 +1512,8 @@ describe('DynamoDB Operations', () => {
         ttsSettings.put({
           user_id: '',
           provider: 'elevenlabs',
-          api_key: 'key',
+          encrypted_api_key: new Uint8Array([1]),
+          expectedGeneration: null,
           voice_id: null,
           model: null,
         }),
@@ -1303,154 +1525,205 @@ describe('DynamoDB Operations', () => {
         name: 'ConditionalCheckFailedException',
       });
 
-    // Applies the command's emitted ConditionExpression and SET clause to an
-    // in-memory row, so these tests exercise the real condition semantics
-    // rather than only the helper's return value.
-    function useStatefulTtsItem(initial: Record<string, any>) {
-      const state = { item: { ...initial } };
+    // Applies the exact conditions and SET/REMOVE clauses emitted by the TTS
+    // helpers to an in-memory row, so these tests exercise their atomic race
+    // semantics rather than only their return values.
+    function useStatefulTtsItem(initial: Record<string, any> | undefined) {
+      const state: { item: Record<string, any> | undefined } = {
+        item: initial ? { ...initial } : undefined,
+      };
       mockSend.mockImplementation(async (command: { input: any }) => {
         const { input } = command;
+        if (!input.UpdateExpression) return { Item: state.item };
         const resolveAttr = (raw: string) =>
-          raw.startsWith('#') ? input.ExpressionAttributeNames[raw] : raw;
-        const evalAtom = (atom: string): boolean => {
-          const trimmed = atom.trim();
-          const notExists = trimmed.match(/^attribute_not_exists\(([^)]+)\)$/);
-          if (notExists) {
-            return !(resolveAttr(notExists[1].trim()) in state.item);
-          }
-          const attrType = trimmed.match(/^attribute_type\(([^,]+),\s*([^)]+)\)$/);
-          if (attrType) {
-            const attr = resolveAttr(attrType[1].trim());
-            const expectedType = input.ExpressionAttributeValues[attrType[2].trim()];
-            return expectedType === 'NULL' && state.item[attr] === null;
-          }
-          const [rawAttribute, placeholder] = trimmed.split(/\s*=\s*/);
-          const attribute = resolveAttr(rawAttribute);
-          return state.item[attribute] === input.ExpressionAttributeValues[placeholder];
-        };
-        const holds = input.ConditionExpression.split(' AND ').every((term: string) => {
-          const stripped = term.trim().replace(/^\((.*)\)$/, '$1');
-          return stripped.split(' OR ').some(evalAtom);
-        });
-        if (!holds) throw conditionalCheckFailed();
+          raw.startsWith('#') ? input.ExpressionAttributeNames?.[raw] : raw;
+        const value = (placeholder: string) => input.ExpressionAttributeValues?.[placeholder];
 
-        const setClause = input.UpdateExpression.replace(/^SET\s+/, '');
-        for (const assignment of setClause.split(/,\s*(?=[#\w]+\s*=)/)) {
-          const [target, value] = assignment.split(/\s*=\s*/);
-          if (value.startsWith('if_not_exists')) continue;
-          const attribute = target.startsWith('#')
-            ? input.ExpressionAttributeNames[target]
-            : target;
-          state.item[attribute] = input.ExpressionAttributeValues[value];
+        if (input.ConditionExpression) {
+          const terms = input.ConditionExpression.split(' AND ').map((term: string) => term.trim());
+          const holds = terms.every((term: string) => {
+            if (term === 'attribute_exists(encrypted_api_key)') {
+              return Boolean(state.item && 'encrypted_api_key' in state.item);
+            }
+            if (term === 'attribute_exists(user_id)') {
+              return state.item !== undefined;
+            }
+            if (term === 'attribute_not_exists(revocation_generation)') {
+              return !state.item || !('revocation_generation' in state.item);
+            }
+            const [rawAttribute, placeholder] = term.split(/\s*=\s*/);
+            const attribute = resolveAttr(rawAttribute);
+            return state.item?.[attribute] === value(placeholder);
+          });
+          if (!holds) throw conditionalCheckFailed();
+        }
+
+        if (!state.item) {
+          state.item = { user_id: input.Key.user_id };
+        }
+
+        const expression = input.UpdateExpression as string;
+        let setClause = '';
+        let removeClause = '';
+        if (expression.startsWith('REMOVE ')) {
+          removeClause = expression.slice('REMOVE '.length);
+        } else {
+          [setClause, removeClause = ''] = expression.split(' REMOVE ');
+        }
+        if (setClause) {
+          for (const assignment of setClause.replace(/^SET\s+/, '').split(/,\s*(?=[#\w]+\s*=)/)) {
+            const [target, valueExpression] = assignment.split(/\s*=\s*/);
+            if (valueExpression.startsWith('if_not_exists')) {
+              const attribute = target.startsWith('#')
+                ? input.ExpressionAttributeNames[target]
+                : target;
+              const placeholder = valueExpression.match(/,\s*(:[^)]+)\)/)?.[1];
+              if (!(attribute in state.item) && placeholder) {
+                state.item[attribute] = input.ExpressionAttributeValues[placeholder];
+              }
+              continue;
+            }
+            const attribute = target.startsWith('#')
+              ? input.ExpressionAttributeNames[target]
+              : target;
+            state.item[attribute] = input.ExpressionAttributeValues[valueExpression];
+          }
+        }
+        if (removeClause) {
+          for (const rawAttribute of removeClause.split(/,\s*/)) {
+            delete state.item[resolveAttr(rawAttribute.trim())];
+          }
         }
         return {};
       });
       return state;
     }
 
-    test('putRetainingKey updates settings without rewriting a matching stored key', async () => {
+    test('a corrupt fence blocks key writes, removal, and fenced retention', async () => {
+      const ciphertext = new Uint8Array([1]);
       const state = useStatefulTtsItem({
         user_id: mockUserId,
         provider: 'elevenlabs',
-        api_key: 'key-123',
+        encrypted_api_key: ciphertext,
+        voice_id: 'old',
+        model: 'eleven_v4',
+        revocation_generation: 'corrupt',
+      });
+      for (const expectedGeneration of [null, 0]) {
+        await expect(
+          ttsSettings.put({
+            user_id: mockUserId,
+            provider: 'openai',
+            encrypted_api_key: new Uint8Array([2]),
+            expectedGeneration,
+            voice_id: 'alloy',
+            model: 'gpt-realtime-2.1-mini',
+          }),
+        ).rejects.toMatchObject({ name: 'CredentialConflictError' });
+      }
+      expect(state.item?.encrypted_api_key).toBe(ciphertext);
+      const writesBeforeDelete = mockUpdateCommand.mock.calls.length;
+      await expect(ttsSettings.deleteKey(mockUserId)).rejects.toThrow();
+      expect(mockUpdateCommand).toHaveBeenCalledTimes(writesBeforeDelete);
+      expect(state.item?.encrypted_api_key).toBe(ciphertext);
+      // Retention is fenced too: no expectedGeneration can match a corrupt
+      // stored value, so the write fails closed instead of retaining blindly.
+      expect(
+        await ttsSettings.putRetainingKey({
+          user_id: mockUserId,
+          provider: 'elevenlabs',
+          voice_id: 'new',
+          model: 'eleven_v4',
+          expectedGeneration: null,
+        }),
+      ).toBe('stale');
+      expect(state.item).toMatchObject({
+        provider: 'elevenlabs',
+        voice_id: 'old',
+        revocation_generation: 'corrupt',
+      });
+      expect(state.item?.encrypted_api_key).toBe(ciphertext);
+    });
+
+    test('put applies its single update atomically and removes legacy plaintext', async () => {
+      const oldCiphertext = new Uint8Array([1]);
+      const newCiphertext = new Uint8Array([2]);
+      const state = useStatefulTtsItem({
+        user_id: mockUserId,
+        provider: 'elevenlabs',
+        encrypted_api_key: oldCiphertext,
+        api_key: 'legacy-plaintext-key',
         voice_id: 'voice-1',
         model: 'eleven_v4',
+        created_at: 10,
       });
 
-      const result = await ttsSettings.putRetainingKey({
-        user_id: mockUserId,
-        provider: 'elevenlabs',
-        expected_api_key: 'key-123',
-        voice_id: 'voice-2',
-        model: 'eleven_multilingual_v2',
-      });
-
-      expect(result).toBe('retained');
-      expect(state.item).toMatchObject({
-        user_id: mockUserId,
-        provider: 'elevenlabs',
-        api_key: 'key-123',
-        voice_id: 'voice-2',
-        model: 'eleven_multilingual_v2',
-      });
-      const input = mockUpdateCommand.mock.calls[0][0];
-      expect(input.TableName).toBe('vela-tts-settings');
-      expect(input.ConditionExpression).toContain('api_key');
-      expect(input.UpdateExpression).not.toContain('api_key');
-    });
-
-    test('putRetainingKey preserves credential bytes for a valid retained key', async () => {
-      const state = useStatefulTtsItem({
-        user_id: mockUserId,
-        provider: 'elevenlabs',
-        api_key: ' padded-key ',
-        voice_id: 'voice-1',
-        model: 'eleven_v4',
-      });
-
-      const result = await ttsSettings.putRetainingKey({
-        user_id: mockUserId,
-        provider: 'elevenlabs',
-        expected_api_key: ' padded-key ',
-        voice_id: 'voice-2',
-        model: 'eleven_multilingual_v2',
-      });
-
-      expect(result).toBe('retained');
-      expect(state.item.api_key).toBe(' padded-key ');
-    });
-
-    test('putRetainingKey retains the key for a legacy row missing the provider attribute', async () => {
-      const state = useStatefulTtsItem({
-        user_id: mockUserId,
-        api_key: 'legacy-elevenlabs-key',
-        voice_id: null,
-        model: null,
-      });
-
-      const result = await ttsSettings.putRetainingKey({
-        user_id: mockUserId,
-        provider: 'elevenlabs',
-        expected_api_key: 'legacy-elevenlabs-key',
-        voice_id: 'voice-2',
-        model: 'eleven_multilingual_v2',
-      });
-
-      expect(result).toBe('retained');
-      expect(state.item).toMatchObject({
-        user_id: mockUserId,
-        provider: 'elevenlabs',
-        api_key: 'legacy-elevenlabs-key',
-        voice_id: 'voice-2',
-        model: 'eleven_multilingual_v2',
-      });
-    });
-
-    test('putRetainingKey rejects a legacy row without provider when saving a non-elevenlabs provider', async () => {
-      const state = useStatefulTtsItem({
-        user_id: mockUserId,
-        api_key: 'legacy-elevenlabs-key',
-        voice_id: null,
-        model: null,
-      });
-
-      const result = await ttsSettings.putRetainingKey({
+      await ttsSettings.put({
         user_id: mockUserId,
         provider: 'openai',
-        expected_api_key: 'legacy-elevenlabs-key',
+        encrypted_api_key: newCiphertext,
+        expectedGeneration: null,
         voice_id: 'alloy',
         model: 'gpt-realtime-2.1-mini',
       });
 
-      expect(result).toBe('stale');
-      expect(state.item.provider).toBeUndefined();
+      expect(state.item).toMatchObject({
+        provider: 'openai',
+        encrypted_api_key: newCiphertext,
+        voice_id: 'alloy',
+        model: 'gpt-realtime-2.1-mini',
+        created_at: 10,
+      });
+      expect(state.item).not.toHaveProperty('api_key');
+      expect(mockUpdateCommand).toHaveBeenCalledTimes(1);
     });
 
-    test('putRetainingKey returns stale and leaves a key replaced after the read', async () => {
+    test('putRetainingKey fences on provider, ciphertext, and revocation generation', async () => {
+      mockSend.mockResolvedValueOnce({});
+
+      const result = await ttsSettings.putRetainingKey({
+        user_id: mockUserId,
+        provider: 'elevenlabs',
+        voice_id: 'voice-2',
+        model: 'eleven_multilingual_v2',
+        expectedGeneration: null,
+      });
+
+      expect(result).toBe('retained');
+      const input = mockUpdateCommand.mock.calls[0][0];
+      expect(input.ConditionExpression).toBe(
+        '#provider = :provider AND attribute_exists(encrypted_api_key) AND attribute_not_exists(revocation_generation)',
+      );
+      expect(input.UpdateExpression).not.toContain('encrypted_api_key');
+      expect(input.ExpressionAttributeValues).not.toHaveProperty(':expected_api_key');
+      expect(input.ExpressionAttributeValues).not.toHaveProperty(':encrypted_api_key');
+    });
+
+    test('putRetainingKey matches a numeric expected generation in the condition', async () => {
+      mockSend.mockResolvedValueOnce({});
+
+      const result = await ttsSettings.putRetainingKey({
+        user_id: mockUserId,
+        provider: 'elevenlabs',
+        voice_id: 'voice-2',
+        model: 'eleven_multilingual_v2',
+        expectedGeneration: 3,
+      });
+
+      expect(result).toBe('retained');
+      const input = mockUpdateCommand.mock.calls[0][0];
+      expect(input.ConditionExpression).toBe(
+        '#provider = :provider AND attribute_exists(encrypted_api_key) AND revocation_generation = :expected_generation',
+      );
+      expect(input.ExpressionAttributeValues[':expected_generation']).toBe(3);
+    });
+
+    test('putRetainingKey updates non-secret settings without rewriting ciphertext', async () => {
+      const ciphertext = new Uint8Array([1, 2, 3]);
       const state = useStatefulTtsItem({
         user_id: mockUserId,
         provider: 'elevenlabs',
-        api_key: 'newer-key',
+        encrypted_api_key: ciphertext,
         voice_id: 'voice-1',
         model: 'eleven_v4',
       });
@@ -1458,25 +1731,49 @@ describe('DynamoDB Operations', () => {
       const result = await ttsSettings.putRetainingKey({
         user_id: mockUserId,
         provider: 'elevenlabs',
-        expected_api_key: 'observed-key',
+        voice_id: 'voice-2',
+        model: 'eleven_multilingual_v2',
+        expectedGeneration: null,
+      });
+
+      expect(result).toBe('retained');
+      expect(state.item).toMatchObject({
+        provider: 'elevenlabs',
         voice_id: 'voice-2',
         model: 'eleven_multilingual_v2',
       });
+      expect(state.item?.encrypted_api_key).toBe(ciphertext);
+    });
 
-      expect(result).toBe('stale');
-      expect(state.item).toMatchObject({
+    test('putRetainingKey succeeds after a same-provider rotation and retains the new ciphertext', async () => {
+      const rotatedCiphertext = new Uint8Array([9, 9, 9]);
+      const state = useStatefulTtsItem({
+        user_id: mockUserId,
         provider: 'elevenlabs',
-        api_key: 'newer-key',
+        encrypted_api_key: rotatedCiphertext,
         voice_id: 'voice-1',
         model: 'eleven_v4',
       });
+
+      const result = await ttsSettings.putRetainingKey({
+        user_id: mockUserId,
+        provider: 'elevenlabs',
+        voice_id: 'voice-2',
+        model: 'eleven_multilingual_v2',
+        expectedGeneration: null,
+      });
+
+      expect(result).toBe('retained');
+      expect(state.item?.encrypted_api_key).toBe(rotatedCiphertext);
+      expect(state.item?.voice_id).toBe('voice-2');
     });
 
     test('putRetainingKey returns stale when the row switched provider after the read', async () => {
+      const ciphertext = new Uint8Array([1]);
       const state = useStatefulTtsItem({
         user_id: mockUserId,
         provider: 'openai',
-        api_key: 'openai-key',
+        encrypted_api_key: ciphertext,
         voice_id: 'alloy',
         model: 'gpt-realtime-2.1-mini',
       });
@@ -1484,18 +1781,93 @@ describe('DynamoDB Operations', () => {
       const result = await ttsSettings.putRetainingKey({
         user_id: mockUserId,
         provider: 'elevenlabs',
-        expected_api_key: 'elevenlabs-key',
         voice_id: 'voice-2',
         model: 'eleven_multilingual_v2',
+        expectedGeneration: null,
       });
 
       expect(result).toBe('stale');
       expect(state.item).toMatchObject({
         provider: 'openai',
-        api_key: 'openai-key',
+        encrypted_api_key: ciphertext,
         voice_id: 'alloy',
         model: 'gpt-realtime-2.1-mini',
       });
+    });
+
+    test('putRetainingKey returns stale when the credential was removed after the read', async () => {
+      const state = useStatefulTtsItem({
+        user_id: mockUserId,
+        provider: 'elevenlabs',
+        voice_id: 'voice-1',
+        model: 'eleven_v4',
+      });
+
+      const result = await ttsSettings.putRetainingKey({
+        user_id: mockUserId,
+        provider: 'elevenlabs',
+        voice_id: 'voice-2',
+        model: 'eleven_multilingual_v2',
+        expectedGeneration: null,
+      });
+
+      expect(result).toBe('stale');
+      expect(state.item).toMatchObject({
+        provider: 'elevenlabs',
+        voice_id: 'voice-1',
+        model: 'eleven_v4',
+      });
+      expect(state.item).not.toHaveProperty('encrypted_api_key');
+    });
+
+    test('putRetainingKey returns stale when the revocation generation advanced after the read', async () => {
+      const ciphertext = new Uint8Array([1]);
+      const state = useStatefulTtsItem({
+        user_id: mockUserId,
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertext,
+        voice_id: 'voice-1',
+        model: 'eleven_v4',
+        revocation_generation: 2,
+      });
+
+      // The caller read generation 1; a removal (and re-save) advanced the
+      // fence to 2, so retaining the still-present ciphertext is stale.
+      const result = await ttsSettings.putRetainingKey({
+        user_id: mockUserId,
+        provider: 'elevenlabs',
+        voice_id: 'voice-2',
+        model: 'eleven_multilingual_v2',
+        expectedGeneration: 1,
+      });
+
+      expect(result).toBe('stale');
+      expect(state.item).toMatchObject({
+        provider: 'elevenlabs',
+        voice_id: 'voice-1',
+        revocation_generation: 2,
+      });
+      expect(state.item?.encrypted_api_key).toBe(ciphertext);
+    });
+
+    test('putRetainingKey returns stale for a row missing provider instead of using a legacy-provider clause', async () => {
+      const state = useStatefulTtsItem({
+        user_id: mockUserId,
+        encrypted_api_key: new Uint8Array([1]),
+        voice_id: null,
+        model: null,
+      });
+
+      const result = await ttsSettings.putRetainingKey({
+        user_id: mockUserId,
+        provider: 'elevenlabs',
+        voice_id: 'voice-2',
+        model: 'eleven_multilingual_v2',
+        expectedGeneration: null,
+      });
+
+      expect(result).toBe('stale');
+      expect(state.item).not.toHaveProperty('provider');
     });
 
     test('putRetainingKey does not log the credential when the condition fails', async () => {
@@ -1503,7 +1875,6 @@ describe('DynamoDB Operations', () => {
       useStatefulTtsItem({
         user_id: mockUserId,
         provider: 'elevenlabs',
-        api_key: 'newer-key',
         voice_id: null,
         model: null,
       });
@@ -1511,9 +1882,9 @@ describe('DynamoDB Operations', () => {
       const result = await ttsSettings.putRetainingKey({
         user_id: mockUserId,
         provider: 'elevenlabs',
-        expected_api_key: 'observed-key',
         voice_id: null,
         model: null,
+        expectedGeneration: null,
       });
 
       expect(result).toBe('stale');
@@ -1521,18 +1892,100 @@ describe('DynamoDB Operations', () => {
       errorSpy.mockRestore();
     });
 
-    test('putRetainingKey still surfaces unexpected storage errors', async () => {
-      mockSend.mockRejectedValueOnce(new Error('boom'));
+    test('putRetainingKey surfaces unexpected storage errors without raw SDK details', async () => {
+      const SECRET_MARKER = 'sk-put-retaining-secret-XYZ';
+      mockSend.mockRejectedValueOnce(new Error(`boom ${SECRET_MARKER}`));
 
-      await expect(
-        ttsSettings.putRetainingKey({
+      let caught: unknown;
+      try {
+        await ttsSettings.putRetainingKey({
           user_id: mockUserId,
           provider: 'elevenlabs',
-          expected_api_key: 'key-123',
           voice_id: null,
           model: null,
+          expectedGeneration: null,
+        });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toBe('DynamoDB operation failed');
+      expect((caught as Error).message).not.toContain(SECRET_MARKER);
+    });
+
+    test('deleteKey removes ciphertext and residual plaintext while preserving non-secret settings', async () => {
+      const state = useStatefulTtsItem({
+        user_id: mockUserId,
+        provider: 'openai',
+        encrypted_api_key: new Uint8Array([1, 2, 3]),
+        api_key: 'legacy-plaintext-key',
+        voice_id: 'alloy',
+        model: 'gpt-realtime-2.1-mini',
+      });
+
+      await ttsSettings.deleteKey(mockUserId);
+
+      expect(mockUpdateCommand).toHaveBeenCalledTimes(1);
+      const input = mockUpdateCommand.mock.calls[0][0];
+      expect(input).toEqual(
+        expect.objectContaining({
+          TableName: 'vela-tts-settings',
+          Key: { user_id: mockUserId },
+          UpdateExpression:
+            'SET revocation_generation = :next_generation REMOVE encrypted_api_key, api_key',
+          ConditionExpression: 'attribute_not_exists(revocation_generation)',
         }),
-      ).rejects.toThrow('DynamoDB operation failed: boom');
+      );
+      expect(state.item).toEqual({
+        user_id: mockUserId,
+        provider: 'openai',
+        voice_id: 'alloy',
+        model: 'gpt-realtime-2.1-mini',
+        revocation_generation: 1,
+      });
+    });
+
+    test('deleteKey creates and advances an absent slot tombstone', async () => {
+      const state = useStatefulTtsItem(undefined);
+
+      await ttsSettings.deleteKey(mockUserId);
+
+      expect(state.item).toEqual({ user_id: mockUserId, revocation_generation: 1 });
+      expect(mockUpdateCommand).toHaveBeenCalledTimes(1);
+      expect(mockUpdateCommand.mock.calls[0][0].ConditionExpression).toBe(
+        'attribute_not_exists(revocation_generation)',
+      );
+      await ttsSettings.deleteKey(mockUserId);
+      await ttsSettings.deleteKey(mockUserId);
+      expect(state.item?.revocation_generation).toBe(3);
+    });
+
+    test('getRevocationGeneration reads only the fence with a consistent read', async () => {
+      mockSend.mockResolvedValueOnce({ Item: { revocation_generation: 2 } });
+      await expect(ttsSettings.getRevocationGeneration(mockUserId)).resolves.toBe(2);
+      expect(mockGetCommand).toHaveBeenCalledWith(
+        expect.objectContaining({
+          TableName: 'vela-tts-settings',
+          Key: { user_id: mockUserId },
+          ConsistentRead: true,
+          ProjectionExpression: 'revocation_generation',
+        }),
+      );
+
+      mockSend.mockResolvedValueOnce({ Item: undefined });
+      await expect(ttsSettings.getRevocationGeneration(mockUserId)).resolves.toBeNull();
+      mockSend.mockResolvedValueOnce({ Item: { revocation_generation: 'corrupt' } });
+      await expect(ttsSettings.getRevocationGeneration(mockUserId)).rejects.toThrow(
+        'DynamoDB operation failed',
+      );
+    });
+
+    test('deleteKey surfaces unexpected storage errors without raw SDK details', async () => {
+      const SECRET_MARKER = 'sk-delete-secret-XYZ';
+      mockSend.mockRejectedValueOnce(new Error(`delete failed ${SECRET_MARKER}`));
+
+      await expect(ttsSettings.deleteKey(mockUserId)).rejects.toThrow('DynamoDB operation failed');
     });
   });
 
@@ -1925,32 +2378,26 @@ describe('DynamoDB Operations', () => {
     test('vocabulary.getById should throw generic DynamoDB error for non-conditional failures', async () => {
       mockSend.mockRejectedValueOnce(new Error('Network error'));
 
-      await expect(vocabulary.getById('v1')).rejects.toThrow(
-        'DynamoDB operation failed: Network error',
-      );
+      await expect(vocabulary.getById('v1')).rejects.toThrow('DynamoDB operation failed');
     });
 
     test('vocabulary.getAll should throw generic DynamoDB error', async () => {
       mockSend.mockRejectedValueOnce(new Error('ServiceUnavailable'));
 
-      await expect(vocabulary.getAll()).rejects.toThrow(
-        'DynamoDB operation failed: ServiceUnavailable',
-      );
+      await expect(vocabulary.getAll()).rejects.toThrow('DynamoDB operation failed');
     });
 
     test('sentences.getById should throw generic DynamoDB error', async () => {
       mockSend.mockRejectedValueOnce(new Error('ThrottlingException'));
 
-      await expect(sentences.getById('s1')).rejects.toThrow(
-        'DynamoDB operation failed: ThrottlingException',
-      );
+      await expect(sentences.getById('s1')).rejects.toThrow('DynamoDB operation failed');
     });
 
     test('dailyProgress.getByUserAndDate should throw generic DynamoDB error', async () => {
       mockSend.mockRejectedValueOnce(new Error('InternalFailure'));
 
       await expect(dailyProgress.getByUserAndDate(mockUserId, '2024-01-01')).rejects.toThrow(
-        'DynamoDB operation failed: InternalFailure',
+        'DynamoDB operation failed',
       );
     });
 
@@ -1967,7 +2414,7 @@ describe('DynamoDB Operations', () => {
           correct_answers: 10,
           experience_gained: 200,
         }),
-      ).rejects.toThrow('DynamoDB operation failed: ProvisionedThroughputExceededException');
+      ).rejects.toThrow('DynamoDB operation failed');
     });
 
     test('userVocabularyProgress.updateAfterReview should throw generic DynamoDB error for non-conditional failures', async () => {
@@ -1981,7 +2428,7 @@ describe('DynamoDB Operations', () => {
           repetitions: 2,
           last_quality: 4,
         }),
-      ).rejects.toThrow('DynamoDB operation failed: TransactionConflict');
+      ).rejects.toThrow('DynamoDB operation failed');
     });
 
     test('vocabulary.create should throw generic DynamoDB error for non-conditional failures', async () => {
@@ -1995,7 +2442,7 @@ describe('DynamoDB Operations', () => {
           english_translation: 'cat',
           created_at: '2026-01-01T00:00:00Z',
         }),
-      ).rejects.toThrow('DynamoDB operation failed: ResourceNotFoundException');
+      ).rejects.toThrow('DynamoDB operation failed');
     });
   });
 

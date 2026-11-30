@@ -2,13 +2,29 @@ import { describe, test, expect, beforeEach, afterAll, vi } from 'bun:test';
 import { createHash } from 'crypto';
 import { Hono } from 'hono';
 import type { Env } from '../../src/types';
+import { isRevocationGeneration } from '@vela/common/contracts/llm';
 import * as ttsFactory from '../../src/tts/factory';
 
+class MockCredentialValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CredentialValidationError';
+  }
+}
+
+const mockTtsGet = vi.fn();
+const mockTtsGetRevocationGeneration = vi.fn();
 const mockTtsSettingsDB = {
-  get: vi.fn(),
+  get: mockTtsGet,
+  getSettings: vi.fn((userId: string) => mockTtsGet(userId)),
+  getRevocationGeneration: mockTtsGetRevocationGeneration,
   put: vi.fn(),
   putRetainingKey: vi.fn(),
+  deleteKey: vi.fn(),
 };
+
+const mockEncryptApiKey = vi.fn();
+const mockDecryptApiKey = vi.fn();
 
 const mockS3Client = {
   send: vi.fn(),
@@ -23,6 +39,21 @@ const mockTTSProvider = {
 
 vi.mock('../../src/dynamodb', () => ({
   ttsSettings: mockTtsSettingsDB,
+  // Mirrors storedRevocationGeneration for the plain-object rows these tests
+  // feed the route; the DynamoDB-wrapped-number branch is covered by
+  // dynamodb.test.ts against the real module.
+  storedRevocationGeneration: (item: Record<string, unknown> | undefined) => {
+    if (!item || !Object.hasOwn(item, 'revocation_generation')) return null;
+    const value = item.revocation_generation;
+    if (typeof value === 'number' && isRevocationGeneration(value)) return value;
+    throw new Error('Invalid credential generation');
+  },
+}));
+
+vi.mock('../../src/credentials', () => ({
+  encryptApiKey: mockEncryptApiKey,
+  decryptApiKey: mockDecryptApiKey,
+  CredentialValidationError: MockCredentialValidationError,
 }));
 
 vi.mock('@aws-sdk/client-s3', () => ({
@@ -87,19 +118,31 @@ function expectedCacheKey(provider: string, voiceId: string, model: string): str
   return `tts/${mockAuthConfig.userId}/vocab-1/${settingsHash}`;
 }
 
-// Mirrors the conditional settings-only write the DynamoDB helper performs, so
-// interleaving tests can prove a blank-key save does not overwrite a newer row.
+function ciphertextFor(apiKey: string): Uint8Array {
+  return new TextEncoder().encode(`ciphertext:${apiKey}`);
+}
+
+function plaintextFromCiphertext(ciphertext: Uint8Array): string {
+  return new TextDecoder().decode(ciphertext).replace(/^ciphertext:/, '');
+}
+
+// Mirrors the conditional settings-only write the DynamoDB helper performs,
+// including the revocation-generation fence, so interleaving tests can prove
+// a blank-key save does not overwrite a newer row.
 function installConditionalRetention(state: { current: Record<string, any> }) {
   mockTtsSettingsDB.putRetainingKey.mockImplementation(
     async (settings: {
       provider: string;
-      expected_api_key: string;
       voice_id: string | null;
       model: string | null;
+      expectedGeneration: number | null;
     }) => {
       const current = state.current;
-      const currentProvider = current.provider || 'elevenlabs';
-      if (currentProvider !== settings.provider || current.api_key !== settings.expected_api_key) {
+      if (
+        current.provider !== settings.provider ||
+        !current.encrypted_api_key ||
+        (current.revocation_generation ?? null) !== settings.expectedGeneration
+      ) {
         return 'stale';
       }
       state.current = {
@@ -111,6 +154,58 @@ function installConditionalRetention(state: { current: Record<string, any> }) {
       return 'retained';
     },
   );
+}
+
+function installFenceTtsStore(initial?: Record<string, unknown>) {
+  const state: { current: Record<string, unknown> | undefined } = {
+    current: initial ? { ...initial } : undefined,
+  };
+  mockTtsSettingsDB.get.mockImplementation(async () => state.current);
+  mockTtsSettingsDB.put.mockImplementation(async (settings: Record<string, unknown>) => {
+    if ((state.current?.revocation_generation ?? null) !== settings.expectedGeneration) {
+      throw Object.assign(new Error('stale'), { name: 'CredentialConflictError' });
+    }
+    const row = { ...settings };
+    delete row.expectedGeneration;
+    state.current = { ...state.current, ...row };
+    delete state.current.api_key;
+  });
+  mockTtsSettingsDB.deleteKey.mockImplementation(async () => {
+    const row: Record<string, unknown> = { ...state.current, user_id: 'test-user-id' };
+    row.revocation_generation =
+      (typeof row.revocation_generation === 'number' ? row.revocation_generation : 0) + 1;
+    delete row.encrypted_api_key;
+    delete row.api_key;
+    state.current = row;
+  });
+  // Same conditional write the helper performs: provider, ciphertext, and
+  // the revocation fence must all still match the caller's snapshot.
+  mockTtsSettingsDB.putRetainingKey.mockImplementation(
+    async (settings: {
+      provider: string;
+      voice_id: string | null;
+      model: string | null;
+      expectedGeneration: number | null;
+    }) => {
+      const current = state.current;
+      if (
+        !current ||
+        current.provider !== settings.provider ||
+        !current.encrypted_api_key ||
+        (current.revocation_generation ?? null) !== settings.expectedGeneration
+      ) {
+        return 'stale';
+      }
+      state.current = {
+        ...current,
+        provider: settings.provider,
+        voice_id: settings.voice_id,
+        model: settings.model,
+      };
+      return 'retained';
+    },
+  );
+  return state;
 }
 
 // Serialize every argument of a console call to a single string so a test can
@@ -176,16 +271,190 @@ describe('TTS Route', () => {
     // would silently change the next test's stored settings. Reset these mocks
     // to a clean slate per test.
     mockTtsSettingsDB.get.mockReset();
+    mockTtsSettingsDB.getSettings.mockReset();
+    mockTtsSettingsDB.getSettings.mockImplementation((userId: string) => mockTtsGet(userId));
+    mockTtsSettingsDB.getRevocationGeneration.mockReset();
+    // Rows without a stored fence read back as null; tests exercising the
+    // post-decrypt re-check set this explicitly.
+    mockTtsSettingsDB.getRevocationGeneration.mockResolvedValue(null);
     mockTtsSettingsDB.put.mockReset();
     mockTtsSettingsDB.putRetainingKey.mockReset();
+    mockTtsSettingsDB.deleteKey.mockReset();
+    mockEncryptApiKey.mockReset();
+    mockDecryptApiKey.mockReset();
     mockS3Client.send.mockReset();
     mockGetSignedUrl.mockReset();
     mockTTSProvider.generate.mockReset();
+    mockEncryptApiKey.mockImplementation(async (_context: unknown, apiKey: string) => {
+      const trimmed = apiKey.trim();
+      const byteLength = new TextEncoder().encode(trimmed).length;
+      if (byteLength < 1 || byteLength > 4096) {
+        throw new MockCredentialValidationError('API key must be between 1 and 4,096 bytes');
+      }
+      return ciphertextFor(trimmed);
+    });
+    mockDecryptApiKey.mockImplementation(async (_context: unknown, ciphertext: Uint8Array) =>
+      plaintextFromCiphertext(ciphertext),
+    );
+    mockTtsSettingsDB.deleteKey.mockResolvedValue(undefined);
     mockAuthConfig.userId = 'test-user-id';
     mockAuthConfig.userEmail = 'test@example.com';
   });
 
   describe('GET /settings - Get TTS settings', () => {
+    test('selection read is authenticated, private, and never returns stored key data', async () => {
+      mockTtsSettingsDB.getSettings.mockResolvedValue({
+        provider: 'openai',
+        model: 'gpt-realtime-2.1-mini',
+        voice_id: 'alloy',
+        encrypted_api_key: ciphertextFor('synthetic-key'),
+        api_key: 'synthetic-legacy',
+      });
+      const app = createTestApp();
+      const response = await app.request('/settings/selection');
+      expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+      expect(await response.json()).toEqual({
+        provider: 'openai',
+        model: 'gpt-realtime-2.1-mini',
+        voiceId: 'alloy',
+        hasApiKey: true,
+      });
+      expect(mockTtsSettingsDB.getSettings).toHaveBeenCalledWith('test-user-id');
+      expect(mockTtsSettingsDB.get).not.toHaveBeenCalled();
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      mockAuthConfig.userId = '';
+      expect((await app.request('/settings/selection')).status).toBe(401);
+    });
+
+    test('selection read fails safely on storage failure', async () => {
+      mockTtsSettingsDB.getSettings.mockRejectedValue(new Error('synthetic-secret'));
+      const response = await createTestApp().request('/settings/selection');
+      expect(response.status).toBe(503);
+      expect(await response.text()).not.toContain('synthetic-secret');
+      expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+    });
+
+    test('corrupt fence permits cached audio and safe selection while status, retention, and DELETE fail closed', async () => {
+      const row = {
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('synthetic-key'),
+        voice_id: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        revocation_generation: 'corrupt',
+      };
+      mockTtsSettingsDB.getSettings.mockResolvedValue(row);
+      mockTtsSettingsDB.get.mockRejectedValue(new Error('corrupt generation'));
+      mockTtsSettingsDB.deleteKey.mockRejectedValue(new Error('corrupt generation'));
+      mockS3Client.send.mockResolvedValue({});
+      mockGetSignedUrl.mockResolvedValue('https://s3.example.invalid/cached.mp3');
+      const app = createTestApp();
+      const generated = await app.request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vocabularyId: 'vocab-1', text: '猫' }),
+      });
+      expect(generated.status).toBe(200);
+      expect(await generated.json()).toMatchObject({ cached: true });
+      expect((await app.request('/audio/vocab-1')).status).toBe(200);
+      const retained = await app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          expectedGeneration: null,
+          voiceId: 'new-voice',
+          model: 'eleven_v4',
+        }),
+      });
+      // A corrupt fence matches no representable generation: the save
+      // conflicts before the conditional write, which could never commit.
+      expect(retained.status).toBe(409);
+      expect(await retained.json()).toMatchObject({ code: 'tts_settings_conflict' });
+      expect(mockTtsSettingsDB.putRetainingKey).not.toHaveBeenCalled();
+      expect((await app.request('/settings')).status).toBe(503);
+      const selection = await app.request('/settings/selection');
+      expect(selection.status).toBe(200);
+      expect(selection.headers.get('Cache-Control')).toBe('private, no-store');
+      expect(await selection.json()).toEqual({
+        provider: 'elevenlabs',
+        voiceId: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        hasApiKey: true,
+      });
+      expect(mockTtsSettingsDB.getSettings).toHaveBeenLastCalledWith('test-user-id');
+      expect((await app.request('/settings/key', { method: 'DELETE' })).status).toBe(503);
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      expect(mockCreateTTSProvider).not.toHaveBeenCalled();
+    });
+
+    test('reports an absent generation with private no-store caching', async () => {
+      mockTtsSettingsDB.get.mockResolvedValueOnce(null);
+      const app = createTestApp();
+      const res = await app.request('/settings');
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Cache-Control')).toBe('private, no-store');
+      expect(await res.json()).toMatchObject({ hasApiKey: false, revocationGeneration: null });
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+    });
+
+    test.each([null, '1', -1, 0.5, Number.MAX_SAFE_INTEGER + 1, {}])(
+      'rejects corrupt stored TTS generation %s without exposing it',
+      async (generation) => {
+        mockTtsSettingsDB.get.mockResolvedValueOnce({
+          user_id: 'test-user-id',
+          provider: 'elevenlabs',
+          revocation_generation: generation,
+        });
+        const app = createTestApp();
+        const res = await app.request('/settings');
+        expect(res.status).toBe(503);
+        expect(res.headers.get('Cache-Control')).toBe('private, no-store');
+        expect(await res.json()).toEqual({
+          error: 'Credential service temporarily unavailable. Please try again.',
+          code: 'tts_credential_service_unavailable',
+        });
+        expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      },
+    );
+
+    test.each([
+      [
+        '/generate',
+        { method: 'POST', body: JSON.stringify({ vocabularyId: 'vocab-1', text: '猫' }) },
+      ],
+      ['/audio/vocab-1', { method: 'GET' }],
+    ])('a fence-only row follows the absent-settings path for %s', async (path, init) => {
+      mockTtsSettingsDB.get
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ user_id: 'test-user-id', revocation_generation: 1 });
+      const app = createTestApp();
+      const request = { ...init, headers: { 'Content-Type': 'application/json' } };
+      const absent = await app.request(path, request);
+      const tombstone = await app.request(path, request);
+
+      expect(tombstone.status).toBe(absent.status);
+      expect(await tombstone.json()).toEqual(await absent.json());
+      expect(mockS3Client.send).not.toHaveBeenCalled();
+      expect(mockCreateTTSProvider).not.toHaveBeenCalled();
+    });
+
+    test('does not log or return an invalid stored provider value', async () => {
+      const sentinel = 'synthetic-invalid-provider-secret';
+      mockTtsSettingsDB.get.mockResolvedValueOnce({ provider: sentinel });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const app = createTestApp();
+        const res = await app.request('/settings');
+        expect(res.status).toBe(200);
+        expect(JSON.stringify(await res.json()).includes(sentinel)).toBe(false);
+        expect(serializeLogArgs(warn.mock.calls.flat()).includes(sentinel)).toBe(false);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
     test('returns default settings when no settings found', async () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce(null);
 
@@ -210,7 +479,7 @@ describe('TTS Route', () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'openai',
-        api_key: 'secret-key',
+        encrypted_api_key: ciphertextFor('secret-key'),
         voice_id: 'alloy',
         model: 'gpt-realtime-2.1-mini',
       });
@@ -230,13 +499,14 @@ describe('TTS Route', () => {
       expect(body.voiceId).toBe('alloy');
       expect(body.model).toBe('gpt-realtime-2.1-mini');
       expect((body as any).api_key).toBeUndefined();
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
     });
 
     test('resolves legacy stored model and voice to current defaults', async () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'openai',
-        api_key: 'secret-key',
+        encrypted_api_key: ciphertextFor('secret-key'),
         voice_id: 'nova',
         model: 'tts-1',
       });
@@ -254,7 +524,7 @@ describe('TTS Route', () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'invalid-provider',
-        api_key: 'key',
+        encrypted_api_key: ciphertextFor('key'),
         voice_id: null,
         model: null,
       });
@@ -267,12 +537,12 @@ describe('TTS Route', () => {
       expect(body.provider).toBe('elevenlabs');
     });
 
-    test('invalid provider value warns with the stored value but without the userId', async () => {
+    test('invalid provider value warns without the stored value or userId', async () => {
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'invalid-provider',
-        api_key: 'key',
+        encrypted_api_key: ciphertextFor('key'),
         voice_id: null,
         model: null,
       });
@@ -281,9 +551,7 @@ describe('TTS Route', () => {
       await app.request('/settings');
 
       expect(warnSpy).toHaveBeenCalled();
-      const loggedArg = warnSpy.mock.calls[0][1] as Record<string, unknown>;
-      expect(loggedArg).toHaveProperty('storedValue', 'invalid-provider');
-      expect(loggedArg).not.toHaveProperty('userId');
+      expect(serializeLogArgs(warnSpy.mock.calls[0])).not.toContain('invalid-provider');
       expect(serializeLogArgs(warnSpy.mock.calls[0])).not.toContain('test-user-id');
       warnSpy.mockRestore();
     });
@@ -292,7 +560,7 @@ describe('TTS Route', () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'gemini',
-        api_key: 'gemini-key',
+        encrypted_api_key: ciphertextFor('gemini-key'),
         voice_id: {},
         model: 42,
       });
@@ -306,6 +574,7 @@ describe('TTS Route', () => {
         provider: 'gemini',
         voiceId: 'Kore',
         model: 'gemini-3.8-flash-tts',
+        revocationGeneration: null,
       });
     });
 
@@ -328,20 +597,25 @@ describe('TTS Route', () => {
       }
     });
 
-    test('returns 500 on database error', async () => {
+    test('returns credential-service 503 on database error without decrypting metadata', async () => {
       mockTtsSettingsDB.get.mockRejectedValueOnce(new Error('DDB error'));
 
       const app = createTestApp();
       const res = await app.request('/settings');
 
-      expect(res.status).toBe(500);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+      });
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
     });
 
     test('returns gemini settings correctly', async () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'gemini',
-        api_key: 'gemini-key',
+        encrypted_api_key: ciphertextFor('gemini-key'),
         voice_id: 'Kore',
         model: 'gemini-3.8-flash-tts',
       });
@@ -357,7 +631,456 @@ describe('TTS Route', () => {
   });
 
   describe('POST /settings - Save TTS settings', () => {
-    test('saves settings successfully', async () => {
+    test('rejects an old unfenced key save before encryption', async () => {
+      const app = createTestApp();
+      const res = await app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'elevenlabs', apiKey: 'synthetic-key' }),
+      });
+
+      expect(res.status).toBe(400);
+      expect(mockEncryptApiKey).not.toHaveBeenCalled();
+      expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      -1,
+      0,
+      1,
+      0.5,
+      Number.MAX_SAFE_INTEGER + 1,
+      '01',
+      '1.0',
+      '1e0',
+      '9007199254740992',
+      '',
+      {},
+      true,
+    ])('rejects malformed expectedGeneration %p before encryption', async (expectedGeneration) => {
+      const app = createTestApp();
+      const res = await app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          apiKey: 'synthetic-key',
+          expectedGeneration,
+        }),
+      });
+
+      expect(res.status).toBe(400);
+      expect(mockEncryptApiKey).not.toHaveBeenCalled();
+      expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
+    });
+
+    test.each(['1.00000000000000001', '1e0'])(
+      'rejects raw numeric generation %s before KMS and storage',
+      async (numericToken) => {
+        const res = await createTestApp().request('/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: `{"provider":"elevenlabs","apiKey":"synthetic-key","expectedGeneration":${numericToken}}`,
+        });
+        expect(res.status).toBe(400);
+        expect(mockEncryptApiKey).not.toHaveBeenCalled();
+        expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
+        expect(mockTtsSettingsDB.get).not.toHaveBeenCalled();
+      },
+    );
+
+    test('accepts canonical string generation and passes the exact integer to storage', async () => {
+      installFenceTtsStore({ user_id: 'test-user-id', revocation_generation: 1 });
+      const res = await createTestApp().request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          apiKey: 'synthetic-key',
+          expectedGeneration: '1',
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(mockTtsSettingsDB.put).toHaveBeenCalledWith(
+        expect.objectContaining({ expectedGeneration: 1 }),
+      );
+    });
+
+    test.each(['0', '9007199254740991'])('accepts boundary generation string %s', async (value) => {
+      installFenceTtsStore({ user_id: 'test-user-id', revocation_generation: Number(value) });
+      const res = await createTestApp().request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          apiKey: 'synthetic-key',
+          expectedGeneration: value,
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(mockTtsSettingsDB.put).toHaveBeenCalledWith(
+        expect.objectContaining({ expectedGeneration: Number(value) }),
+      );
+    });
+
+    test.each([false, true])(
+      'delayed TTS encryption cannot restore a removed key (configured=%s)',
+      async (configured) => {
+        let releaseEncryption!: () => void;
+        let encryptionStarted!: () => void;
+        const started = new Promise<void>((resolve) => (encryptionStarted = resolve));
+        const released = new Promise<void>((resolve) => (releaseEncryption = resolve));
+        const state = installFenceTtsStore(
+          configured
+            ? {
+                user_id: 'test-user-id',
+                provider: 'elevenlabs',
+                encrypted_api_key: ciphertextFor('old-key'),
+                voice_id: 'old-voice',
+                model: 'eleven_v4',
+              }
+            : undefined,
+        );
+
+        mockEncryptApiKey.mockImplementationOnce(async () => {
+          encryptionStarted();
+          await released;
+          return ciphertextFor('synthetic-key');
+        });
+        const app = createTestApp();
+        const pending = app.request('/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: 'elevenlabs',
+            apiKey: 'synthetic-key',
+            expectedGeneration: null,
+          }),
+        });
+        await started;
+        const removal = await app.request('/settings/key', { method: 'DELETE' });
+        expect(removal.status).toBe(200);
+        releaseEncryption();
+        const save = await pending;
+
+        expect(state.current?.encrypted_api_key).toBeUndefined();
+        expect(state.current?.revocation_generation).toBe(1);
+        expect(save.status).toBe(409);
+        expect(await save.json()).toEqual({
+          error: 'TTS settings changed. Refresh and try again.',
+          code: 'tts_settings_conflict',
+        });
+      },
+    );
+
+    test.each([false, true])(
+      'an old TTS request submitted after removal conflicts (configured=%s)',
+      async (configured) => {
+        const state = installFenceTtsStore(
+          configured
+            ? {
+                user_id: 'test-user-id',
+                provider: 'elevenlabs',
+                encrypted_api_key: ciphertextFor('old-key'),
+                voice_id: 'old-voice',
+                model: 'eleven_v4',
+              }
+            : undefined,
+        );
+        const captured = { provider: 'openai', apiKey: 'synthetic-key', expectedGeneration: null };
+        const app = createTestApp();
+        expect((await app.request('/settings/key', { method: 'DELETE' })).status).toBe(200);
+        const save = await app.request('/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(captured),
+        });
+        expect(save.status).toBe(409);
+        expect(state.current?.encrypted_api_key).toBeUndefined();
+        if (configured) expect(state.current?.provider).toBe('elevenlabs');
+      },
+    );
+
+    test('TTS same-generation saves are last-commit-wins and a later removal erases the winner', async () => {
+      const state = installFenceTtsStore();
+      let releaseFirst!: () => void;
+      let firstStarted!: () => void;
+      const firstReady = new Promise<void>((resolve) => {
+        firstStarted = resolve;
+      });
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      mockEncryptApiKey.mockImplementationOnce(async () => {
+        firstStarted();
+        await firstGate;
+        return ciphertextFor('first');
+      });
+      const app = createTestApp();
+      const save = (apiKey: string) =>
+        app.request('/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: 'elevenlabs', apiKey, expectedGeneration: null }),
+        });
+      const first = save('first');
+      await firstReady;
+      expect((await save('second')).status).toBe(200);
+      releaseFirst();
+      expect((await first).status).toBe(200);
+      expect(plaintextFromCiphertext(state.current?.encrypted_api_key as Uint8Array)).toBe('first');
+      expect((await app.request('/settings/key', { method: 'DELETE' })).status).toBe(200);
+      expect(state.current?.encrypted_api_key).toBeUndefined();
+    });
+
+    test('a committed TTS save with a lost acknowledgement remains unknown after removal', async () => {
+      const state = installFenceTtsStore();
+      let committed!: () => void;
+      let release!: () => void;
+      const committedGate = new Promise<void>((resolve) => {
+        committed = resolve;
+      });
+      const acknowledgement = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mockTtsSettingsDB.put.mockImplementationOnce(async (settings: Record<string, unknown>) => {
+        state.current = { ...settings };
+        committed();
+        await acknowledgement;
+        throw new Error('synthetic lost acknowledgement');
+      });
+      const app = createTestApp();
+      const save = app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'openai',
+          apiKey: 'synthetic-key',
+          voiceId: 'alloy',
+          model: 'gpt-realtime-2.1-mini',
+          expectedGeneration: null,
+        }),
+      });
+      await committedGate;
+      expect((await app.request('/settings/key', { method: 'DELETE' })).status).toBe(200);
+      release();
+      const response = await save;
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+      });
+      expect(state.current).toMatchObject({
+        provider: 'openai',
+        voice_id: 'alloy',
+        model: 'gpt-realtime-2.1-mini',
+        revocation_generation: 1,
+      });
+      expect(state.current?.encrypted_api_key).toBeUndefined();
+    });
+
+    test('a committed TTS metadata-only write with a lost acknowledgement remains unknown after removal', async () => {
+      const state = installFenceTtsStore({
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('old-key'),
+        voice_id: 'old-voice',
+        model: 'eleven_v4',
+      });
+      let committed!: () => void;
+      let release!: () => void;
+      const committedGate = new Promise<void>((resolve) => {
+        committed = resolve;
+      });
+      const acknowledgement = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mockTtsSettingsDB.putRetainingKey.mockImplementationOnce(
+        async (settings: Record<string, unknown>) => {
+          state.current = { ...state.current, voice_id: settings.voice_id, model: settings.model };
+          committed();
+          await acknowledgement;
+          throw new Error('synthetic lost acknowledgement');
+        },
+      );
+      const app = createTestApp();
+      const save = app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          expectedGeneration: null,
+          voiceId: 'new-voice',
+          model: 'eleven_multilingual_v2',
+        }),
+      });
+      await committedGate;
+      expect((await app.request('/settings/key', { method: 'DELETE' })).status).toBe(200);
+      release();
+      const response = await save;
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+      });
+      expect(mockTtsSettingsDB.putRetainingKey).toHaveBeenCalledTimes(1);
+      expect(state.current).toMatchObject({
+        provider: 'elevenlabs',
+        voice_id: 'new-voice',
+        model: 'eleven_multilingual_v2',
+        revocation_generation: 1,
+      });
+      expect(state.current?.encrypted_api_key).toBeUndefined();
+    });
+
+    test.each([undefined, 'malformed', -1, 1.5])(
+      'blank-key TTS settings update rejects missing or malformed generation %s before storage',
+      async (expectedGeneration) => {
+        mockTtsSettingsDB.get.mockResolvedValueOnce({
+          user_id: 'test-user-id',
+          provider: 'elevenlabs',
+          encrypted_api_key: ciphertextFor('old-key'),
+          voice_id: 'old-voice',
+          model: 'eleven_v4',
+        });
+        const app = createTestApp();
+        const res = await app.request('/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: 'elevenlabs',
+            apiKey: ' ',
+            expectedGeneration,
+            voiceId: 'new-voice',
+            model: 'eleven_multilingual_v2',
+          }),
+        });
+        expect(res.status).toBe(400);
+        expect(await res.json()).toEqual({
+          error: 'Invalid credential generation',
+          code: 'tts_invalid_provider_configuration',
+        });
+        expect(mockTtsSettingsDB.putRetainingKey).not.toHaveBeenCalled();
+        expect(mockEncryptApiKey).not.toHaveBeenCalled();
+        expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
+      },
+    );
+
+    test.each([null, '2'])(
+      'blank-key TTS settings update retains ciphertext under generation fence %s',
+      async (expectedGeneration) => {
+        const stored: Record<string, unknown> = {
+          user_id: 'test-user-id',
+          provider: 'elevenlabs',
+          encrypted_api_key: ciphertextFor('old-key'),
+          voice_id: 'old-voice',
+          model: 'eleven_v4',
+        };
+        if (expectedGeneration !== null) stored.revocation_generation = 2;
+        mockTtsSettingsDB.get.mockResolvedValueOnce(stored);
+        mockTtsSettingsDB.putRetainingKey.mockResolvedValueOnce('retained');
+        const app = createTestApp();
+        const res = await app.request('/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: 'elevenlabs',
+            apiKey: ' ',
+            expectedGeneration,
+            voiceId: 'new-voice',
+            model: 'eleven_multilingual_v2',
+          }),
+        });
+        expect(res.status).toBe(200);
+        expect(mockTtsSettingsDB.putRetainingKey).toHaveBeenCalledWith({
+          user_id: 'test-user-id',
+          provider: 'elevenlabs',
+          voice_id: 'new-voice',
+          model: 'eleven_multilingual_v2',
+          expectedGeneration: expectedGeneration === null ? null : 2,
+        });
+        expect(mockEncryptApiKey).not.toHaveBeenCalled();
+        expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
+      },
+    );
+
+    test('a blank-key save conflicts when the revocation generation advanced after the read', async () => {
+      const state = installFenceTtsStore({
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('stored-key'),
+        voice_id: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        revocation_generation: 2,
+      });
+      // The route's read still sees generation 1; the fence advances to 2
+      // before the conditional write evaluates, so only putRetainingKey's
+      // atomic condition can catch the staleness.
+      mockTtsGet.mockImplementationOnce(async () => ({
+        ...(state.current ?? {}),
+        revocation_generation: 1,
+      }));
+      const app = createTestApp();
+      // The client read generation 1; the stored fence is already 2.
+      const res = await app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          expectedGeneration: '1',
+          voiceId: 'new-voice',
+          model: 'eleven_multilingual_v2',
+        }),
+      });
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({
+        error: 'TTS settings changed while saving. Please reload and try again.',
+        code: 'tts_settings_conflict',
+      });
+      expect(mockTtsSettingsDB.putRetainingKey).toHaveBeenCalledWith(
+        expect.objectContaining({ expectedGeneration: 1 }),
+      );
+      expect(state.current).toMatchObject({
+        provider: 'elevenlabs',
+        voice_id: 'ErXwobaYiN019PkySvjV',
+        revocation_generation: 2,
+      });
+    });
+
+    test('a blank-key save conflicts on a stale fence even when no key can be retained', async () => {
+      // The stored key belongs to another provider, so retention would fail
+      // the can-retain check — but the superseded fence must conflict first
+      // so the client refreshes rather than reporting a missing key.
+      mockTtsSettingsDB.get.mockResolvedValue({
+        user_id: 'test-user-id',
+        provider: 'openai',
+        encrypted_api_key: ciphertextFor('openai-key'),
+        voice_id: 'alloy',
+        model: 'gpt-realtime-2.1-mini',
+        revocation_generation: 2,
+      });
+      const app = createTestApp();
+      const res = await app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          expectedGeneration: '1',
+          voiceId: 'new-voice',
+          model: 'eleven_v4',
+        }),
+      });
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({
+        error: 'TTS settings changed while saving. Please reload and try again.',
+        code: 'tts_settings_conflict',
+      });
+      expect(mockTtsSettingsDB.putRetainingKey).not.toHaveBeenCalled();
+    });
+
+    test('saves settings successfully with one ciphertext write and no plaintext key', async () => {
       mockTtsSettingsDB.put.mockResolvedValueOnce(undefined);
 
       const app = createTestApp();
@@ -367,6 +1090,7 @@ describe('TTS Route', () => {
         body: JSON.stringify({
           provider: 'elevenlabs',
           apiKey: 'test-api-key',
+          expectedGeneration: null,
           voiceId: 'ErXwobaYiN019PkySvjV',
           model: 'eleven_multilingual_v2',
         }),
@@ -376,20 +1100,28 @@ describe('TTS Route', () => {
       const body = (await res.json()) as { success: boolean; message: string };
       expect(body.success).toBe(true);
       expect(body.message).toContain('saved');
+      expect(mockEncryptApiKey).toHaveBeenCalledWith(
+        { userId: 'test-user-id', purpose: 'tts', provider: 'elevenlabs' },
+        'test-api-key',
+      );
+      expect(mockTtsSettingsDB.put).toHaveBeenCalledTimes(1);
       expect(mockTtsSettingsDB.put).toHaveBeenCalledWith({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
+        expectedGeneration: null,
         voice_id: 'ErXwobaYiN019PkySvjV',
         model: 'eleven_multilingual_v2',
       });
+      expect(mockTtsSettingsDB.put.mock.calls[0][0]).not.toHaveProperty('api_key');
+      expect(mockTtsSettingsDB.get).not.toHaveBeenCalled();
     });
 
-    test('retains the stored key when apiKey is omitted for the same provider', async () => {
+    test('retains the stored ciphertext when apiKey is omitted for the same provider', async () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'stored-secret-key',
+        encrypted_api_key: ciphertextFor('stored-secret-key'),
         voice_id: 'ErXwobaYiN019PkySvjV',
         model: 'eleven_v4',
       });
@@ -401,29 +1133,37 @@ describe('TTS Route', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: 'elevenlabs',
+          expectedGeneration: null,
           voiceId: 'ErXwobaYiN019PkySvjV',
           model: 'eleven_multilingual_v2',
         }),
       });
 
       expect(res.status).toBe(200);
-      // The settings-only conditional write leaves the credential untouched.
+      expect(mockEncryptApiKey).not.toHaveBeenCalled();
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
       expect(mockTtsSettingsDB.putRetainingKey).toHaveBeenCalledWith({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        expected_api_key: 'stored-secret-key',
         voice_id: 'ErXwobaYiN019PkySvjV',
         model: 'eleven_multilingual_v2',
+        expectedGeneration: null,
       });
+      expect(mockTtsSettingsDB.putRetainingKey.mock.calls[0][0]).not.toHaveProperty(
+        'expected_api_key',
+      );
+      expect(mockTtsSettingsDB.putRetainingKey.mock.calls[0][0]).not.toHaveProperty(
+        'expected_encrypted_api_key',
+      );
       expect(JSON.stringify(await res.json())).not.toContain('stored-secret-key');
     });
 
-    test('retains the stored key when apiKey is blank for the same provider', async () => {
+    test('retains the stored ciphertext when apiKey is blank for the same provider', async () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'openai',
-        api_key: 'stored-openai-key',
+        encrypted_api_key: ciphertextFor('stored-openai-key'),
         voice_id: 'alloy',
         model: 'gpt-realtime-2.1-mini',
       });
@@ -436,23 +1176,25 @@ describe('TTS Route', () => {
         body: JSON.stringify({
           provider: 'openai',
           apiKey: '   ',
+          expectedGeneration: null,
           voiceId: 'alloy',
           model: 'gpt-realtime-2.1-mini',
         }),
       });
 
       expect(res.status).toBe(200);
+      expect(mockEncryptApiKey).not.toHaveBeenCalled();
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
       expect(mockTtsSettingsDB.putRetainingKey).toHaveBeenCalledWith(
-        expect.objectContaining({ provider: 'openai', expected_api_key: 'stored-openai-key' }),
+        expect.objectContaining({ provider: 'openai' }),
       );
     });
 
-    test('rejects a provider switch without an API key and keeps the old secret', async () => {
+    test('rejects a provider switch without an API key and keeps the old credential', async () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'stored-secret-key',
+        encrypted_api_key: ciphertextFor('stored-secret-key'),
         voice_id: 'ErXwobaYiN019PkySvjV',
         model: 'eleven_v4',
       });
@@ -463,6 +1205,7 @@ describe('TTS Route', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: 'openai',
+          expectedGeneration: null,
           voiceId: 'alloy',
           model: 'gpt-realtime-2.1-mini',
         }),
@@ -476,6 +1219,7 @@ describe('TTS Route', () => {
       });
       expect(JSON.stringify(body)).not.toContain('stored-secret-key');
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
+      expect(mockEncryptApiKey).not.toHaveBeenCalled();
     });
 
     test('rejects a first-time save without an API key', async () => {
@@ -487,6 +1231,7 @@ describe('TTS Route', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: 'elevenlabs',
+          expectedGeneration: null,
           voiceId: 'ErXwobaYiN019PkySvjV',
           model: 'eleven_v4',
         }),
@@ -500,11 +1245,10 @@ describe('TTS Route', () => {
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
     });
 
-    test('rejects a same-provider save when the stored row has no key', async () => {
+    test('rejects a same-provider blank-key save when the stored row has no ciphertext', async () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: '',
         voice_id: null,
         model: null,
       });
@@ -513,7 +1257,7 @@ describe('TTS Route', () => {
       const res = await app.request('/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: 'elevenlabs' }),
+        body: JSON.stringify({ provider: 'elevenlabs', expectedGeneration: null }),
       });
 
       expect(res.status).toBe(400);
@@ -521,11 +1265,11 @@ describe('TTS Route', () => {
       expect(mockTtsSettingsDB.putRetainingKey).not.toHaveBeenCalled();
     });
 
-    test('rejects a same-provider save when the stored key is whitespace only', async () => {
+    test('ignores residual plaintext api_key on a same-provider blank-key save', async () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: '   ',
+        api_key: 'legacy-plaintext-key',
         voice_id: null,
         model: null,
       });
@@ -534,7 +1278,7 @@ describe('TTS Route', () => {
       const res = await app.request('/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: 'elevenlabs' }),
+        body: JSON.stringify({ provider: 'elevenlabs', expectedGeneration: null }),
       });
 
       expect(res.status).toBe(400);
@@ -546,55 +1290,35 @@ describe('TTS Route', () => {
       expect(mockTtsSettingsDB.putRetainingKey).not.toHaveBeenCalled();
     });
 
-    test('rejects a same-provider save when the stored key is not a string', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
-        user_id: 'test-user-id',
-        provider: 'elevenlabs',
-        api_key: 42,
-        voice_id: null,
-        model: null,
-      });
-
-      const app = createTestApp();
-      const res = await app.request('/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: 'elevenlabs' }),
-      });
-
-      expect(res.status).toBe(400);
-      expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
-      expect(mockTtsSettingsDB.putRetainingKey).not.toHaveBeenCalled();
-    });
-
-    test('a supplied key replaces the stored key for the same provider', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
-        user_id: 'test-user-id',
-        provider: 'elevenlabs',
-        api_key: 'old-secret-key',
-        voice_id: null,
-        model: null,
-      });
+    test('a supplied key replaces the stored ciphertext for the same provider', async () => {
       mockTtsSettingsDB.put.mockResolvedValueOnce(undefined);
 
       const app = createTestApp();
       const res = await app.request('/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: 'elevenlabs', apiKey: 'new-secret-key' }),
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          apiKey: 'new-secret-key',
+          expectedGeneration: null,
+        }),
       });
 
       expect(res.status).toBe(200);
+      expect(mockEncryptApiKey).toHaveBeenCalledWith(
+        { userId: 'test-user-id', purpose: 'tts', provider: 'elevenlabs' },
+        'new-secret-key',
+      );
       expect(mockTtsSettingsDB.put).toHaveBeenCalledWith(
-        expect.objectContaining({ api_key: 'new-secret-key' }),
+        expect.objectContaining({ encrypted_api_key: ciphertextFor('new-secret-key') }),
       );
     });
 
-    test('a retained key is used by generation and never exposed by GET /settings', async () => {
+    test('a retained key is decrypted for generation and never exposed by GET /settings', async () => {
       mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'stored-secret-key',
+        encrypted_api_key: ciphertextFor('stored-secret-key'),
         voice_id: 'ErXwobaYiN019PkySvjV',
         model: 'eleven_v4',
       });
@@ -613,12 +1337,16 @@ describe('TTS Route', () => {
       const saveRes = await app.request('/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: 'elevenlabs', model: 'eleven_v4' }),
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          expectedGeneration: null,
+          model: 'eleven_v4',
+        }),
       });
       expect(saveRes.status).toBe(200);
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
       expect(mockTtsSettingsDB.putRetainingKey).toHaveBeenCalledWith(
-        expect.objectContaining({ expected_api_key: 'stored-secret-key' }),
+        expect.not.objectContaining({ expected_api_key: expect.anything() }),
       );
 
       const settingsRes = await app.request('/settings');
@@ -628,6 +1356,7 @@ describe('TTS Route', () => {
         provider: 'elevenlabs',
         voiceId: 'ErXwobaYiN019PkySvjV',
         model: 'eleven_v4',
+        revocationGeneration: null,
       });
       expect(JSON.stringify(settingsBody)).not.toContain('stored-secret-key');
 
@@ -637,17 +1366,21 @@ describe('TTS Route', () => {
         body: JSON.stringify({ vocabularyId: 'vocab-1', text: '日本語' }),
       });
       expect(generateRes.status).toBe(200);
+      expect(mockDecryptApiKey).toHaveBeenCalledWith(
+        { userId: 'test-user-id', purpose: 'tts', provider: 'elevenlabs' },
+        ciphertextFor('stored-secret-key'),
+      );
       expect(mockTTSProvider.generate).toHaveBeenCalledWith(
         expect.objectContaining({ apiKey: 'stored-secret-key' }),
       );
     });
 
-    test('a key replacement completed after the read is not overwritten', async () => {
+    test('a same-provider rotation completed after the read is retained without conflict', async () => {
       const state = {
         current: {
           user_id: 'test-user-id',
           provider: 'elevenlabs',
-          api_key: 'old-key',
+          encrypted_api_key: ciphertextFor('old-key'),
           voice_id: 'ErXwobaYiN019PkySvjV',
           model: 'eleven_v4',
         } as Record<string, any>,
@@ -657,8 +1390,6 @@ describe('TTS Route', () => {
         state.current = { ...settings };
       });
 
-      // Hold the blank-key save after it has read the row, so the replacement
-      // can commit before its conditional write runs.
       let releaseRead!: () => void;
       const readGate = new Promise<void>((resolve) => {
         releaseRead = resolve;
@@ -678,26 +1409,31 @@ describe('TTS Route', () => {
       const blankSave = app.request('/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: 'elevenlabs', model: 'eleven_multilingual_v2' }),
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          expectedGeneration: null,
+          model: 'eleven_multilingual_v2',
+        }),
       });
       await readDone;
 
       const replacement = await app.request('/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: 'elevenlabs', apiKey: 'new-key' }),
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          apiKey: 'new-key',
+          expectedGeneration: null,
+        }),
       });
       expect(replacement.status).toBe(200);
 
       releaseRead();
       const blankRes = await blankSave;
 
-      expect(blankRes.status).toBe(409);
-      expect(await blankRes.json()).toEqual({
-        error: 'TTS settings changed while saving. Please reload and try again.',
-        code: 'tts_settings_conflict',
-      });
-      expect(state.current.api_key).toBe('new-key');
+      expect(blankRes.status).toBe(200);
+      expect(plaintextFromCiphertext(state.current.encrypted_api_key)).toBe('new-key');
+      expect(state.current.model).toBe('eleven_multilingual_v2');
       expect(mockTtsSettingsDB.put).toHaveBeenCalledTimes(1);
     });
 
@@ -706,7 +1442,7 @@ describe('TTS Route', () => {
         current: {
           user_id: 'test-user-id',
           provider: 'elevenlabs',
-          api_key: 'old-key',
+          encrypted_api_key: ciphertextFor('old-key'),
           voice_id: 'ErXwobaYiN019PkySvjV',
           model: 'eleven_v4',
         } as Record<string, any>,
@@ -735,7 +1471,11 @@ describe('TTS Route', () => {
       const blankSave = app.request('/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: 'elevenlabs', model: 'eleven_multilingual_v2' }),
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          expectedGeneration: null,
+          model: 'eleven_multilingual_v2',
+        }),
       });
       await readDone;
 
@@ -745,6 +1485,7 @@ describe('TTS Route', () => {
         body: JSON.stringify({
           provider: 'openai',
           apiKey: 'openai-key',
+          expectedGeneration: null,
           voiceId: 'alloy',
           model: 'gpt-realtime-2.1-mini',
         }),
@@ -756,25 +1497,23 @@ describe('TTS Route', () => {
 
       expect(blankRes.status).toBe(409);
       expect(state.current.provider).toBe('openai');
-      expect(state.current.api_key).toBe('openai-key');
+      expect(plaintextFromCiphertext(state.current.encrypted_api_key)).toBe('openai-key');
     });
 
-    test('rejects retention when the observed row is already stale', async () => {
+    test('returns 409 when the credential was removed after the initial read', async () => {
       const state = {
         current: {
           user_id: 'test-user-id',
           provider: 'elevenlabs',
-          api_key: 'new-key',
           voice_id: 'ErXwobaYiN019PkySvjV',
           model: 'eleven_v4',
         } as Record<string, any>,
       };
       installConditionalRetention(state);
-      // A stale (eventually consistent) read hands the route an obsolete row.
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'old-key',
+        encrypted_api_key: ciphertextFor('observed-key'),
         voice_id: 'ErXwobaYiN019PkySvjV',
         model: 'eleven_v4',
       });
@@ -783,16 +1522,49 @@ describe('TTS Route', () => {
       const res = await app.request('/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: 'elevenlabs', model: 'eleven_multilingual_v2' }),
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          expectedGeneration: null,
+          model: 'eleven_multilingual_v2',
+        }),
       });
 
       expect(res.status).toBe(409);
-      expect(state.current.api_key).toBe('new-key');
+      expect(await res.json()).toEqual({
+        error: 'TTS settings changed while saving. Please reload and try again.',
+        code: 'tts_settings_conflict',
+      });
+      expect(state.current).not.toHaveProperty('encrypted_api_key');
       expect(state.current.model).toBe('eleven_v4');
+    });
+
+    test('returns 409 for a stored row missing provider instead of applying a legacy-provider clause', async () => {
+      const state = {
+        current: {
+          user_id: 'test-user-id',
+          encrypted_api_key: ciphertextFor('legacy-eleven-key'),
+          voice_id: null,
+          model: null,
+        } as Record<string, any>,
+      };
+      installConditionalRetention(state);
+      mockTtsSettingsDB.get.mockResolvedValueOnce({ ...state.current });
+
+      const app = createTestApp();
+      const res = await app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          expectedGeneration: null,
+          voiceId: 'ErXwobaYiN019PkySvjV',
+          model: 'eleven_multilingual_v2',
+        }),
+      });
+
+      expect(res.status).toBe(409);
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
-      expect(mockTtsSettingsDB.putRetainingKey).toHaveBeenCalledWith(
-        expect.objectContaining({ expected_api_key: 'old-key' }),
-      );
+      expect(state.current).not.toHaveProperty('provider');
     });
 
     test('saves settings with null voiceId and model', async () => {
@@ -805,6 +1577,7 @@ describe('TTS Route', () => {
         body: JSON.stringify({
           provider: 'openai',
           apiKey: 'test-api-key',
+          expectedGeneration: null,
         }),
       });
 
@@ -827,6 +1600,7 @@ describe('TTS Route', () => {
         body: JSON.stringify({
           provider: 'elevenlabs',
           apiKey: 'test-api-key',
+          expectedGeneration: null,
           voiceId: '21m00Tcm4TlvDq8ikWAM',
           model: 'eleven_v4',
         }),
@@ -857,6 +1631,7 @@ describe('TTS Route', () => {
         code: 'tts_invalid_provider_configuration',
       });
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
+      expect(mockEncryptApiKey).not.toHaveBeenCalled();
     });
 
     test('rejects an unsupported voice for the provider with a string error and code', async () => {
@@ -878,9 +1653,10 @@ describe('TTS Route', () => {
         code: 'tts_invalid_provider_configuration',
       });
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
+      expect(mockEncryptApiKey).not.toHaveBeenCalled();
     });
 
-    test('trims surrounding whitespace from a supplied API key before storing', async () => {
+    test('trims surrounding whitespace from a supplied API key before encrypting and storing', async () => {
       mockTtsSettingsDB.put.mockResolvedValueOnce(undefined);
 
       const app = createTestApp();
@@ -890,28 +1666,25 @@ describe('TTS Route', () => {
         body: JSON.stringify({
           provider: 'elevenlabs',
           apiKey: '  trimmed-secret-key  \n',
+          expectedGeneration: null,
           voiceId: 'ErXwobaYiN019PkySvjV',
           model: 'eleven_v4',
         }),
       });
 
       expect(res.status).toBe(200);
+      expect(mockEncryptApiKey).toHaveBeenCalledWith(
+        { userId: 'test-user-id', purpose: 'tts', provider: 'elevenlabs' },
+        '  trimmed-secret-key  \n',
+      );
       expect(mockTtsSettingsDB.put).toHaveBeenCalledWith(
-        expect.objectContaining({ api_key: 'trimmed-secret-key' }),
+        expect.objectContaining({ encrypted_api_key: ciphertextFor('trimmed-secret-key') }),
       );
     });
 
-    test('retains the stored key on a blank-key save for a legacy row without provider', async () => {
-      const state = {
-        current: {
-          user_id: 'test-user-id',
-          api_key: 'legacy-eleven-key',
-          voice_id: null,
-          model: null,
-        } as Record<string, any>,
-      };
-      installConditionalRetention(state);
-      mockTtsSettingsDB.get.mockResolvedValueOnce({ ...state.current });
+    test('rejects an oversized replacement key with a fixed safe error before KMS or storage', async () => {
+      const SECRET_MARKER = 'sk-oversized-key-secret-XYZ';
+      const oversizedKey = `${'a'.repeat(4080)}${SECRET_MARKER}${'b'.repeat(100)}`;
 
       const app = createTestApp();
       const res = await app.request('/settings', {
@@ -919,26 +1692,115 @@ describe('TTS Route', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: 'elevenlabs',
-          voiceId: 'ErXwobaYiN019PkySvjV',
-          model: 'eleven_multilingual_v2',
+          apiKey: oversizedKey,
+          expectedGeneration: null,
         }),
       });
 
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({
+        error: 'Invalid TTS API key',
+        code: 'tts_invalid_provider_configuration',
+      });
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
-      expect(mockTtsSettingsDB.putRetainingKey).toHaveBeenCalledWith({
+    });
+
+    test('KMS failure during replacement leaves the old row intact and returns a sanitized 503', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const SECRET_MARKER = 'sk-kms-replacement-secret-XYZ';
+      const kmsError = new Error(`KMS failure ${SECRET_MARKER}`);
+      kmsError.name = `HostileKmsError:${SECRET_MARKER}`;
+      mockEncryptApiKey.mockRejectedValueOnce(kmsError);
+
+      const app = createTestApp();
+      const res = await app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          apiKey: 'new-secret-key',
+          expectedGeneration: null,
+        }),
+      });
+
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+        mutationOutcome: 'not_started',
+      });
+      expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
+      expect(serializeLogArgs(errorSpy.mock.calls[0] ?? [])).not.toContain(SECRET_MARKER);
+      errorSpy.mockRestore();
+    });
+
+    test('storage failure during replacement returns credential-service 503', async () => {
+      let committed = false;
+      mockTtsSettingsDB.put.mockImplementationOnce(async () => {
+        committed = true;
+        throw new Error('DDB error');
+      });
+
+      const app = createTestApp();
+      const res = await app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'elevenlabs',
+          apiKey: 'test-api-key',
+          expectedGeneration: null,
+        }),
+      });
+
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+      });
+      expect(committed).toBe(true);
+    });
+
+    test('storage failure during blank-key retention returns credential-service 503', async () => {
+      mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        expected_api_key: 'legacy-eleven-key',
-        voice_id: 'ErXwobaYiN019PkySvjV',
-        model: 'eleven_multilingual_v2',
+        encrypted_api_key: ciphertextFor('stored-key'),
+        voice_id: null,
+        model: null,
       });
-      expect(state.current).toMatchObject({
-        provider: 'elevenlabs',
-        api_key: 'legacy-eleven-key',
-        voice_id: 'ErXwobaYiN019PkySvjV',
-        model: 'eleven_multilingual_v2',
+      mockTtsSettingsDB.putRetainingKey.mockRejectedValueOnce(new Error('DDB error'));
+
+      const app = createTestApp();
+      const res = await app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'elevenlabs', expectedGeneration: null }),
       });
+
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+      });
+    });
+
+    test('storage failure during the retention read returns credential-service 503', async () => {
+      mockTtsSettingsDB.get.mockRejectedValueOnce(new Error('DDB error'));
+
+      const app = createTestApp();
+      const res = await app.request('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'elevenlabs', expectedGeneration: null }),
+      });
+
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+        mutationOutcome: 'not_started',
+      });
+      expect(mockTtsSettingsDB.putRetainingKey).not.toHaveBeenCalled();
     });
 
     test('rejects a model that belongs to another provider', async () => {
@@ -970,44 +1832,168 @@ describe('TTS Route', () => {
       });
 
       expect(res.status).toBe(400);
+      expect(mockEncryptApiKey).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('DELETE /settings/key - Remove TTS credential', () => {
+    test('a lost TTS delete acknowledgement remains unknown and explicit retry increments again', async () => {
+      const state = installFenceTtsStore();
+      const remove = mockTtsSettingsDB.deleteKey.getMockImplementation();
+      mockTtsSettingsDB.deleteKey.mockImplementationOnce(async (userId: string) => {
+        await remove!(userId);
+        throw new Error('synthetic lost acknowledgement');
+      });
+      const app = createTestApp();
+      const first = await app.request('/settings/key', { method: 'DELETE' });
+      expect(first.status).toBe(503);
+      expect(await first.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+      });
+      expect(state.current?.revocation_generation).toBe(1);
+      expect((await app.request('/settings/key', { method: 'DELETE' })).status).toBe(200);
+      expect(state.current?.revocation_generation).toBe(2);
     });
 
-    test('returns 400 when apiKey is missing for a user with no stored settings', async () => {
+    test('removes only the credential for the authenticated user', async () => {
       const app = createTestApp();
-      const res = await app.request('/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: 'elevenlabs',
-        }),
-      });
+      const res = await app.request('/settings/key', { method: 'DELETE' });
 
-      expect(res.status).toBe(400);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ success: true });
+      expect(mockTtsSettingsDB.deleteKey).toHaveBeenCalledWith('test-user-id');
+      expect(mockEncryptApiKey).not.toHaveBeenCalled();
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
     });
 
-    test('returns 500 on database error', async () => {
-      mockTtsSettingsDB.put.mockRejectedValueOnce(new Error('DDB error'));
+    test('is successful when no credential row exists', async () => {
+      mockTtsSettingsDB.deleteKey.mockResolvedValueOnce(undefined);
 
       const app = createTestApp();
-      const res = await app.request('/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: 'elevenlabs',
-          apiKey: 'test-api-key',
-        }),
-      });
+      const res = await app.request('/settings/key', { method: 'DELETE' });
 
-      expect(res.status).toBe(500);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ success: true });
+    });
+
+    test('returns credential-service 503 when removal storage fails', async () => {
+      mockTtsSettingsDB.deleteKey.mockRejectedValueOnce(new Error('DDB error'));
+
+      const app = createTestApp();
+      const res = await app.request('/settings/key', { method: 'DELETE' });
+
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+      });
+    });
+
+    test('returns 401 when userId is missing on key removal', async () => {
+      mockAuthConfig.userId = '';
+
+      const app = createTestApp();
+      const res = await app.request('/settings/key', { method: 'DELETE' });
+
+      expect(res.status).toBe(401);
+      expect(mockTtsSettingsDB.deleteKey).not.toHaveBeenCalled();
     });
   });
 
   describe('POST /generate - Generate TTS audio', () => {
-    test('returns cached audio URL when already cached in S3', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+    test('replays a cold-client cache hit after key removal and rejects a miss without decrypt or provider work', async () => {
+      mockTtsSettingsDB.get.mockResolvedValue({
+        user_id: 'test-user-id',
+        provider: 'openai',
+        voice_id: 'alloy',
+        model: 'gpt-realtime-2.1-mini',
+      });
+      mockS3Client.send
+        .mockResolvedValueOnce({})
+        .mockRejectedValueOnce(Object.assign(new Error('missing'), { name: 'NotFound' }));
+      mockGetSignedUrl.mockResolvedValueOnce('https://s3.example.com/still-cached.mp3');
+      const app = createTestApp();
+      const request = () =>
+        app.request('/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ vocabularyId: 'vocab-1', text: '猫' }),
+        });
+
+      const hit = await request();
+      expect(hit.status).toBe(200);
+      expect(await hit.json()).toMatchObject({ cached: true });
+      const miss = await request();
+      expect(miss.status).toBe(400);
+      expect(await miss.json()).toMatchObject({ code: 'tts_not_configured' });
+      expect(mockS3Client.send).toHaveBeenCalledTimes(2);
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      expect(mockCreateTTSProvider).not.toHaveBeenCalled();
+      expect(mockTTSProvider.generate).not.toHaveBeenCalled();
+    });
+    test('rejects a smuggled apiKey in the generate body before any storage or provider work', async () => {
+      const app = createTestApp();
+      const res = await app.request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          vocabularyId: 'vocab-1',
+          text: '猫',
+          apiKey: 'smuggled-key',
+        }),
+      });
+
+      expect(res.status).toBe(400);
+      const bodyText = await res.text();
+      expect(bodyText).toContain('API keys must be configured in Settings');
+      expect(bodyText).not.toContain('smuggled-key');
+      expect(mockTtsSettingsDB.getSettings).not.toHaveBeenCalled();
+      expect(mockS3Client.send).not.toHaveBeenCalled();
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      expect(mockCreateTTSProvider).not.toHaveBeenCalled();
+      expect(mockTTSProvider.generate).not.toHaveBeenCalled();
+    });
+
+    test('discards decrypted audio key material when removal advances the fence mid-request', async () => {
+      // The settings snapshot carries generation 1; a confirmed removal lands
+      // while KMS decrypts, so the fence re-check reads 2 and the plaintext
+      // must not reach the provider.
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('revoked-key'),
+        voice_id: null,
+        model: null,
+        revocation_generation: 1,
+      });
+      const notFoundError = new Error('Not found');
+      (notFoundError as any).name = 'NotFound';
+      mockS3Client.send.mockRejectedValueOnce(notFoundError);
+      mockTtsSettingsDB.getRevocationGeneration.mockResolvedValueOnce(2);
+
+      const app = createTestApp();
+      const res = await app.request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vocabularyId: 'vocab-1', text: '日本語' }),
+      });
+
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ code: 'tts_not_configured' });
+      expect(mockDecryptApiKey).toHaveBeenCalledTimes(1);
+      expect(mockTtsSettingsDB.getRevocationGeneration).toHaveBeenCalledWith('test-user-id');
+      expect(mockCreateTTSProvider).not.toHaveBeenCalled();
+      expect(mockTTSProvider.generate).not.toHaveBeenCalled();
+      // Only the cache-miss HeadObject ran; nothing was uploaded.
+      expect(mockS3Client.send).toHaveBeenCalledTimes(1);
+    });
+
+    test('returns cached audio URL when already cached in S3', async () => {
+      mockTtsSettingsDB.get.mockResolvedValue({
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1038,13 +2024,17 @@ describe('TTS Route', () => {
         model: 'eleven_v4',
       });
       expect(mockTTSProvider.generate).not.toHaveBeenCalled();
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      // A cache hit serves from S3 alone: the fresh credential re-read is
+      // miss-only, so the row is fetched exactly once and KMS is never touched.
+      expect(mockTtsSettingsDB.getSettings).toHaveBeenCalledTimes(1);
     });
 
     test('generates new audio when not cached', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1084,6 +2074,10 @@ describe('TTS Route', () => {
         voiceId: 'ErXwobaYiN019PkySvjV',
         model: 'eleven_v4',
       });
+      expect(mockDecryptApiKey).toHaveBeenCalledWith(
+        { userId: 'test-user-id', purpose: 'tts', provider: 'elevenlabs' },
+        ciphertextFor('test-api-key'),
+      );
       // Adapters receive resolved, non-null values and never choose defaults.
       expect(mockTTSProvider.generate).toHaveBeenCalledWith({
         text: '日本語',
@@ -1095,10 +2089,10 @@ describe('TTS Route', () => {
     });
 
     test('resolves malformed stored model and voice and uses one effective selection', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'gemini',
-        api_key: 'gemini-key',
+        encrypted_api_key: ciphertextFor('gemini-key'),
         voice_id: {},
         model: 42,
       });
@@ -1138,11 +2132,132 @@ describe('TTS Route', () => {
       expect(headCommand.Key).toBe(expectedCacheKey('gemini', 'Kore', 'gemini-3.8-flash-tts'));
     });
 
+    test('a cache miss decrypts the fresh snapshot, not the cache-key read', async () => {
+      // A same-provider key rotation lands between the cache-key read and the
+      // credential read: the fence does not advance, so only the fresh
+      // snapshot's ciphertext may reach KMS and the provider.
+      mockTtsSettingsDB.get
+        .mockResolvedValueOnce({
+          user_id: 'test-user-id',
+          provider: 'elevenlabs',
+          encrypted_api_key: ciphertextFor('stale-key'),
+          voice_id: null,
+          model: null,
+        })
+        .mockResolvedValueOnce({
+          user_id: 'test-user-id',
+          provider: 'elevenlabs',
+          encrypted_api_key: ciphertextFor('rotated-key'),
+          voice_id: null,
+          model: null,
+        });
+      const notFoundError = new Error('Not found');
+      (notFoundError as any).name = 'NotFound';
+      mockS3Client.send.mockRejectedValueOnce(notFoundError);
+      mockTTSProvider.generate.mockResolvedValueOnce({
+        audioBuffer: Buffer.from('audio-data'),
+        contentType: 'audio/mpeg',
+      });
+      mockS3Client.send.mockResolvedValueOnce({});
+      mockGetSignedUrl.mockResolvedValueOnce('https://s3.example.com/new-audio.mp3');
+
+      const app = createTestApp();
+      const res = await app.request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vocabularyId: 'vocab-1', text: '日本語' }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(mockDecryptApiKey).toHaveBeenCalledWith(
+        { userId: 'test-user-id', purpose: 'tts', provider: 'elevenlabs' },
+        ciphertextFor('rotated-key'),
+      );
+      expect(mockTTSProvider.generate).toHaveBeenCalledWith(
+        expect.objectContaining({ apiKey: 'rotated-key' }),
+      );
+    });
+
+    test('a cache miss conflicts when the fresh snapshot changed cache identity', async () => {
+      // A provider switch between the cache-key read and the credential read
+      // changes the S3 identity; generating under the stale key would write
+      // audio the current settings cannot address, so the request conflicts.
+      mockTtsSettingsDB.get
+        .mockResolvedValueOnce({
+          user_id: 'test-user-id',
+          provider: 'elevenlabs',
+          encrypted_api_key: ciphertextFor('eleven-key'),
+          voice_id: null,
+          model: null,
+        })
+        .mockResolvedValueOnce({
+          user_id: 'test-user-id',
+          provider: 'openai',
+          encrypted_api_key: ciphertextFor('openai-key'),
+          voice_id: 'alloy',
+          model: 'gpt-realtime-2.1-mini',
+        });
+      const notFoundError = new Error('Not found');
+      (notFoundError as any).name = 'NotFound';
+      mockS3Client.send.mockRejectedValueOnce(notFoundError);
+
+      const app = createTestApp();
+      const res = await app.request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vocabularyId: 'vocab-1', text: '日本語' }),
+      });
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ code: 'tts_settings_conflict' });
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      expect(mockCreateTTSProvider).not.toHaveBeenCalled();
+      expect(mockTTSProvider.generate).not.toHaveBeenCalled();
+      // Only the cache-miss HeadObject ran; nothing was uploaded.
+      expect(mockS3Client.send).toHaveBeenCalledTimes(1);
+    });
+
+    test('a cache miss rejects when the fresh snapshot lost its key', async () => {
+      // A confirmed removal between the two reads leaves settings but no
+      // ciphertext; the fresh row must fail closed before KMS or provider work.
+      mockTtsSettingsDB.get
+        .mockResolvedValueOnce({
+          user_id: 'test-user-id',
+          provider: 'elevenlabs',
+          encrypted_api_key: ciphertextFor('removed-key'),
+          voice_id: null,
+          model: null,
+        })
+        .mockResolvedValueOnce({
+          user_id: 'test-user-id',
+          provider: 'elevenlabs',
+          voice_id: null,
+          model: null,
+          revocation_generation: 1,
+        });
+      const notFoundError = new Error('Not found');
+      (notFoundError as any).name = 'NotFound';
+      mockS3Client.send.mockRejectedValueOnce(notFoundError);
+
+      const app = createTestApp();
+      const res = await app.request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vocabularyId: 'vocab-1', text: '日本語' }),
+      });
+
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ code: 'tts_not_configured' });
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      expect(mockCreateTTSProvider).not.toHaveBeenCalled();
+      expect(mockTTSProvider.generate).not.toHaveBeenCalled();
+    });
+
     test('reuses the same cache key for the same resolved model and reports the hit', async () => {
       const settings = {
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: 'eleven_v4',
       };
@@ -1190,21 +2305,28 @@ describe('TTS Route', () => {
     });
 
     test('a changed model uses a distinct cache key and misses the old cached object', async () => {
+      const v4Settings = {
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('test-api-key'),
+        voice_id: null,
+        model: 'eleven_v4',
+      };
+      const multilingualSettings = {
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('test-api-key'),
+        voice_id: null,
+        model: 'eleven_multilingual_v2',
+      };
+      // Each generate reads the row twice — once for the cache key and once
+      // for the fresh credential snapshot — so each settings state is queued
+      // for both reads of its request.
       mockTtsSettingsDB.get
-        .mockResolvedValueOnce({
-          user_id: 'test-user-id',
-          provider: 'elevenlabs',
-          api_key: 'test-api-key',
-          voice_id: null,
-          model: 'eleven_v4',
-        })
-        .mockResolvedValueOnce({
-          user_id: 'test-user-id',
-          provider: 'elevenlabs',
-          api_key: 'test-api-key',
-          voice_id: null,
-          model: 'eleven_multilingual_v2',
-        });
+        .mockResolvedValueOnce(v4Settings)
+        .mockResolvedValueOnce(v4Settings)
+        .mockResolvedValueOnce(multilingualSettings)
+        .mockResolvedValueOnce(multilingualSettings);
       const notFoundError = new Error('Not found');
       (notFoundError as any).name = 'NotFound';
       // The changed model is a different S3 object, so it also misses.
@@ -1258,7 +2380,7 @@ describe('TTS Route', () => {
       const settings = {
         user_id: 'test-user-id',
         provider: 'gemini',
-        api_key: 'gemini-key',
+        encrypted_api_key: ciphertextFor('gemini-key'),
         voice_id: null,
         model: null,
       };
@@ -1312,21 +2434,28 @@ describe('TTS Route', () => {
     });
 
     test('concurrent generations under different settings keep separate cache identities', async () => {
+      const openAiSettings = {
+        user_id: 'test-user-id',
+        provider: 'openai',
+        encrypted_api_key: ciphertextFor('openai-key'),
+        voice_id: 'alloy',
+        model: 'gpt-realtime-2.1-mini',
+      };
+      const geminiSettings = {
+        user_id: 'test-user-id',
+        provider: 'gemini',
+        encrypted_api_key: ciphertextFor('gemini-key'),
+        voice_id: 'Puck',
+        model: 'gemini-3.8-flash-lite-tts',
+      };
+      // Each request reads the row twice — cache key, then fresh credential
+      // snapshot. The FIFO mock queue pairs calls 1&3 with the first request
+      // and 2&4 with the second, so each sees one consistent settings state.
       mockTtsSettingsDB.get
-        .mockResolvedValueOnce({
-          user_id: 'test-user-id',
-          provider: 'openai',
-          api_key: 'openai-key',
-          voice_id: 'alloy',
-          model: 'gpt-realtime-2.1-mini',
-        })
-        .mockResolvedValueOnce({
-          user_id: 'test-user-id',
-          provider: 'gemini',
-          api_key: 'gemini-key',
-          voice_id: 'Puck',
-          model: 'gemini-3.8-flash-lite-tts',
-        });
+        .mockResolvedValueOnce(openAiSettings)
+        .mockResolvedValueOnce(geminiSettings)
+        .mockResolvedValueOnce(openAiSettings)
+        .mockResolvedValueOnce(geminiSettings);
       const notFoundError = new Error('Not found');
       (notFoundError as any).name = 'NotFound';
       // Concurrent requests interleave, so key each response by command type
@@ -1382,10 +2511,10 @@ describe('TTS Route', () => {
 
     test('a rejected transcript fails without uploading audio and without leaking the body', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'openai',
-        api_key: 'openai-key',
+        encrypted_api_key: ciphertextFor('openai-key'),
         voice_id: 'alloy',
         model: 'gpt-realtime-2.1-mini',
       });
@@ -1416,7 +2545,7 @@ describe('TTS Route', () => {
     });
 
     test('returns a stable code when TTS is not configured', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce(null);
+      mockTtsSettingsDB.get.mockResolvedValue(null);
 
       const app = createTestApp();
       const res = await app.request('/generate', {
@@ -1432,11 +2561,134 @@ describe('TTS Route', () => {
       });
     });
 
-    test('returns 500 when TTS_AUDIO_BUCKET_NAME is not configured', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+    test('legacy plaintext without ciphertext is not used for generation', async () => {
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        api_key: 'legacy-plaintext-key',
+        voice_id: null,
+        model: null,
+      });
+      mockS3Client.send.mockRejectedValueOnce(
+        Object.assign(new Error('missing'), { name: 'NotFound' }),
+      );
+
+      const app = createTestApp();
+      const res = await app.request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vocabularyId: 'vocab-1', text: '日本語' }),
+      });
+
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({
+        error: 'TTS API key not configured. Please configure in Settings.',
+        code: 'tts_not_configured',
+      });
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      expect(mockTTSProvider.generate).not.toHaveBeenCalled();
+      expect(mockS3Client.send).toHaveBeenCalledTimes(1);
+    });
+
+    test('KMS decrypt failure returns credential-service 503 and makes no upstream request', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const SECRET_MARKER = 'sk-decrypt-failure-secret-XYZ';
+      mockTtsSettingsDB.get.mockResolvedValue({
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('test-api-key'),
+        voice_id: null,
+        model: null,
+      });
+      const notFoundError = new Error('Not found');
+      (notFoundError as any).name = 'NotFound';
+      mockS3Client.send.mockRejectedValueOnce(notFoundError);
+      const kmsError = new Error(`KMS plaintext was ${SECRET_MARKER}`);
+      kmsError.name = `HostileKmsError:${SECRET_MARKER}`;
+      mockDecryptApiKey.mockRejectedValueOnce(kmsError);
+
+      const app = createTestApp();
+      const res = await app.request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vocabularyId: 'vocab-1', text: '日本語' }),
+      });
+
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+      });
+      expect(mockTTSProvider.generate).not.toHaveBeenCalled();
+      expect(mockS3Client.send).toHaveBeenCalledTimes(1);
+      expect(serializeLogArgs(errorSpy.mock.calls[0] ?? [])).not.toContain(SECRET_MARKER);
+      errorSpy.mockRestore();
+    });
+
+    test('a same-provider ciphertext rotation is what generation decrypts and uses', async () => {
+      mockTtsSettingsDB.get.mockResolvedValue({
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('rotated-api-key'),
+        voice_id: null,
+        model: null,
+      });
+      const notFoundError = new Error('Not found');
+      (notFoundError as any).name = 'NotFound';
+      mockS3Client.send.mockRejectedValueOnce(notFoundError);
+      mockTTSProvider.generate.mockResolvedValueOnce({
+        audioBuffer: Buffer.from('audio-data'),
+        contentType: 'audio/mpeg',
+      });
+      mockS3Client.send.mockResolvedValueOnce({});
+      mockGetSignedUrl.mockResolvedValueOnce('https://s3.example.com/rotated.mp3');
+
+      const app = createTestApp();
+      const res = await app.request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vocabularyId: 'vocab-1', text: '日本語' }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(mockDecryptApiKey).toHaveBeenCalledWith(
+        { userId: 'test-user-id', purpose: 'tts', provider: 'elevenlabs' },
+        ciphertextFor('rotated-api-key'),
+      );
+      expect(mockTTSProvider.generate).toHaveBeenCalledWith(
+        expect.objectContaining({ apiKey: 'rotated-api-key' }),
+      );
+    });
+
+    test('a request whose row already observes credential removal makes no upstream request', async () => {
+      mockTtsSettingsDB.get.mockResolvedValue({
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        voice_id: null,
+        model: null,
+      });
+      mockS3Client.send.mockRejectedValueOnce(
+        Object.assign(new Error('missing'), { name: 'NotFound' }),
+      );
+
+      const app = createTestApp();
+      const res = await app.request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vocabularyId: 'vocab-1', text: '日本語' }),
+      });
+
+      expect(res.status).toBe(400);
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      expect(mockTTSProvider.generate).not.toHaveBeenCalled();
+      expect(mockS3Client.send).toHaveBeenCalledTimes(1);
+    });
+
+    test('returns 500 when TTS_AUDIO_BUCKET_NAME is not configured', async () => {
+      mockTtsSettingsDB.get.mockResolvedValue({
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1456,10 +2708,10 @@ describe('TTS Route', () => {
     });
 
     test('returns 400 for invalid provider in settings', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'invalid-provider',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1515,10 +2767,10 @@ describe('TTS Route', () => {
     });
 
     test('returns 503 when S3 cache check fails with unexpected error', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1541,10 +2793,10 @@ describe('TTS Route', () => {
     });
 
     test('returns 504 when TTS provider times out', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1570,10 +2822,10 @@ describe('TTS Route', () => {
     });
 
     test('returns 500 when a provider error only mentions timeout in its message', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1597,10 +2849,10 @@ describe('TTS Route', () => {
     });
 
     test('returns 500 when TTS provider fails', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1624,10 +2876,10 @@ describe('TTS Route', () => {
     });
 
     test('returns 500 when S3 upload fails', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1656,10 +2908,10 @@ describe('TTS Route', () => {
 
     test('S3 cache check failure logs sanitized error without s3Key, userId, bucket, or error message', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1689,10 +2941,10 @@ describe('TTS Route', () => {
 
     test('provider error logs no upstream body, userId, bucket, or s3 key', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1729,7 +2981,7 @@ describe('TTS Route', () => {
       errorSpy.mockRestore();
     });
 
-    test('outer catch logs sanitized error and returns unexpected-error code', async () => {
+    test('settings storage failure logs sanitized error and returns credential-service 503', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       mockTtsSettingsDB.get.mockRejectedValueOnce(new Error('DynamoDB connection lost'));
 
@@ -1740,14 +2992,14 @@ describe('TTS Route', () => {
         body: JSON.stringify({ vocabularyId: 'vocab-1', text: '日本語' }),
       });
 
-      expect(res.status).toBe(500);
+      expect(res.status).toBe(503);
       expect(await res.json()).toEqual({
-        error: 'Failed to generate TTS audio',
-        code: 'tts_unexpected_error',
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
       });
       const loggedArg = errorSpy.mock.calls[0][1] as Record<string, unknown>;
       expect(loggedArg).toHaveProperty('errorName', 'Error');
-      expect(loggedArg).toHaveProperty('category', 'unexpected');
+      expect(loggedArg).toHaveProperty('category', 'credential_store');
       expect(loggedArg).not.toHaveProperty('errorMessage');
       expect(serializeLogArgs(errorSpy.mock.calls[0])).not.toContain('DynamoDB connection lost');
       errorSpy.mockRestore();
@@ -1784,7 +3036,7 @@ describe('TTS Route', () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1813,7 +3065,7 @@ describe('TTS Route', () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'openai',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: 'alloy',
         model: 'gpt-realtime-2.1-mini',
       });
@@ -1839,7 +3091,7 @@ describe('TTS Route', () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'gemini',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: 'Iocaste',
         model: 'gemini-2.5-flash-preview-tts',
       });
@@ -1864,7 +3116,7 @@ describe('TTS Route', () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'gemini',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: 99,
         model: true,
       });
@@ -1887,11 +3139,32 @@ describe('TTS Route', () => {
       expect(headCommand.Key).toBe(expectedCacheKey('gemini', 'Kore', 'gemini-3.8-flash-tts'));
     });
 
+    test('cached audio remains readable after credential removal without decrypting', async () => {
+      mockTtsSettingsDB.get.mockResolvedValueOnce({
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        voice_id: null,
+        model: null,
+      });
+      mockS3Client.send.mockResolvedValueOnce({});
+      mockGetSignedUrl.mockResolvedValueOnce('https://s3.example.com/still-cached.mp3');
+
+      const app = createTestApp();
+      const res = await app.request('/audio/vocab-1');
+
+      expect(res.status).toBe(200);
+      expect((await res.json()) as { audioUrl: string }).toMatchObject({
+        audioUrl: 'https://s3.example.com/still-cached.mp3',
+      });
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      expect(mockTTSProvider.generate).not.toHaveBeenCalled();
+    });
+
     test('returns 404 when audio is not cached', async () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1918,7 +3191,7 @@ describe('TTS Route', () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1931,10 +3204,10 @@ describe('TTS Route', () => {
     });
 
     test('returns 500 when presigned URL generation fails after upload', async () => {
-      mockTtsSettingsDB.get.mockResolvedValueOnce({
+      mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -1962,7 +3235,7 @@ describe('TTS Route', () => {
       });
     });
 
-    test('returns 500 when settings lookup fails during generate', async () => {
+    test('returns credential-service 503 when settings lookup fails during generate', async () => {
       mockTtsSettingsDB.get.mockRejectedValueOnce(new Error('Settings DB error'));
 
       const app = createTestApp();
@@ -1972,9 +3245,12 @@ describe('TTS Route', () => {
         body: JSON.stringify({ vocabularyId: 'vocab-1', text: '日本語' }),
       });
 
-      expect(res.status).toBe(500);
-      const body = (await res.json()) as { error: string };
-      expect(body.error).toBe('Failed to generate TTS audio');
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+      });
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
     });
 
     test('returns 401 when userId is missing on generate', async () => {
@@ -2005,7 +3281,7 @@ describe('TTS Route', () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'elevenlabs',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -2020,7 +3296,7 @@ describe('TTS Route', () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         user_id: 'test-user-id',
         provider: 'invalid-provider',
-        api_key: 'test-api-key',
+        encrypted_api_key: ciphertextFor('test-api-key'),
         voice_id: null,
         model: null,
       });
@@ -2031,13 +3307,18 @@ describe('TTS Route', () => {
       expect(res.status).toBe(400);
     });
 
-    test('returns 500 when settings lookup fails on get audio', async () => {
+    test('returns credential-service 503 when settings lookup fails on get audio', async () => {
       mockTtsSettingsDB.get.mockRejectedValueOnce(new Error('Settings DB error'));
 
       const app = createTestApp();
       const res = await app.request('/audio/vocab-1');
 
-      expect(res.status).toBe(500);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error: 'Credential service temporarily unavailable. Please try again.',
+        code: 'tts_credential_service_unavailable',
+      });
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
     });
 
     test('returns 401 when userId is missing on save settings', async () => {

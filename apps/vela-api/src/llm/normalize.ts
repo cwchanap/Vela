@@ -56,7 +56,7 @@ export function normalizeLlmRequest(input: NormalizeLlmInput): NormalizeLlmResul
     return {
       ok: false,
       status: 400,
-      error: `Unsupported model '${modelId}' for provider '${provider}'. Supported models: ${config.models.map((entry) => entry.id).join(', ')}.`,
+      error: `Unsupported model for provider '${provider}'. Supported models: ${config.models.map((entry) => entry.id).join(', ')}.`,
     };
   }
 
@@ -69,7 +69,7 @@ export function normalizeLlmRequest(input: NormalizeLlmInput): NormalizeLlmResul
       return {
         ok: false,
         status: 400,
-        error: `Unsupported thinking '${thinking}' for model '${model.id}'. Supported values: ${model.efforts.join(', ')}.`,
+        error: `Unsupported thinking for model '${model.id}'. Supported values: ${model.efforts.join(', ')}.`,
       };
     } else {
       effort = thinking as LlmEffort;

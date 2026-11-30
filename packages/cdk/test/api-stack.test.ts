@@ -182,6 +182,133 @@ describe('ApiStack', () => {
     expect(mobileClientId).not.toEqual(webClientId);
   });
 
+  test('passes LLM credential storage configuration to the Lambda', () => {
+    const template = synthesizeTemplate();
+
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'vela-api',
+      Environment: {
+        Variables: Match.objectLike({
+          LLM_CREDENTIALS_TABLE_NAME: Match.objectLike({
+            'Fn::ImportValue': Match.stringLikeRegexp('VelaLlmCredentialsTable'),
+          }),
+          CREDENTIALS_KMS_KEY_ARN: Match.objectLike({
+            'Fn::ImportValue': Match.stringLikeRegexp('VelaCredentialsKmsKey'),
+          }),
+        }),
+      },
+    });
+  });
+
+  test('attaches scoped LLM, TTS, and KMS credential statements to the Lambda role', () => {
+    const template = synthesizeTemplate();
+    const lambda = Object.values(template.findResources('AWS::Lambda::Function')).find(
+      (resource) => resource.Properties?.FunctionName === 'vela-api',
+    );
+    const lambdaRoleReference = lambda?.Properties?.Role?.['Fn::GetAtt'];
+    const lambdaRoleLogicalId = lambdaRoleReference?.[0];
+
+    expect(lambda).toBeDefined();
+    expect(lambdaRoleReference?.[1]).toBe('Arn');
+    expect(typeof lambdaRoleLogicalId).toBe('string');
+    expect(lambdaRoleLogicalId).toMatch(/^VelaApiFunctionServiceRole/);
+    expect(template.findResources('AWS::IAM::Role')[lambdaRoleLogicalId]).toBeDefined();
+
+    const credentialPolicies = Object.entries(template.findResources('AWS::IAM::Policy')).filter(
+      ([logicalId]) => logicalId.startsWith('VelaApiCredentialsPolicy'),
+    );
+    expect(credentialPolicies).toHaveLength(1);
+    const credentialPolicy = credentialPolicies[0]?.[1];
+    expect(credentialPolicy?.Properties?.Roles).toEqual([{ Ref: lambdaRoleLogicalId }]);
+
+    const statements: Array<{
+      Action?: string | string[];
+      Effect?: string;
+      Resource?: unknown;
+    }> = credentialPolicy?.Properties?.PolicyDocument?.Statement ?? [];
+    expect(statements).toHaveLength(3);
+    const normalizedStatements = statements.map((statement) => ({
+      ...statement,
+      Action: Array.isArray(statement.Action) ? [...statement.Action].sort() : [statement.Action],
+      Resource: Array.isArray(statement.Resource) ? statement.Resource : [statement.Resource],
+    }));
+    const tableStatements = normalizedStatements.filter((statement) =>
+      JSON.stringify(statement.Resource).includes('VelaLlmCredentialsTable'),
+    );
+    const kmsStatements = normalizedStatements.filter((statement) =>
+      JSON.stringify(statement.Resource).includes('VelaCredentialsKmsKey'),
+    );
+    const ttsStatements = normalizedStatements.filter((statement) =>
+      JSON.stringify(statement.Resource).includes('VelaTTSSettingsTable'),
+    );
+
+    expect(tableStatements).toEqual([
+      {
+        Action: ['dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:UpdateItem'],
+        Effect: 'Allow',
+        Resource: [
+          {
+            'Fn::ImportValue': expect.stringMatching(/VelaLlmCredentialsTable/),
+          },
+        ],
+      },
+    ]);
+    expect(ttsStatements).toEqual([
+      {
+        Action: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
+        Effect: 'Allow',
+        Resource: [{ 'Fn::ImportValue': expect.stringMatching(/VelaTTSSettingsTable/) }],
+      },
+    ]);
+    const attachedStatements = Object.values(template.findResources('AWS::IAM::Policy'))
+      .filter((policy) => JSON.stringify(policy.Properties?.Roles).includes(lambdaRoleLogicalId))
+      .flatMap((policy) => policy.Properties?.PolicyDocument?.Statement ?? []);
+    const allTtsGrants = attachedStatements.filter((statement: { Resource?: unknown }) =>
+      JSON.stringify(statement.Resource).includes('VelaTTSSettingsTable'),
+    );
+    expect(allTtsGrants).toHaveLength(1);
+    const ttsGrantActions = allTtsGrants.flatMap((statement: { Action: string | string[] }) =>
+      Array.isArray(statement.Action) ? statement.Action : [statement.Action],
+    );
+    expect(ttsGrantActions.sort()).toEqual(['dynamodb:GetItem', 'dynamodb:UpdateItem']);
+    const broadDynamoWrites = attachedStatements.filter(
+      (statement: { Effect?: string; Action?: string | string[]; Resource?: unknown }) => {
+        const resources = Array.isArray(statement.Resource)
+          ? statement.Resource
+          : [statement.Resource];
+        const coversTts = resources.some(
+          (resource) =>
+            resource === '*' || JSON.stringify(resource).includes('VelaTTSSettingsTable'),
+        );
+        const actions = Array.isArray(statement.Action)
+          ? statement.Action
+          : [statement.Action ?? ''];
+        const matchesWrite = actions.some((action) => {
+          const pattern = new RegExp(`^${action.replaceAll('*', '.*')}$`, 'i');
+          return [
+            'dynamodb:PutItem',
+            'dynamodb:DeleteItem',
+            'dynamodb:BatchWriteItem',
+            'dynamodb:TransactWriteItems',
+          ].some((write) => pattern.test(write));
+        });
+        return statement.Effect === 'Allow' && coversTts && matchesWrite;
+      },
+    );
+    expect(broadDynamoWrites).toEqual([]);
+    expect(kmsStatements).toEqual([
+      {
+        Action: ['kms:Decrypt', 'kms:Encrypt'],
+        Effect: 'Allow',
+        Resource: [
+          {
+            'Fn::ImportValue': expect.stringMatching(/VelaCredentialsKmsKey/),
+          },
+        ],
+      },
+    ]);
+  });
+
   test('passes the chat threads table name to the Lambda and grants read/write access', () => {
     const template = synthesizeTemplate();
 

@@ -67,6 +67,19 @@ describe('buildEnv', () => {
     expect(env.COGNITO_MOBILE_CLIENT_ID).toBe('mobile-client-id');
   });
 
+  test('passes credential table and KMS key configuration through', () => {
+    process.env.LLM_CREDENTIALS_TABLE_NAME = 'vela-llm-credentials';
+    process.env.CREDENTIALS_KMS_KEY_ARN =
+      'arn:aws:kms:us-east-1:123456789012:key/test-credentials-key';
+
+    const env = buildEnv();
+
+    expect(env.LLM_CREDENTIALS_TABLE_NAME).toBe('vela-llm-credentials');
+    expect(env.CREDENTIALS_KMS_KEY_ARN).toBe(
+      'arn:aws:kms:us-east-1:123456789012:key/test-credentials-key',
+    );
+  });
+
   test('passes web and optional mobile client IDs separately to auth initialization', async () => {
     const { initializeAuthFromEnv } = await import('../src/auth-initialization');
     const initialize = vi.fn();

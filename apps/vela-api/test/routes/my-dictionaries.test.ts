@@ -14,6 +14,11 @@ vi.mock('../../src/dynamodb', () => ({
   myDictionaries: mockMyDictionaries,
 }));
 
+const mockResolveLlmApiKey = vi.fn();
+vi.mock('../../src/credentials', () => ({
+  resolveLlmApiKey: (...args: unknown[]) => mockResolveLlmApiKey(...args),
+}));
+
 const mockAuthConfig = {
   userId: 'test-user-id',
   userEmail: 'test@example.com',
@@ -107,6 +112,39 @@ Keep it concise and educational.`;
 
 const USER_PROMPT = (sentence: string) => `Analyze this Japanese sentence: "${sentence}"`;
 
+const serializeLogArg = (arg: unknown): string => {
+  if (typeof arg === 'string') return arg;
+  if (arg instanceof Error) return `${arg.name}: ${arg.message}`;
+  try {
+    return JSON.stringify(arg) ?? String(arg);
+  } catch {
+    return String(arg);
+  }
+};
+
+// Install spies before the request runs and restore them afterwards, so the
+// captured output proves what validation emitted during the request itself.
+async function withConsoleCapture<T>(
+  run: () => T | Promise<T>,
+): Promise<{ result: T; logged: string }> {
+  const spies = [
+    vi.spyOn(console, 'error').mockImplementation(() => {}),
+    vi.spyOn(console, 'warn').mockImplementation(() => {}),
+    vi.spyOn(console, 'log').mockImplementation(() => {}),
+    vi.spyOn(console, 'debug').mockImplementation(() => {}),
+  ];
+  try {
+    const result = await run();
+    const logged = spies
+      .flatMap((spy) => spy.mock.calls)
+      .map((args) => args.map(serializeLogArg).join(' '))
+      .join(' ');
+    return { result, logged };
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+}
+
 describe('My Dictionaries Route', () => {
   let mockFetch: ReturnType<typeof vi.fn>;
 
@@ -114,6 +152,7 @@ describe('My Dictionaries Route', () => {
     vi.clearAllMocks();
     mockAuthConfig.userId = 'test-user-id';
     mockAuthConfig.userEmail = 'test@example.com';
+    mockResolveLlmApiKey.mockResolvedValue('user-key');
     mockFetch = vi.fn();
     globalThis.fetch = mockFetch as any;
     mockOpenAiOptions.length = 0;
@@ -407,7 +446,7 @@ describe('My Dictionaries Route', () => {
       const res = await app.request('/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: 'google', apiKey: 'test-key' }),
+        body: JSON.stringify({ provider: 'google' }),
       });
 
       expect(res.status).toBe(400);
@@ -420,7 +459,7 @@ describe('My Dictionaries Route', () => {
       const res = await app.request('/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sentence: '日本語', apiKey: 'test-key' }),
+        body: JSON.stringify({ sentence: '日本語' }),
       });
 
       expect(res.status).toBe(400);
@@ -428,7 +467,8 @@ describe('My Dictionaries Route', () => {
       expect(body.error).toContain('provider is required');
     });
 
-    test('returns 400 when google provider has no api key', async () => {
+    test('returns 400 when google provider has no saved key', async () => {
+      mockResolveLlmApiKey.mockResolvedValueOnce(null);
       const app = createTestApp();
       const res = await app.request('/analyze', {
         method: 'POST',
@@ -438,10 +478,11 @@ describe('My Dictionaries Route', () => {
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as { error: string };
-      expect(body.error).toContain('Missing API key');
+      expect(body.error).toContain('LLM API key not configured');
     });
 
-    test('returns 400 when openrouter provider has no api key', async () => {
+    test('returns 400 when openrouter provider has no saved key', async () => {
+      mockResolveLlmApiKey.mockResolvedValueOnce(null);
       const app = createTestApp();
       const res = await app.request('/analyze', {
         method: 'POST',
@@ -451,7 +492,7 @@ describe('My Dictionaries Route', () => {
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as { error: string };
-      expect(body.error).toContain('Missing API key');
+      expect(body.error).toContain('LLM API key not configured');
     });
 
     test('returns 400 for unsupported provider', async () => {
@@ -459,7 +500,7 @@ describe('My Dictionaries Route', () => {
       const res = await app.request('/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sentence: '日本語', provider: 'unsupported', apiKey: 'key' }),
+        body: JSON.stringify({ sentence: '日本語', provider: 'unsupported' }),
       });
 
       expect(res.status).toBe(400);
@@ -483,9 +524,7 @@ describe('My Dictionaries Route', () => {
       mockFetch.mockResolvedValueOnce({ ok: true, body: makeSseStream(sseLines) });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
       expect(res.status).toBe(200);
       expect(res.headers.get('content-type')).toContain('text/event-stream');
@@ -518,9 +557,7 @@ describe('My Dictionaries Route', () => {
       });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'bad-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
       // Failures after the SSE response begins (including lazy initial
       // upstream 4xx/5xx) are SSE error frames, never a pre-stream JSON 500.
@@ -554,7 +591,6 @@ describe('My Dictionaries Route', () => {
         analyzeRequest({
           sentence: '日本語',
           provider: 'openrouter',
-          apiKey: 'user-key',
           model: 'openai/gpt-4o',
         }),
       );
@@ -594,9 +630,7 @@ describe('My Dictionaries Route', () => {
       });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
       // A lazy initial upstream 5xx is an SSE error frame, never done — the
       // browser must not mistake a failed analysis for a successful one.
@@ -617,9 +651,7 @@ describe('My Dictionaries Route', () => {
       });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'openrouter', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'openrouter' }));
 
       expect(res.status).toBe(200);
       expect(res.headers.get('content-type')).toContain('text/event-stream');
@@ -641,9 +673,7 @@ describe('My Dictionaries Route', () => {
       });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
       expect(res.status).toBe(200);
       expect(res.headers.get('content-type')).toContain('text/event-stream');
@@ -666,9 +696,7 @@ describe('My Dictionaries Route', () => {
       mockFetch.mockResolvedValueOnce({ ok: true, body: stream });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
       expect(res.status).toBe(200);
       // The trailing data: line is flushed and parsed, but the malformed JSON
@@ -689,9 +717,7 @@ describe('My Dictionaries Route', () => {
       mockFetch.mockResolvedValueOnce({ ok: true, body: makeSseStream(sseLines) });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
       expect(res.status).toBe(200);
       // A malformed data line fails the stream; the later valid terminal must
@@ -712,9 +738,7 @@ describe('My Dictionaries Route', () => {
       mockFetch.mockResolvedValueOnce({ ok: true, body: makeSseStream(sseLines) });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'openrouter', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'openrouter' }));
 
       expect(res.status).toBe(200);
       expect(await sseFrames(res)).toEqual([
@@ -738,9 +762,7 @@ describe('My Dictionaries Route', () => {
       mockFetch.mockResolvedValueOnce({ ok: true, body: errorStream });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
       expect(res.status).toBe(200);
       expect(res.headers.get('content-type')).toContain('text/event-stream');
@@ -759,7 +781,7 @@ describe('My Dictionaries Route', () => {
       const res = await app.request('/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Origin: 'http://evil.com' },
-        body: JSON.stringify({ sentence: '日本語', provider: 'google', apiKey: 'test-key' }),
+        body: JSON.stringify({ sentence: '日本語', provider: 'google' }),
       });
 
       expect(res.status).toBe(403);
@@ -791,7 +813,7 @@ describe('My Dictionaries Route', () => {
       const app = createTestApp();
       for (const model of [123, true, {}]) {
         const res = await app.request(
-          analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key', model }),
+          analyzeRequest({ sentence: '日本語', provider: 'google', model }),
         );
         expect(res.status).toBe(400);
         const body = (await res.json()) as { error: string };
@@ -805,9 +827,7 @@ describe('My Dictionaries Route', () => {
       // { toString: null } throws when the normalizer interpolates the
       // unsupported-provider error; it must not escape as a 500.
       for (const provider of [123, true, { toString: null }]) {
-        const res = await app.request(
-          analyzeRequest({ sentence: '日本語', provider, apiKey: 'user-key' }),
-        );
+        const res = await app.request(analyzeRequest({ sentence: '日本語', provider }));
         expect(res.status).toBe(400);
         const body = (await res.json()) as { error: string };
         expect(body.error).toBe('LLM provider is required');
@@ -815,55 +835,122 @@ describe('My Dictionaries Route', () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
-    test('returns 400 naming the rejected model and never calls upstream', async () => {
+    test('returns 400 without reflecting a rejected model secret and never calls upstream', async () => {
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({
-          sentence: '日本語',
-          provider: 'google',
-          apiKey: 'user-key',
-          model: 'gemini-2.5-flash-lite',
-        }),
+      const { result: res, logged } = await withConsoleCapture(() =>
+        app.request(
+          analyzeRequest({
+            sentence: '日本語',
+            provider: 'google',
+            model: 'sk-dictionary-model-sentinel',
+          }),
+        ),
       );
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as { error: string };
-      expect(body.error).toContain('gemini-2.5-flash-lite');
+      expect(body.error).toContain('Unsupported model');
+      expect(JSON.stringify(body)).not.toContain('sk-dictionary-model-sentinel');
+      expect(logged).not.toContain('sk-dictionary-model-sentinel');
+      expect(logged).not.toContain('ZodError');
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
-    test('returns 400 when openai provider has no api key', async () => {
+    test('returns 400 when openai provider has no saved key', async () => {
+      mockResolveLlmApiKey.mockResolvedValueOnce(null);
       const app = createTestApp();
       const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'openai' }));
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as { error: string };
-      expect(body.error).toContain('Missing API key for OpenAI provider');
+      expect(body.error).toContain('LLM API key not configured');
       expect(mockOpenAiCreate).not.toHaveBeenCalled();
     });
 
-    test('returns 400 when anthropic provider has no api key', async () => {
+    test('returns 400 when anthropic provider has no saved key', async () => {
+      mockResolveLlmApiKey.mockResolvedValueOnce(null);
       const app = createTestApp();
       const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'anthropic' }));
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as { error: string };
-      expect(body.error).toContain('Missing API key for Anthropic provider');
+      expect(body.error).toContain('LLM API key not configured');
       expect(mockAnthropicStream).not.toHaveBeenCalled();
     });
 
-    test('never falls back to a server key: dictionary analysis requires a user key', async () => {
-      const app = createTestApp({
-        GOOGLE_API_KEY: 'server-side-key',
-        OPENROUTER_API_KEY: 'server-side-key',
-      });
+    test('resolves the verified Cognito subject, never the email claim', async () => {
+      const sseLines = [`data: ${JSON.stringify({ candidates: [{ finishReason: 'STOP' }] })}`];
+      mockFetch.mockResolvedValueOnce({ ok: true, body: makeSseStream(sseLines) });
+      const app = createTestApp();
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
-      for (const provider of ['google', 'openrouter'] as const) {
-        const res = await app.request(analyzeRequest({ sentence: '日本語', provider }));
-        expect(res.status).toBe(400);
-        const body = (await res.json()) as { error: string };
-        expect(body.error).toContain('Missing API key');
-      }
+      expect(res.status).toBe(200);
+      expect(mockResolveLlmApiKey).toHaveBeenCalledWith('test-user-id', 'google');
+      expect(mockResolveLlmApiKey).not.toHaveBeenCalledWith('test@example.com', 'google');
+    });
+
+    test('two authenticated subjects use their distinct OpenAI credentials at the SDK boundary', async () => {
+      mockResolveLlmApiKey.mockImplementation(async (userId: string) =>
+        userId === 'user-a' ? 'credential-a' : 'credential-b',
+      );
+      mockOpenAiCreate.mockImplementation(async () =>
+        (async function* () {
+          yield { type: 'response.output_text.delta', delta: 'ok' };
+          yield { type: 'response.completed', response: {} };
+        })(),
+      );
+
+      const app = createTestApp();
+      mockAuthConfig.userId = 'user-a';
+      const first = await app.request(analyzeRequest({ sentence: '日本語', provider: 'openai' }));
+      mockAuthConfig.userId = 'user-b';
+      const second = await app.request(analyzeRequest({ sentence: '日本語', provider: 'openai' }));
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect((await sseFrames(first)).some((frame) => frame.type === 'done')).toBe(true);
+      expect((await sseFrames(second)).some((frame) => frame.type === 'done')).toBe(true);
+      expect(mockResolveLlmApiKey).toHaveBeenNthCalledWith(1, 'user-a', 'openai');
+      expect(mockResolveLlmApiKey).toHaveBeenNthCalledWith(2, 'user-b', 'openai');
+      expect(mockOpenAiOptions.at(-2)).toEqual({
+        apiKey: 'credential-a',
+        maxRetries: 0,
+        logLevel: 'off',
+      });
+      expect(mockOpenAiOptions.at(-1)).toEqual({
+        apiKey: 'credential-b',
+        maxRetries: 0,
+        logLevel: 'off',
+      });
+      expect(mockOpenAiCreate).toHaveBeenCalledTimes(2);
+    });
+    test('returns 503 with no upstream call when credential storage or KMS fails', async () => {
+      mockResolveLlmApiKey.mockRejectedValueOnce(new Error('KMS failed'));
+      const app = createTestApp();
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
+      const body = (await res.json()) as { error: string };
+
+      expect(res.status).toBe(503);
+      expect(body).toEqual({ error: 'Credential service unavailable' });
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    test('rejects retired client apiKey with a fixed redacted validation error', async () => {
+      const sentinel = 'sk-analysis-retired-sentinel';
+      const app = createTestApp();
+      const { result: res, logged } = await withConsoleCapture(() =>
+        app.request(
+          analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: sentinel } as never),
+        ),
+      );
+      const body = (await res.json()) as { error: string };
+
+      expect(res.status).toBe(400);
+      expect(body.error).toBe('API keys must be configured in Settings');
+      expect(JSON.stringify(body)).not.toContain(sentinel);
+      expect(logged).not.toContain(sentinel);
+      expect(logged).not.toContain('ZodError');
+      expect(mockResolveLlmApiKey).not.toHaveBeenCalled();
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
@@ -872,9 +959,7 @@ describe('My Dictionaries Route', () => {
       mockAuthConfig.userEmail = '';
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
       expect(res.status).toBe(401);
       const body = (await res.json()) as { error: string };
@@ -891,9 +976,7 @@ describe('My Dictionaries Route', () => {
       mockFetch.mockResolvedValueOnce({ ok: true, body: makeSseStream(sseLines) });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
       expect(res.status).toBe(200);
       expect(await sseFrames(res)).toEqual([
@@ -910,9 +993,7 @@ describe('My Dictionaries Route', () => {
       mockFetch.mockResolvedValueOnce({ ok: true, body: makeSseStream(sseLines) });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
       expect(res.status).toBe(200);
       expect(await sseFrames(res)).toEqual([
@@ -941,9 +1022,7 @@ describe('My Dictionaries Route', () => {
       );
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'openai', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'openai' }));
 
       expect(res.status).toBe(200);
       expect(res.headers.get('content-type')).toContain('text/event-stream');
@@ -954,7 +1033,11 @@ describe('My Dictionaries Route', () => {
         { type: 'done' },
       ]);
 
-      expect(mockOpenAiOptions.at(-1)).toEqual({ apiKey: 'user-key', maxRetries: 0 });
+      expect(mockOpenAiOptions.at(-1)).toEqual({
+        apiKey: 'user-key',
+        maxRetries: 0,
+        logLevel: 'off',
+      });
       const [params] = mockOpenAiCreate.mock.calls[0];
       expect(params).toMatchObject({
         model: 'gpt-6.1-sol',
@@ -995,9 +1078,7 @@ describe('My Dictionaries Route', () => {
       );
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'anthropic', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'anthropic' }));
 
       expect(res.status).toBe(200);
       expect(res.headers.get('content-type')).toContain('text/event-stream');
@@ -1037,7 +1118,6 @@ describe('My Dictionaries Route', () => {
         analyzeRequest({
           sentence: '日本語',
           provider: 'google',
-          apiKey: 'user-key',
           thinking: 'high',
         }),
       );
@@ -1058,10 +1138,31 @@ describe('My Dictionaries Route', () => {
       const app = createTestApp();
       for (const thinking of ['ultra', 'max', 4]) {
         const res = await app.request(
-          analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key', thinking }),
+          analyzeRequest({ sentence: '日本語', provider: 'google', thinking }),
         );
         expect(res.status).toBe(400);
       }
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    test('returns 400 without reflecting a rejected thinking secret', async () => {
+      const app = createTestApp();
+      const { result: res, logged } = await withConsoleCapture(() =>
+        app.request(
+          analyzeRequest({
+            sentence: '日本語',
+            provider: 'google',
+            thinking: 'sk-dictionary-thinking-sentinel',
+          }),
+        ),
+      );
+      const body = (await res.json()) as { error: string };
+
+      expect(res.status).toBe(400);
+      expect(body.error).toContain('Unsupported thinking');
+      expect(JSON.stringify(body)).not.toContain('sk-dictionary-thinking-sentinel');
+      expect(logged).not.toContain('sk-dictionary-thinking-sentinel');
+      expect(logged).not.toContain('ZodError');
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
@@ -1071,7 +1172,6 @@ describe('My Dictionaries Route', () => {
         analyzeRequest({
           sentence: '日本語',
           provider: 'openrouter',
-          apiKey: 'user-key',
           model: 'gpt-6.1-sol',
           thinking: 'high',
         }),
@@ -1093,7 +1193,6 @@ describe('My Dictionaries Route', () => {
           analyzeRequest({
             sentence: '日本語',
             provider: 'google',
-            apiKey: 'user-key',
             ...extra,
           }),
         );
@@ -1137,9 +1236,7 @@ describe('My Dictionaries Route', () => {
       mockFetch.mockResolvedValueOnce({ ok: true, body: deferredBody });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
       expect(res.status).toBe(200);
 
       // Read single frames from the undrained response body. Bun passes the
@@ -1193,9 +1290,7 @@ describe('My Dictionaries Route', () => {
       mockFetch.mockResolvedValueOnce({ ok: true, body: canceledStream });
 
       const app = createTestApp();
-      const res = await app.request(
-        analyzeRequest({ sentence: '日本語', provider: 'google', apiKey: 'user-key' }),
-      );
+      const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
 
       expect(res.status).toBe(200);
       expect(await sseFrames(res)).toEqual([

@@ -22,11 +22,10 @@ export interface Env {
 
   // TTS configuration
   TTS_AUDIO_BUCKET_NAME?: string;
-  ELEVENLABS_API_KEY?: string;
 
-  // LLM API Keys (server-side)
-  GOOGLE_API_KEY?: string;
-  OPENROUTER_API_KEY?: string;
+  // Server-side credential storage
+  LLM_CREDENTIALS_TABLE_NAME?: string;
+  CREDENTIALS_KMS_KEY_ARN?: string;
 
   // CORS configuration
   CORS_ALLOWED_ORIGINS?: string;
