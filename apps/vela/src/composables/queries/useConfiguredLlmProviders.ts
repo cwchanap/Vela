@@ -39,7 +39,10 @@ export function useConfiguredLlmProviders() {
     const queryKey = llmKeys.credentials(requestUserId ?? 'signed-out');
     let data: LlmCredentialStatus | undefined;
     if (onlineManager.isOnline()) {
-      void credentialStatusQuery.refetch();
+      // cancelRefetch:false joins an in-flight read (e.g. a Settings
+      // replacement) instead of superseding it; the library dedupes to the
+      // shared fetch promise, and a fresh probe starts only when idle.
+      void credentialStatusQuery.refetch({ cancelRefetch: false });
       data = await settledCredentialMetadata<LlmCredentialStatus>(queryClient, queryKey);
     } else {
       // An offline refetch can only pause, and cancelling the shared read

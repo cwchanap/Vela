@@ -836,6 +836,39 @@ describe('AIChatPage', () => {
       expect(threadFetches().length).toBe(1);
     });
 
+    it('surfaces an error and unlocks when the connection drops before the history save dispatches', async () => {
+      saveFailures.user = true;
+      mockLLMResponse('Reply despite mid-send disconnect');
+      mountComponent();
+      const chatStore = useChatStore();
+      await flushPromises();
+
+      // Drop the connection after the send commits but before the history
+      // save's mutation dispatches: an online-only mutation pauses with the
+      // composer locked and no error.
+      const setTypingOriginal = chatStore.setTyping.bind(chatStore);
+      vi.spyOn(chatStore, 'setTyping').mockImplementation((typing: boolean) => {
+        if (typing) onlineManager.setOnline(false);
+        setTypingOriginal(typing);
+      });
+
+      await sendMessage('mid-send disconnect');
+      await vi.waitFor(() => expect(chatStore.isLoading).toBe(false), { timeout: 3000 });
+      await flushPromises();
+
+      // The save failed fast instead of pausing: the failure surfaced, the
+      // send still completed, and the composer unlocked.
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'warning', message: 'Failed to save chat history' }),
+      );
+      expect(
+        chatStore.messages.some((m) => m.content === 'Reply despite mid-send disconnect'),
+      ).toBe(true);
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      onlineManager.setOnline(true);
+    });
+
     it('should keep the AI reply when the assistant save fails', async () => {
       saveFailures.assistant = true;
       mockLLMResponse('Unsaved reply');
@@ -4013,6 +4046,44 @@ describe('AIChatPage', () => {
       expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
       expect(chatStore.messages.some((m) => m.type === 'user')).toBe(false);
       expect(chatStore.activeModel).toEqual(openaiPair);
+    });
+
+    it('joins a Settings replacement read instead of superseding it', async () => {
+      const statusGate = deferred<{ configuredProviders: string[] }>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce({
+          configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+        })
+        .mockImplementationOnce(() => statusGate.promise);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      // A Settings save's tracked refresh is mid-replacement-read when the
+      // send reaches its pre-generate credential check.
+      const tracked = refreshCredentialMetadata(queryClient, llmKeys.credentials('user-123'));
+      await vi.waitFor(() => {
+        expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(2);
+      });
+
+      const sendPromise = sendMessage('join settings read');
+      await sendPromise;
+      await flushPromises();
+      // The shared read is still gated, so the send's refetch could only
+      // have joined it — never started a third fetch.
+      statusGate.resolve({
+        configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+      });
+      await flushPromises();
+
+      // Joining meant no superseding fetch: the Settings caller received
+      // its snapshot and the send consumed the same verified result.
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(2);
+      await expect(tracked).resolves.toEqual({
+        configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+      });
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      expect(useChatStore().isLoading).toBe(false);
     });
 
     it('sends a configured provider without any client-held key', async () => {

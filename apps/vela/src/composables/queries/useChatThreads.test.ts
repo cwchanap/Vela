@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { flushPromises } from '@vue/test-utils';
 import { ref } from 'vue';
-import { QueryClient } from '@tanstack/vue-query';
+import { QueryClient, onlineManager } from '@tanstack/vue-query';
 import { chatKeys } from '@vela/common';
 import { withQueryClient } from '@/test-utils/withQueryClient';
 import type { ChatThreadModelDTO, ChatThreadSummaryDTO } from '@/services/chatHistoryService';
@@ -100,6 +100,7 @@ describe('useChatThreads', () => {
       cleanup();
       cleanup = undefined;
     }
+    onlineManager.setOnline(true);
   });
 
   describe('useChatThreads query', () => {
@@ -563,6 +564,50 @@ describe('useChatThreads', () => {
       expect(
         queryClient.getQueryData<ChatThreadSummaryDTO[]>(threadsKey(userA))![0]!.lastLlmAt,
       ).toBe(999);
+    });
+
+    it('does not pause the save retry when the connection drops mid-attempt', async () => {
+      signIn(userA);
+      // The first attempt is on the wire when the connection drops; the
+      // production client's single retry must fail fast instead of pausing
+      // until reconnect while the caller waits on the save.
+      let rejectFirst!: (_reason?: unknown) => void;
+      const firstAttempt = new Promise<never>((_res, rej) => {
+        rejectFirst = rej;
+      });
+      mockSaveChatMessage
+        .mockImplementationOnce(() => firstAttempt)
+        .mockRejectedValue(new Error('still offline'));
+      const { useSaveChatMessage } = await import('./useChatThreads');
+      const { result, cleanup: qcCleanup } = withQueryClient(
+        () => useSaveChatMessage(),
+        retryClient(),
+      );
+      cleanup = qcCleanup;
+
+      const pending = result.mutateAsync({
+        threadId: 't-1',
+        userId: 'user-a',
+        message: 'hello',
+        isUser: true,
+      });
+      // Capture the settlement eagerly: the mutation rejects as soon as the
+      // retry fails, before the assertions below run.
+      const outcome = pending.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      await flushPromises();
+      expect(mockSaveChatMessage).toHaveBeenCalledTimes(1);
+
+      onlineManager.setOnline(false);
+      rejectFirst(new Error('connection reset'));
+      await vi.waitFor(() => expect(mockSaveChatMessage).toHaveBeenCalledTimes(2), {
+        timeout: 1000,
+      });
+      const error = await outcome;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe('still offline');
     });
   });
 

@@ -441,6 +441,10 @@ export function useSaveChatMessage() {
   const queryClient = useQueryClient();
 
   return useMutation({
+    // Interactive sends already hold the composer lock on this save, so an
+    // online-only retry that pauses on disconnect would strand it with no
+    // error. Fail fast instead: the caller surfaces the failure and unlocks.
+    networkMode: 'always',
     mutationFn: (variables: {
       threadId: string;
       userId: string;
