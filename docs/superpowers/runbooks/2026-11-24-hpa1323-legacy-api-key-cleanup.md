@@ -14,7 +14,11 @@ The cleanup never copies plaintext into ciphertext storage, rewrites whole rows,
 
 ## Preconditions
 
-- PR #106 has passed fresh review and CI at its final head.
+- The HPA-1323 PR stack has passed review and CI at its final heads. The stack is, bottom to top:
+  1. `hpa-1323/1-foundation` → `main` — additive shared contracts and CDK infrastructure (KMS key, `vela-llm-credentials` table, IAM grants);
+  2. `hpa-1323/2-api-backend` → `hpa-1323/1-foundation` — strict backend, credential routes, revocation fence, cleanup script;
+  3. PR #106 (`docs/hpa-1323-server-byok-credentials`) → `hpa-1323/2-api-backend` — web/mobile clients, E2E, and documentation.
+- The foundation PR has already merged and deployed before the maintenance window. Its infrastructure changes are additive only, so that deploy carries no behavioral risk and pre-provisions the KMS key and credentials table.
 - The DynamoDB Local cleanup fixture passes before merge.
 - The operator knows the intended AWS account, region, Lambda function name, and table names.
 - No other deployment is running or queued.
@@ -89,7 +93,7 @@ Official reference: <https://docs.aws.amazon.com/lambda/latest/dg/configuration-
 
 ## 3. Merge and deploy the strict implementation
 
-Merge PR #106 into `main` while reserved concurrency remains `0`. Allow the existing serialized deployment workflow to deploy the full stack.
+Merge `hpa-1323/2-api-backend` into `main` while reserved concurrency remains `0`. (Merging the foundation PR retargets it automatically if branches are deleted in order; verify the base is `main` before merging.) Allow the existing serialized deployment workflow to deploy the full stack.
 
 During deployment:
 
@@ -97,6 +101,8 @@ During deployment:
 - do not dispatch an older SHA;
 - do not start a second deployment;
 - if deployment fails or is cancelled, keep concurrency at `0` and fix forward.
+
+The strict backend rejects the retired plaintext request fields, so the still-deployed old web client cannot use chat or TTS generation until the client PR deploys. That outage is expected and is why the client merge in section 5a happens inside this same window.
 
 After deployment, verify:
 
@@ -150,6 +156,12 @@ bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
 The final dry-run must report zero active legacy fields. Because the script is idempotent, interruption is handled by rerunning dry-run and then apply only if counts remain.
 
 Historical backups and caches are not purged by this operation. Rotate previously stored provider keys.
+
+## 5a. Merge and deploy the client PR
+
+Merge PR #106 (the top of the stack: web/mobile clients and documentation) into `main` while reserved concurrency remains `0`. Wait for the deployment workflow to finish. The new web client is required for the key re-entry and smoke steps below, because the strict backend rejects the old client's plaintext credential fields.
+
+Keep concurrency at `0` through this deployment; restore it only in the next section.
 
 ## 6. Restore service
 
