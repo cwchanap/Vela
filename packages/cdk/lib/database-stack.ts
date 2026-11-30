@@ -1,5 +1,6 @@
-import { Stack, StackProps, RemovalPolicy, CfnResource } from 'aws-cdk-lib';
+import { Stack, StackProps, RemovalPolicy, CfnResource, CfnOutput } from 'aws-cdk-lib';
 import { Table, AttributeType, BillingMode } from 'aws-cdk-lib/aws-dynamodb';
+import { Key, KeySpec, KeyUsage } from 'aws-cdk-lib/aws-kms';
 import { Construct } from 'constructs';
 
 declare const process: any;
@@ -17,6 +18,8 @@ export class DatabaseStack extends Stack {
   public readonly savedSentencesTable: Table;
   public readonly ttsSettingsTable: Table;
   public readonly userVocabularyProgressTable: Table;
+  public readonly llmCredentialsTable: Table;
+  public readonly credentialsKmsKey: Key;
 
   public readonly dbClusterArn: string;
   public readonly dbClusterEndpoint: string;
@@ -161,6 +164,39 @@ export class DatabaseStack extends Stack {
       },
     });
 
+    const llmCredentialsTable = new Table(this, 'VelaLlmCredentialsTable', {
+      tableName: 'vela-llm-credentials',
+      partitionKey: {
+        name: 'user_id',
+        type: AttributeType.STRING,
+      },
+      sortKey: {
+        name: 'provider',
+        type: AttributeType.STRING,
+      },
+      billingMode: BillingMode.PAY_PER_REQUEST,
+      removalPolicy: RemovalPolicy.DESTROY,
+      pointInTimeRecoverySpecification: {
+        pointInTimeRecoveryEnabled: true,
+      },
+    });
+
+    const credentialsKmsKey = new Key(this, 'VelaCredentialsKmsKey', {
+      keySpec: KeySpec.SYMMETRIC_DEFAULT,
+      keyUsage: KeyUsage.ENCRYPT_DECRYPT,
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+
+    new CfnOutput(this, 'CredentialsKmsKeyArn', {
+      value: credentialsKmsKey.keyArn,
+      description: 'KMS key ARN for encrypted user credentials',
+    });
+
+    new CfnOutput(this, 'DynamoDBLlmCredentialsTableName', {
+      value: llmCredentialsTable.tableName,
+      description: 'DynamoDB LLM Credentials Table Name',
+    });
+
     // SRS (Spaced Repetition System) User Vocabulary Progress table
     // Tracks individual word mastery using SM-2 algorithm
     const userVocabularyProgressTable = new Table(this, 'VelaUserVocabularyProgressTable', {
@@ -221,6 +257,8 @@ export class DatabaseStack extends Stack {
     this.savedSentencesTable = savedSentencesTable;
     this.ttsSettingsTable = ttsSettingsTable;
     this.userVocabularyProgressTable = userVocabularyProgressTable;
+    this.llmCredentialsTable = llmCredentialsTable;
+    this.credentialsKmsKey = credentialsKmsKey;
 
     this.dbClusterArn = dbClusterArn;
     this.dbClusterEndpoint = dbClusterEndpoint;

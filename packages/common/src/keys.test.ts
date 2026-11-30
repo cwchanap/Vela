@@ -6,9 +6,11 @@ import {
   progressKeys,
   savedSentencesKeys,
   dictionaryKeys,
+  llmKeys,
   srsKeys,
   ttsKeys,
 } from './keys';
+import { llmKeys as barrelLlmKeys } from './index';
 
 describe('authKeys', () => {
   it('has correct base key', () => {
@@ -127,6 +129,24 @@ describe('srsKeys', () => {
 
   it('allProgress returns correct tuple', () => {
     expect(srsKeys.allProgress()).toEqual(['srs', 'all']);
+  });
+});
+
+describe('llmKeys', () => {
+  it('has correct base key', () => {
+    expect(llmKeys.all).toEqual(['llm']);
+  });
+
+  it('credentials returns correct tuple with userId', () => {
+    expect(llmKeys.credentials('user-1')).toEqual(['llm', 'credentials', 'user-1']);
+  });
+
+  it('credentials produces distinct keys for distinct users', () => {
+    expect(llmKeys.credentials('user-1')).not.toEqual(llmKeys.credentials('user-2'));
+  });
+
+  it('is exported through the shared barrel', () => {
+    expect(barrelLlmKeys).toBe(llmKeys);
   });
 });
 

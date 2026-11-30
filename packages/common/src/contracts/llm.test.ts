@@ -2,12 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   LLM_PROVIDER_REGISTRY,
   LLM_PROVIDERS,
+  type LlmCredentialMutationResult,
+  type LlmCredentialStatus,
   type LlmEvent,
   type LlmMessage,
   type LlmProvider,
   type LlmResponse,
   type LlmUsage,
 } from './llm';
+import type {
+  LlmCredentialMutationResult as BarrelLlmCredentialMutationResult,
+  LlmCredentialStatus as BarrelLlmCredentialStatus,
+} from '../index';
 
 describe('LLM_PROVIDERS', () => {
   it('is the closed provider tuple', () => {
@@ -120,6 +126,26 @@ describe('LLM_PROVIDER_REGISTRY', () => {
       expect(openrouter.defaultModel).toBe('openai/gpt-oss-20b:free');
       expect(openrouter.cacheTtlSeconds).toBeNull();
     });
+  });
+});
+
+describe('LLM credential contracts', () => {
+  it('shapes credential status and mutation results without exposing keys', () => {
+    const status: LlmCredentialStatus = {
+      configuredProviders: ['google', 'openai'],
+      revocationGenerations: { google: null, openai: 4, anthropic: 0, openrouter: null },
+    };
+    const replacement: LlmCredentialMutationResult = { provider: 'google', configured: true };
+    const removal: LlmCredentialMutationResult = { provider: 'openai', configured: false };
+    const barrelStatus: BarrelLlmCredentialStatus = status;
+    const barrelReplacement: BarrelLlmCredentialMutationResult = replacement;
+
+    expect(barrelStatus.configuredProviders).toEqual(['google', 'openai']);
+    expect(barrelStatus.revocationGenerations.openai).toBe(4);
+    expect(barrelReplacement).toEqual({ provider: 'google', configured: true });
+    expect(removal).toEqual({ provider: 'openai', configured: false });
+    expect(status).not.toHaveProperty('apiKey');
+    expect(replacement).not.toHaveProperty('apiKey');
   });
 });
 

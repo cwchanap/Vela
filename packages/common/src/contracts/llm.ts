@@ -30,15 +30,42 @@ export const LLM_PROVIDERS = ['google', 'openai', 'anthropic', 'openrouter'] as 
 
 export type LlmProvider = (typeof LLM_PROVIDERS)[number];
 
+export type RevocationGeneration = number | null;
+
+export function isRevocationGeneration(value: unknown): value is RevocationGeneration {
+  return value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
+}
+
+/** Parse losslessly: JSON number tokens may already have rounded during decoding. */
+export function parseExpectedGeneration(value: unknown): RevocationGeneration | undefined {
+  if (value === null) return null;
+  if (typeof value !== 'string' || !/^(0|[1-9][0-9]*)$/.test(value)) return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && String(parsed) === value ? parsed : undefined;
+}
+
 export interface LlmModelPair {
   provider: LlmProvider;
   model: string;
 }
 
 export interface LlmPreferences {
+  /** @deprecated transitional in this stack slice: retired plaintext key storage. Removed in the client slice; strict server code never reads or writes it. */
   keys: Partial<Record<LlmProvider, string>>;
   thinking: Record<string, LlmEffort>;
   defaultModel: LlmModelPair;
+}
+
+/** Metadata-only LLM credential status; never contains a saved key. */
+export interface LlmCredentialStatus {
+  configuredProviders: LlmProvider[];
+  revocationGenerations: Record<LlmProvider, RevocationGeneration>;
+}
+
+/** Result of a credential replacement or removal for one provider. */
+export interface LlmCredentialMutationResult {
+  provider: LlmProvider;
+  configured: boolean;
 }
 
 export type LlmMessage = { role: 'system' | 'user' | 'assistant'; content: string };
