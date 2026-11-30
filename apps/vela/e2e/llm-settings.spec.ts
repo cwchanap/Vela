@@ -2094,6 +2094,28 @@ test.describe('Settings - Theme and TTS regression', () => {
     expect(staleBadModel.status).toBe(400);
     expect(staleBadModel.body).toMatchObject({ code: 'tts_invalid_provider_configuration' });
 
+    // The key-size guard mirrors encryptApiKey: it runs after generation
+    // parsing but before the fence, so an oversized key is a 400 even with a
+    // stale generation. '€' is 3 UTF-8 bytes, so 1,366 chars exceed the
+    // 4,096-byte cap while staying far under it in length.
+    const oversized = await post({
+      provider: 'elevenlabs',
+      apiKey: '€'.repeat(1366),
+      expectedGeneration: null,
+    });
+    expect(oversized.status).toBe(400);
+    expect(oversized.body).toMatchObject({ code: 'tts_invalid_provider_configuration' });
+
+    // A well-formed key with the same stale generation still reaches the
+    // fence and conflicts — the size guard must not shadow it.
+    const staleKey = await post({
+      provider: 'elevenlabs',
+      apiKey: 'sk-small',
+      expectedGeneration: null,
+    });
+    expect(staleKey.status).toBe(409);
+    expect(staleKey.body).toMatchObject({ code: 'tts_settings_conflict' });
+
     expect(apiMock.ttsSettingsFor(SYNTHETIC_USER_A)).toEqual({
       provider: 'elevenlabs',
       voiceId: 'ErXwobaYiN019PkySvjV',

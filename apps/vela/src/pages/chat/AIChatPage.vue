@@ -127,7 +127,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue';
 import { useQuasar } from 'quasar';
-import { useQueryClient } from '@tanstack/vue-query';
+import { onlineManager, useQueryClient } from '@tanstack/vue-query';
 import {
   chatKeys,
   LLM_PROVIDERS,
@@ -706,6 +706,16 @@ const onSend = async (draft: string) => {
     // throw or supersession — must release it from the finally below.
     if (!(await ensureSendable(activePair, activeSelection))) return;
     if (isStale()) return;
+    // Generation needs the network and the history save would pause until
+    // reconnect: decline before committing the turn, matching the
+    // credential-miss path above.
+    if (!onlineManager.isOnline()) {
+      $q.notify({
+        type: 'warning',
+        message: 'You are offline. Reconnect to send a message.',
+      });
+      return;
+    }
     chat.addMessage({ type: 'user', content });
     if (input.value === submittedInput) input.value = '';
     chat.setTyping(true);
@@ -835,6 +845,10 @@ const onSend = async (draft: string) => {
     if (!isStale()) {
       chat.setTyping(false);
       chat.setLoading(false);
+      // A declined send committed no turn: retry the untouched-seed check
+      // here so hydration deferred by the in-flight lock is not lost until
+      // remount. A committed turn already vetoes the reseed on its own.
+      reseedUntouchedSeed();
       await scrollToBottom();
     }
   }

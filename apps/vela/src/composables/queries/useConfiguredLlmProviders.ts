@@ -3,7 +3,7 @@ import { onlineManager, useQueryClient } from '@tanstack/vue-query';
 import { llmKeys, type LlmCredentialStatus, type LlmProvider } from '@vela/common';
 import { useAuthStore } from '@/stores/auth';
 import { confirmedConfiguredProviders } from '@/utils/llmModelOptions';
-import { settledCredentialMetadata } from '@/utils/credentialOperations';
+import { cachedCredentialMetadata, settledCredentialMetadata } from '@/utils/credentialOperations';
 import { useLlmCredentialStatusQuery } from './useLlmCredentialStatusQuery';
 
 /**
@@ -37,14 +37,16 @@ export function useConfiguredLlmProviders() {
   const refreshConfiguredProviders = async (): Promise<LlmProvider[] | undefined> => {
     const requestUserId = authStore.user?.id ?? authStore.session?.user?.id ?? null;
     const queryKey = llmKeys.credentials(requestUserId ?? 'signed-out');
+    let data: LlmCredentialStatus | undefined;
     if (onlineManager.isOnline()) {
       void credentialStatusQuery.refetch();
+      data = await settledCredentialMetadata<LlmCredentialStatus>(queryClient, queryKey);
     } else {
-      // An offline fetch pauses indefinitely; release any stuck read and
-      // judge the snapshot that is actually cached instead of hanging.
-      await queryClient.cancelQueries({ queryKey, exact: true });
+      // An offline refetch can only pause, and cancelling the shared read
+      // would kill other consumers' in-flight work: judge the last confirmed
+      // snapshot directly — a paused fetch cannot produce fresher data.
+      data = cachedCredentialMetadata<LlmCredentialStatus>(queryClient, queryKey);
     }
-    const data = await settledCredentialMetadata<LlmCredentialStatus>(queryClient, queryKey);
     if (data === undefined) return undefined;
     return confirmedConfiguredProviders(data, {
       isAuthenticated: authStore.isAuthenticated || !!authStore.session?.user?.id,
