@@ -221,14 +221,30 @@ const credentialMetadataPending = (client: QueryClient, queryKey: QueryKey): boo
 /**
  * A snapshot is consumable only while it is a successful, non-invalidated
  * result with no fetch in flight; anything else may still be superseded, so
- * undefined means inconclusive rather than confirmed data.
+ * undefined means inconclusive rather than confirmed data. Offline callers
+ * may also accept a paused fetch: it cannot produce fresher data until
+ * reconnect, so the last confirmed result is still the best available.
  */
-const credentialMetadataSnapshot = <T>(client: QueryClient, queryKey: QueryKey): T | undefined => {
+const credentialMetadataSnapshot = <T>(
+  client: QueryClient,
+  queryKey: QueryKey,
+  allowPausedFetch = false,
+): T | undefined => {
   const state = client.getQueryState<T>(queryKey);
-  return state?.status === 'success' && !state.isInvalidated && state.fetchStatus === 'idle'
-    ? state.data
-    : undefined;
+  if (state?.status !== 'success' || state.isInvalidated) return undefined;
+  if (state.fetchStatus === 'idle') return state.data;
+  return allowPausedFetch && state.fetchStatus === 'paused' ? state.data : undefined;
 };
+
+/**
+ * The last confirmed snapshot without draining pending work. Use instead of
+ * a refetch that could only pause while offline; never waits and never
+ * cancels shared fetches.
+ */
+export const cachedCredentialMetadata = <T>(
+  client: QueryClient,
+  queryKey: QueryKey,
+): T | undefined => credentialMetadataSnapshot<T>(client, queryKey, true);
 
 /**
  * Wait until every tracked refresh and in-flight fetch for the query has
@@ -269,8 +285,10 @@ export async function settleCredentialMetadata(
  * consumable yields undefined: inconclusive, never a confirmed miss.
  *
  * Bounded by `timeoutMs`: a fetch that cannot settle (an offline pause or a
- * wedged request) is cancelled so every waiter on the query is released, and
- * the result is inconclusive rather than stale.
+ * wedged request) leaves this caller inconclusive rather than stale. The
+ * shared fetch is never cancelled — it belongs to every consumer, and a
+ * revert would resurrect pre-fetch data as a clean snapshot for the next
+ * waiter.
  */
 export async function settledCredentialMetadata<T>(
   client: QueryClient,
@@ -302,8 +320,9 @@ export async function settledCredentialMetadata<T>(
   ]);
   clearTimeout(timer);
   if (result.kind === 'data') return result.data;
+  // Per-waiter bound only: stop waiting and report inconclusive. The in-
+  // flight fetch stays owned by the query for its other consumers.
   stopped = true;
-  await client.cancelQueries({ queryKey, exact: true });
   return undefined;
 }
 

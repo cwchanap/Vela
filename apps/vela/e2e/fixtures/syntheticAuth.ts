@@ -28,6 +28,8 @@ import {
 const AUTH_KEY_PREFIX = 'CognitoIdentityServiceProvider';
 const SESSION_BOOTSTRAP_KEY = 'e2e.syntheticSessionEntries';
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+// Mirrors MAX_API_KEY_BYTES in vela-api/src/credentials.ts.
+const MAX_API_KEY_BYTES = 4096;
 
 const base64url = (value: unknown): string =>
   Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -950,6 +952,15 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
         { error: 'Invalid credential generation', code: 'tts_invalid_provider_configuration' },
         400,
       );
+    }
+    // Mirror encryptApiKey's size guard on the key-bearing path: it runs
+    // after generation parsing and before the conditional write's fence, so
+    // an oversized key is a 400 even against a stale generation.
+    if (
+      providedKey &&
+      Buffer.byteLength((body.apiKey as string).trim(), 'utf8') > MAX_API_KEY_BYTES
+    ) {
+      return invalidConfiguration('Invalid TTS API key');
     }
     const existing = state.ttsRows.get(authUser.userId);
     // Mirror the route's ordering: the revocation fence is checked before

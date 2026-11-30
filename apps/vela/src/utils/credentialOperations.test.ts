@@ -63,7 +63,7 @@ describe('settledCredentialMetadata', () => {
     }
   });
 
-  it('cancels a wedged fetch at the timeout and reports inconclusive', async () => {
+  it('stops waiting at the timeout without cancelling the shared fetch', async () => {
     const client = createClient();
     const key = ['credentials', 'user-1'];
     const gate = deferred<string>();
@@ -72,11 +72,14 @@ describe('settledCredentialMetadata', () => {
     await expect(
       settledCredentialMetadata<string>(client, key, { timeoutMs: 50 }),
     ).resolves.toBeUndefined();
-    expect(client.getQueryState(key)?.fetchStatus).toBe('idle');
+    // The fetch stays owned by the query for its other consumers.
+    expect(client.getQueryState(key)?.fetchStatus).toBe('fetching');
+    gate.resolve('late');
+    await expect(pending).resolves.toBe('late');
     client.clear();
   });
 
-  it('does not hang on an offline-paused fetch', async () => {
+  it('does not hang on an offline-paused fetch and leaves it for reconnect', async () => {
     onlineManager.setOnline(false);
     const client = createClient();
     const key = ['credentials', 'user-1'];
@@ -87,8 +90,62 @@ describe('settledCredentialMetadata', () => {
     await expect(
       settledCredentialMetadata<string>(client, key, { timeoutMs: 50 }),
     ).resolves.toBeUndefined();
-    expect(client.getQueryState(key)?.fetchStatus).toBe('idle');
+    // Still paused rather than cancelled back to idle.
+    expect(client.getQueryState(key)?.fetchStatus).toBe('paused');
     client.clear();
+  });
+
+  it('does not cancel a tracked replacement read when a waiter times out', async () => {
+    const client = createClient();
+    const key = ['credentials', 'user-1'];
+    const gates = [deferred<string>(), deferred<string>()];
+    let call = 0;
+    const queryFn = vi.fn(() => gates[call++]!.promise);
+    // An active observer makes invalidateQueries refetch, like the page query.
+    const observer = new QueryObserver(client, { queryKey: key, queryFn });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      // The waiter drains the subscribe-triggered read; a Settings-style
+      // tracked refresh supersedes it with a replacement fetch.
+      const waiter = settledCredentialMetadata<string>(client, key, { timeoutMs: 50 });
+      const tracked = refreshCredentialMetadata<string>(client, key);
+      await expect(waiter).resolves.toBeUndefined();
+      // Only this waiter's own wait ended: the shared replacement fetch must
+      // still deliver its result to the tracked refresh.
+      gates[1]!.resolve('fresh');
+      await expect(tracked).resolves.toBe('fresh');
+      gates[0]!.resolve('stale');
+    } finally {
+      unsubscribe();
+      client.clear();
+    }
+  });
+
+  it('never accepts cancellation-reverted data as a settled snapshot', async () => {
+    const client = createClient();
+    const key = ['credentials', 'user-1'];
+    client.setQueryData(key, 'v1');
+    const gate = deferred<string>();
+    const observer = new QueryObserver(client, {
+      queryKey: key,
+      queryFn: () => gate.promise,
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      // A plain refetch keeps the last confirmed data underneath: cancelling
+      // it with revert would resurrect 'v1' as a clean snapshot for the next
+      // waiter. The first waiter must only stop waiting, not cancel.
+      void observer.refetch();
+      const first = settledCredentialMetadata<string>(client, key, { timeoutMs: 50 });
+      await expect(first).resolves.toBeUndefined();
+      const second = settledCredentialMetadata<string>(client, key, { timeoutMs: 1_000 });
+      gate.resolve('v2');
+      await expect(second).resolves.toBe('v2');
+    } finally {
+      unsubscribe();
+      client.clear();
+    }
   });
 });
 

@@ -3848,8 +3848,38 @@ describe('AIChatPage', () => {
           message: expect.stringContaining('No API key saved for Google'),
         }),
       );
+      // The cached miss declined before committing: no turn, no save.
+      expect(chatStore.messages.some((m) => m.type === 'user')).toBe(false);
+      expect(saveBodies.some((body) => body.is_user === true)).toBe(false);
       // Offline: no refetch is attempted — the cached miss is judged directly.
       expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(1);
+    });
+
+    it('declines an offline send before committing the turn on a cached credential hit', async () => {
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+      onlineManager.setOnline(false);
+
+      await sendMessage('offline cached hit');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(chatStore.isLoading).toBe(false);
+      // Generation cannot succeed offline and the history mutation would
+      // pause until reconnect: the turn must never be committed.
+      expect(chatStore.messages.some((m) => m.type === 'user')).toBe(false);
+      expect(saveBodies.some((body) => body.is_user === true)).toBe(false);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('offline'),
+        }),
+      );
+      // The draft survives for reconnect.
+      const input = wrapper!.find('[data-testid="llm-chat-input"]');
+      expect((input.element as HTMLInputElement).value).toBe('offline cached hit');
     });
 
     it('keeps the send-committed model when profile hydration lands during the credential check', async () => {
@@ -3943,6 +3973,46 @@ describe('AIChatPage', () => {
         }),
       );
       expect(useChatStore().isLoading).toBe(false);
+    });
+
+    it('reseeds the untouched default after a declined send releases the lock', async () => {
+      const authStore = useAuthStore();
+      authStore.user = null;
+      await flushPromises();
+      // A cached miss routes the send's credential check through a gated
+      // refetch, so hydration can land while the send holds the loading lock.
+      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce({ configuredProviders: [] })
+        .mockImplementationOnce(() => statusGate.promise);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+      const chatStore = useChatStore();
+      expect(chatStore.activeModel).toEqual({
+        provider: 'google',
+        model: 'gemini-3.8-flash',
+      });
+
+      const sendPromise = sendMessage('declined send');
+      await vi.waitFor(() => {
+        expect(
+          vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+
+      // Hydration lands mid-preflight: the watcher skips the reseed while
+      // the send holds isLoading, so the decline path must retry it when the
+      // lock is released instead of leaving the stale seed until remount.
+      authStore.user = hydratedUser();
+      await flushPromises();
+      statusGate.resolve({ configuredProviders: [] });
+      await sendPromise;
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(chatStore.messages.some((m) => m.type === 'user')).toBe(false);
+      expect(chatStore.activeModel).toEqual(openaiPair);
     });
 
     it('sends a configured provider without any client-held key', async () => {
