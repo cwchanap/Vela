@@ -47,16 +47,17 @@ If those assumptions change, stop and redesign the cutover before release.
 
 ## Maintenance cutover
 
-Follow the [cleanup and cutover runbook](runbooks/2026-11-24-hpa1323-legacy-api-key-cleanup.md):
+The work ships as a three-PR stack, bottom to top: `hpa-1323/1-foundation` (additive contracts + CDK infrastructure), `hpa-1323/2-api-backend` (strict backend + cleanup script), and PR #106 (clients + documentation). Merge the foundation PR ahead of the window — it is additive-only — then follow the [cleanup and cutover runbook](runbooks/2026-11-24-hpa1323-legacy-api-key-cleanup.md):
 
 1. record the current Lambda concurrency setting;
 2. set reserved concurrency for `vela-api` to `0` and verify it;
 3. stop known clients and wait 120 seconds;
-4. merge/deploy the strict implementation while concurrency remains `0`;
+4. merge/deploy the strict backend (`hpa-1323/2-api-backend`) while concurrency remains `0`;
 5. verify the strict deployment and new KMS/table configuration;
 6. run cleanup dry-run → apply → dry-run;
-7. rotate old provider keys, restore concurrency, and re-enter the new keys;
-8. perform the deployed MCP smoke and visual check.
+7. merge/deploy the client PR (#106) while concurrency remains `0`;
+8. rotate old provider keys, restore concurrency, and re-enter the new keys;
+9. perform the deployed MCP smoke and visual check.
 
 The 120-second drain is an owner-accepted operational margin, not formal distributed-settlement proof.
 
