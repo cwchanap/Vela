@@ -64,6 +64,9 @@ The 120-second drain is an owner-accepted operational margin, not formal distrib
 
 Do not roll back to a backend that reads or writes plaintext credentials. If deployment or cleanup fails, keep Lambda concurrency at `0`, retain KMS/ciphertext/tombstones, and fix forward. Restore service only after the strict backend is healthy and the cleanup state is understood.
 
-## Separate follow-up
+## Separate follow-ups
 
-Any Lambda runtime upgrade prompted by Node.js 20 lifecycle warnings is unrelated to HPA-1323 and should be handled separately. It does not block this BYOK implementation unless AWS prevents the planned deployment.
+Tracked outside this ticket:
+
+- [HPA-1381](https://linear.app/cwchanap/issue/HPA-1381) — upgrade the API Lambda off the deprecated Node.js 20 runtime (creation disabled 2027-02-01, updates disabled 2027-03-03), including the `S3Origin` CDK deprecation. Does not block this BYOK implementation unless AWS prevents the planned deployment.
+- [HPA-1383](https://linear.app/cwchanap/issue/HPA-1383) — chat thread rename/delete mutations can hang silently when offline or hidden. Pre-existing on `main`; HPA-1323 fixed only the history-save path.
