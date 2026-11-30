@@ -159,7 +159,7 @@ export type GeneratePronunciationRequest = {
  * The provider/voice/model the backend actually used to produce (or look up)
  * the audio for a generate request. The backend re-reads TTS settings during
  * `POST /tts/generate`, so these can differ from the settings a client read
- * via `GET /tts/settings/selection` if settings changed between the two requests.
+ * via `GET /tts/settings` if settings changed between the two requests.
  * Clients use this to avoid caching audio under a stale settings identity.
  */
 export type TtsEffectiveSettings = TtsSelection;
@@ -176,7 +176,7 @@ export type TtsAudioUrlResponse = {
    * The provider/voice/model the backend used to derive the S3 cache key for
    * the looked-up audio. The backend re-reads TTS settings during
    * `GET /tts/audio/:vocabularyId`, so these can differ from the settings a
-   * client read via `GET /tts/settings/selection` if settings changed between the two
+   * client read via `GET /tts/settings` if settings changed between the two
    * requests. Clients use this to avoid caching audio under a stale settings
    * identity. Optional for backward compatibility with older deployments.
    */
@@ -184,7 +184,7 @@ export type TtsAudioUrlResponse = {
 };
 
 /**
- * Compare the GET /tts/settings/selection snapshot (used to derive the client cache key)
+ * Compare the GET /tts/settings snapshot (used to derive the client cache key)
  * against the effective settings the backend reports it actually used for the
  * generation or audio lookup. The backend re-reads settings during
  * `POST /tts/generate` and `GET /tts/audio/:vocabularyId`, so a concurrent
