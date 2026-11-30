@@ -142,8 +142,12 @@ export function resolveTtsSelection(
   };
 }
 
-export type TtsSettings = TtsSelection & {
+export type TtsSelectionMetadata = TtsSelection & {
   hasApiKey: boolean;
+};
+
+export type TtsSettings = TtsSelectionMetadata & {
+  revocationGeneration?: number | null;
 };
 
 export type GeneratePronunciationRequest = {
@@ -155,7 +159,7 @@ export type GeneratePronunciationRequest = {
  * The provider/voice/model the backend actually used to produce (or look up)
  * the audio for a generate request. The backend re-reads TTS settings during
  * `POST /tts/generate`, so these can differ from the settings a client read
- * via `GET /tts/settings` if settings changed between the two requests.
+ * via `GET /tts/settings/selection` if settings changed between the two requests.
  * Clients use this to avoid caching audio under a stale settings identity.
  */
 export type TtsEffectiveSettings = TtsSelection;
@@ -172,7 +176,7 @@ export type TtsAudioUrlResponse = {
    * The provider/voice/model the backend used to derive the S3 cache key for
    * the looked-up audio. The backend re-reads TTS settings during
    * `GET /tts/audio/:vocabularyId`, so these can differ from the settings a
-   * client read via `GET /tts/settings` if settings changed between the two
+   * client read via `GET /tts/settings/selection` if settings changed between the two
    * requests. Clients use this to avoid caching audio under a stale settings
    * identity. Optional for backward compatibility with older deployments.
    */
@@ -180,7 +184,7 @@ export type TtsAudioUrlResponse = {
 };
 
 /**
- * Compare the GET /tts/settings snapshot (used to derive the client cache key)
+ * Compare the GET /tts/settings/selection snapshot (used to derive the client cache key)
  * against the effective settings the backend reports it actually used for the
  * generation or audio lookup. The backend re-reads settings during
  * `POST /tts/generate` and `GET /tts/audio/:vocabularyId`, so a concurrent
@@ -193,7 +197,7 @@ export type TtsAudioUrlResponse = {
  * confirm. Playback still succeeds; only the memory cache is skipped.
  */
 export function effectiveSettingsMatch(
-  snapshot: TtsSettings,
+  snapshot: TtsSelection,
   effective: TtsEffectiveSettings | undefined,
 ): boolean {
   if (!effective) return false;
@@ -208,6 +212,7 @@ const TTS_API_ERROR_CODES = [
   'tts_not_configured',
   'tts_invalid_provider_configuration',
   'tts_settings_conflict',
+  'tts_credential_service_unavailable',
   'tts_audio_service_unavailable',
   'tts_generation_timeout',
   'tts_generation_failed',
@@ -280,7 +285,18 @@ export function parseTtsSettings(value: unknown): TtsSettings {
     voiceId: requireString(root.voiceId, 'settings:voiceId'),
     model: requireString(root.model, 'settings:model'),
     hasApiKey: requireBoolean(root.hasApiKey, 'settings:hasApiKey'),
+    ...(root.revocationGeneration === null ||
+    (typeof root.revocationGeneration === 'number' &&
+      Number.isSafeInteger(root.revocationGeneration) &&
+      root.revocationGeneration >= 0)
+      ? { revocationGeneration: root.revocationGeneration }
+      : {}),
   };
+}
+
+export function parseTtsSelectionMetadata(value: unknown): TtsSelectionMetadata {
+  const { provider, voiceId, model, hasApiKey } = parseTtsSettings(value);
+  return { provider, voiceId, model, hasApiKey };
 }
 
 export function parseGeneratePronunciationRequest(value: unknown): GeneratePronunciationRequest {

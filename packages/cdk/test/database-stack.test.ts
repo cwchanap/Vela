@@ -158,6 +158,69 @@ describe('DatabaseStack', () => {
     });
   });
 
+  test('creates the on-demand LLM credentials table with user/provider composite key', () => {
+    const { template } = synthesizeTemplate();
+
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'vela-llm-credentials',
+      BillingMode: 'PAY_PER_REQUEST',
+      KeySchema: [
+        { AttributeName: 'user_id', KeyType: 'HASH' },
+        { AttributeName: 'provider', KeyType: 'RANGE' },
+      ],
+      AttributeDefinitions: [
+        { AttributeName: 'user_id', AttributeType: 'S' },
+        { AttributeName: 'provider', AttributeType: 'S' },
+      ],
+    });
+  });
+
+  test('LLM credentials table follows existing backup and removal conventions', () => {
+    const { template } = synthesizeTemplate();
+
+    const tables = template.findResources('AWS::DynamoDB::Table');
+    const table = Object.values(tables).find(
+      (resource) => resource.Properties?.TableName === 'vela-llm-credentials',
+    );
+
+    expect(table).toBeDefined();
+    expect(table?.Properties.PointInTimeRecoverySpecification).toEqual({
+      PointInTimeRecoveryEnabled: true,
+    });
+    expect(table?.DeletionPolicy).toBe('Delete');
+    expect(table?.UpdateReplacePolicy).toBe('Delete');
+  });
+
+  test('creates exactly one retained symmetric credentials KMS key', () => {
+    const { template } = synthesizeTemplate();
+
+    const keys = template.findResources('AWS::KMS::Key');
+    const entries = Object.entries(keys);
+
+    expect(entries).toHaveLength(1);
+    const [logicalId, key] = entries[0]!;
+    expect(logicalId).toMatch(/^VelaCredentialsKmsKey/);
+    expect(key.DeletionPolicy).toBe('Retain');
+    expect(key.UpdateReplacePolicy).toBe('Retain');
+    expect(key.Properties.KeySpec ?? 'SYMMETRIC_DEFAULT').toBe('SYMMETRIC_DEFAULT');
+    expect(key.Properties.KeyUsage ?? 'ENCRYPT_DECRYPT').toBe('ENCRYPT_DECRYPT');
+  });
+
+  test('exposes explicit non-secret credential resource outputs', () => {
+    const { template } = synthesizeTemplate();
+
+    template.hasOutput('CredentialsKmsKeyArn', {
+      Value: {
+        'Fn::GetAtt': [Match.stringLikeRegexp('^VelaCredentialsKmsKey'), 'Arn'],
+      },
+    });
+    template.hasOutput('DynamoDBLlmCredentialsTableName', {
+      Value: {
+        Ref: Match.stringLikeRegexp('^VelaLlmCredentialsTable'),
+      },
+    });
+  });
+
   test('creates user vocabulary progress table with composite key', () => {
     const { template } = synthesizeTemplate();
 
@@ -203,10 +266,10 @@ describe('DatabaseStack', () => {
     });
   });
 
-  test('creates exactly 10 DynamoDB tables', () => {
+  test('creates exactly 11 DynamoDB tables', () => {
     const { template } = synthesizeTemplate();
 
-    template.resourceCountIs('AWS::DynamoDB::Table', 10);
+    template.resourceCountIs('AWS::DynamoDB::Table', 11);
   });
 
   test('all tables use PAY_PER_REQUEST billing', () => {
@@ -258,6 +321,8 @@ describe('DatabaseStack', () => {
     expect(stack.savedSentencesTable).toBeDefined();
     expect(stack.ttsSettingsTable).toBeDefined();
     expect(stack.userVocabularyProgressTable).toBeDefined();
+    expect(stack.llmCredentialsTable).toBeDefined();
+    expect(stack.credentialsKmsKey).toBeDefined();
     expect(stack.dbClusterArn).toBeDefined();
     expect(stack.dbClusterEndpoint).toBeDefined();
   });
