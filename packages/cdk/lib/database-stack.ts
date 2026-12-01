@@ -184,6 +184,7 @@ export class DatabaseStack extends Stack {
     const credentialsKmsKey = new Key(this, 'VelaCredentialsKmsKey', {
       keySpec: KeySpec.SYMMETRIC_DEFAULT,
       keyUsage: KeyUsage.ENCRYPT_DECRYPT,
+      enableKeyRotation: true,
       removalPolicy: RemovalPolicy.RETAIN,
     });
 

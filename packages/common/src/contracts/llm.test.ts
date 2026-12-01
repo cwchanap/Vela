@@ -3,6 +3,8 @@ import {
   LLM_PROVIDER_REGISTRY,
   LLM_PROVIDERS,
   parseExpectedGeneration,
+  parseLlmCredentialMutationResult,
+  parseLlmCredentialStatus,
   type LlmCredentialMutationResult,
   type LlmCredentialStatus,
   type LlmEvent,
@@ -11,9 +13,12 @@ import {
   type LlmResponse,
   type LlmUsage,
 } from './llm';
-import type {
-  LlmCredentialMutationResult as BarrelLlmCredentialMutationResult,
-  LlmCredentialStatus as BarrelLlmCredentialStatus,
+import {
+  parseExpectedGeneration as barrelParseExpectedGeneration,
+  parseLlmCredentialMutationResult as barrelParseLlmCredentialMutationResult,
+  parseLlmCredentialStatus as barrelParseLlmCredentialStatus,
+  type LlmCredentialMutationResult as BarrelLlmCredentialMutationResult,
+  type LlmCredentialStatus as BarrelLlmCredentialStatus,
 } from '../index';
 
 describe('LLM_PROVIDERS', () => {
@@ -139,6 +144,13 @@ describe('parseExpectedGeneration', () => {
     expect(parseExpectedGeneration(input)).toBe(expected);
   });
 
+  it.each([0, 1, 4, Number.MAX_SAFE_INTEGER])(
+    'parses non-negative safe integer %s directly',
+    (input) => {
+      expect(parseExpectedGeneration(input)).toBe(input);
+    },
+  );
+
   it('parses explicit null as an absent precondition', () => {
     expect(parseExpectedGeneration(null)).toBeNull();
   });
@@ -149,10 +161,16 @@ describe('parseExpectedGeneration', () => {
     ['a negative string', '-1'],
     ['a leading-zero string', '01'],
     ['a decimal string', '1.0'],
-    ['a number input', 1],
+    ['a negative number', -1],
+    ['a fractional number', 0.5],
+    ['an unsafe integer number', Number.MAX_SAFE_INTEGER + 1],
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
     ['an undefined input', undefined],
-  ] as const)('rejects %s', (_caseName, input) => {
-    expect(parseExpectedGeneration(input)).toBeUndefined();
+    ['an object input', {}],
+  ] as const)('throws TypeError for %s', (_caseName, input) => {
+    expect(() => parseExpectedGeneration(input)).toThrow(TypeError);
+    expect(() => parseExpectedGeneration(input)).toThrow('invalid_expected_generation');
   });
 });
 
@@ -173,6 +191,101 @@ describe('LLM credential contracts', () => {
     expect(removal).toEqual({ provider: 'openai', configured: false });
     expect(status).not.toHaveProperty('apiKey');
     expect(replacement).not.toHaveProperty('apiKey');
+    expect(barrelParseExpectedGeneration('4')).toBe(4);
+  });
+
+  it('parses valid credential status payloads and strips unknown fields', () => {
+    const parsed = barrelParseLlmCredentialStatus({
+      configuredProviders: ['google', 'openai'],
+      revocationGenerations: {
+        google: 2,
+        openai: 0,
+        anthropic: null,
+        openrouter: null,
+        extraProvider: 9,
+      },
+      apiKey: 'should-not-pass-through',
+    });
+
+    expect(parsed).toEqual({
+      configuredProviders: ['google', 'openai'],
+      revocationGenerations: { google: 2, openai: 0, anthropic: null, openrouter: null },
+    });
+    expect(parsed).not.toHaveProperty('apiKey');
+    expect(parsed.revocationGenerations).not.toHaveProperty('extraProvider');
+  });
+
+  it.each([
+    ['non-record root', null, 'root'],
+    [
+      'non-array configuredProviders',
+      {
+        configuredProviders: 'google',
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+      },
+      'configuredProviders',
+    ],
+    [
+      'unsupported provider in configuredProviders',
+      {
+        configuredProviders: ['unknown'],
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+      },
+      'configuredProviders',
+    ],
+    [
+      'duplicate provider in configuredProviders',
+      {
+        configuredProviders: ['google', 'google'],
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+      },
+      'configuredProviders',
+    ],
+    ['missing revocationGenerations', { configuredProviders: ['google'] }, 'revocationGenerations'],
+    [
+      'invalid generation for a provider',
+      {
+        configuredProviders: ['google'],
+        revocationGenerations: { google: -1, openai: null, anthropic: null, openrouter: null },
+      },
+      'revocationGenerations:google',
+    ],
+    [
+      'missing generation for a provider',
+      {
+        configuredProviders: ['google'],
+        revocationGenerations: { google: 0, openai: null, anthropic: null },
+      },
+      'revocationGenerations:openrouter',
+    ],
+  ])('rejects invalid credential status with %s', (_caseName, value, field) => {
+    expect(() => parseLlmCredentialStatus(value)).toThrow(`invalid_llm_credential_status:${field}`);
+  });
+
+  it('parses valid credential mutation results and strips unknown fields', () => {
+    expect(
+      barrelParseLlmCredentialMutationResult({
+        provider: 'anthropic',
+        configured: true,
+        apiKey: 'secret',
+      }),
+    ).toEqual({ provider: 'anthropic', configured: true });
+    expect(parseLlmCredentialMutationResult({ provider: 'openai', configured: false })).toEqual({
+      provider: 'openai',
+      configured: false,
+    });
+  });
+
+  it.each([
+    ['non-record root', 'google', 'root'],
+    ['non-string provider', { provider: 1, configured: true }, 'provider'],
+    ['unsupported provider', { provider: 'other', configured: true }, 'provider'],
+    ['missing configured boolean', { provider: 'google' }, 'configured'],
+    ['non-boolean configured', { provider: 'google', configured: 'true' }, 'configured'],
+  ])('rejects invalid credential mutation result with %s', (_caseName, value, field) => {
+    expect(() => parseLlmCredentialMutationResult(value)).toThrow(
+      `invalid_llm_credential_mutation:${field}`,
+    );
   });
 });
 
