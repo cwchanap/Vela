@@ -21,11 +21,8 @@ import {
 import { createTTSProvider } from '../tts/factory';
 import { encryptApiKey, decryptApiKey, CredentialValidationError } from '../credentials';
 import { extractErrorName, sanitizeError } from '../utils/sanitize-error';
-import {
-  isRevocationGeneration,
-  parseExpectedGeneration,
-  type RevocationGeneration,
-} from '@vela/common/contracts/llm';
+import { isRevocationGeneration, type RevocationGeneration } from '@vela/common/contracts/llm';
+import { parseCredentialGeneration } from '../validation';
 
 function ttsError(error: string, code: TtsApiErrorCode) {
   return { error, code };
@@ -531,16 +528,16 @@ const createTTSRoute = (env: Env) => {
         return c.json({ error: 'Unauthorized: User ID not found' }, 401);
       }
 
-      const providedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+      const expectedGeneration = parseCredentialGeneration(expectedGenerationInput);
+      if (expectedGeneration === undefined) {
+        return c.json(
+          ttsError('Invalid credential generation', 'tts_invalid_provider_configuration'),
+          400,
+        );
+      }
 
+      const providedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
       if (providedKey) {
-        const expectedGeneration = parseExpectedGeneration(expectedGenerationInput);
-        if (expectedGeneration === undefined) {
-          return c.json(
-            ttsError('Invalid credential generation', 'tts_invalid_provider_configuration'),
-            400,
-          );
-        }
         let ciphertext: Uint8Array;
         try {
           ciphertext = await encryptApiKey({ userId, purpose: 'tts', provider }, apiKey ?? '');
@@ -579,16 +576,6 @@ const createTTSRoute = (env: Env) => {
           return c.json(CREDENTIAL_SERVICE_ERROR, 503);
         }
       } else {
-        // Settings-only saves carry the same revocation fence as key writes so
-        // a removal racing the save cannot be silently retained.
-        const expectedGeneration = parseExpectedGeneration(expectedGenerationInput);
-        if (expectedGeneration === undefined) {
-          return c.json(
-            ttsError('Invalid credential generation', 'tts_invalid_provider_configuration'),
-            400,
-          );
-        }
-
         let existing;
         try {
           existing = await ttsSettingsDB.getSettings(userId);

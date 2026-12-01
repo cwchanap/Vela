@@ -1,6 +1,5 @@
 import { Hono } from 'hono';
 import {
-  parseExpectedGeneration,
   LLM_PROVIDERS,
   type LlmProvider,
   type RevocationGeneration,
@@ -9,6 +8,7 @@ import { encryptApiKey, CredentialValidationError } from '../credentials';
 import { llmCredentials as llmCredentialsDB } from '../dynamodb';
 import { requireAuth, type AuthContext } from '../middleware/auth';
 import { extractErrorName, sanitizeError } from '../utils/sanitize-error';
+import { parseCredentialGeneration } from '../validation';
 
 const credentials = new Hono<AuthContext>();
 
@@ -71,7 +71,7 @@ credentials.put('/llm/:provider', async (c) => {
   if (typeof apiKey !== 'string') {
     return c.json({ error: 'Invalid API key' }, 400);
   }
-  const expectedGeneration = parseExpectedGeneration(
+  const expectedGeneration = parseCredentialGeneration(
     typeof body === 'object' && body !== null && 'expectedGeneration' in body
       ? body.expectedGeneration
       : undefined,
