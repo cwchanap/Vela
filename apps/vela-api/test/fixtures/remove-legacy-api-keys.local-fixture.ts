@@ -13,12 +13,12 @@ import {
   LOCAL_FIXTURE_CREDENTIALS,
   safeErrorCategory,
   type CleanupSummary,
-} from './remove-legacy-api-keys';
+} from '../../scripts/remove-legacy-api-keys';
 
 const FIXTURE_PROFILES_PREFIX = 'hpa1323-cleanup-fixture-profiles-';
 const FIXTURE_TTS_PREFIX = 'hpa1323-cleanup-fixture-tts-';
 const DEPLOYED_TABLE_NAMES = new Set(['vela-profiles', 'vela-tts-settings']);
-const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL('../../../..', import.meta.url));
 const CLEANUP_SCRIPT = 'apps/vela-api/scripts/remove-legacy-api-keys.ts';
 
 interface FixtureOptions {
@@ -79,7 +79,7 @@ function parseFixtureArgs(argv: string[]): FixtureOptions {
     const argument = argv[index];
     if (argument !== '--region' && argument !== '--endpoint') {
       throw new FixtureError(
-        'unknown fixture argument; usage: bun apps/vela-api/scripts/remove-legacy-api-keys.local-fixture.ts --region REGION --endpoint LOOPBACK_URL',
+        'unknown fixture argument; usage: bun apps/vela-api/test/fixtures/remove-legacy-api-keys.local-fixture.ts --region REGION --endpoint LOOPBACK_URL',
       );
     }
     const value = argv[index + 1]?.trim();

@@ -1902,6 +1902,83 @@ describe('TTS Route', () => {
   });
 
   describe('POST /generate - Generate TTS audio', () => {
+    test.each([
+      {
+        scenario: 'the settings disappear',
+        fresh: undefined,
+        status: 400,
+        code: 'tts_not_configured',
+      },
+      {
+        scenario: 'the provider becomes invalid',
+        fresh: { provider: 'unsupported' },
+        status: 400,
+        code: 'tts_invalid_provider_configuration',
+      },
+      {
+        scenario: 'the fresh settings cannot be read',
+        fresh: new Error('synthetic storage failure'),
+        status: 503,
+        code: 'tts_credential_service_unavailable',
+      },
+      {
+        scenario: 'the fresh revocation generation is corrupt',
+        fresh: {
+          provider: 'elevenlabs',
+          encrypted_api_key: ciphertextFor('synthetic-key'),
+          revocation_generation: 'corrupt',
+        },
+        status: 503,
+        code: 'tts_credential_service_unavailable',
+      },
+    ])('stops before KMS on a cache miss when $scenario', async ({ fresh, status, code }) => {
+      mockTtsSettingsDB.get.mockResolvedValueOnce({
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('synthetic-key'),
+      });
+      if (fresh instanceof Error) {
+        mockTtsSettingsDB.get.mockRejectedValueOnce(fresh);
+      } else {
+        mockTtsSettingsDB.get.mockResolvedValueOnce(fresh);
+      }
+      mockS3Client.send.mockRejectedValueOnce(Object.assign(new Error(), { name: 'NotFound' }));
+
+      const res = await createTestApp().request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vocabularyId: 'vocab-1', text: '猫' }),
+      });
+
+      expect(res.status).toBe(status);
+      expect(await res.json()).toMatchObject({ code });
+      expect(mockTtsSettingsDB.getSettings).toHaveBeenCalledTimes(2);
+      expect(mockDecryptApiKey).not.toHaveBeenCalled();
+      expect(mockCreateTTSProvider).not.toHaveBeenCalled();
+      expect(mockS3Client.send).toHaveBeenCalledTimes(1);
+    });
+
+    test('discards the decrypted key if the revocation check fails', async () => {
+      mockTtsSettingsDB.get.mockResolvedValue({
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('synthetic-key'),
+      });
+      mockS3Client.send.mockRejectedValueOnce(Object.assign(new Error(), { name: 'NotFound' }));
+      mockTtsSettingsDB.getRevocationGeneration.mockRejectedValueOnce(new Error('storage failure'));
+
+      const res = await createTestApp().request('/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vocabularyId: 'vocab-1', text: '猫' }),
+      });
+
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ code: 'tts_credential_service_unavailable' });
+      expect(mockDecryptApiKey).toHaveBeenCalledTimes(1);
+      expect(mockTtsSettingsDB.getRevocationGeneration).toHaveBeenCalledWith('test-user-id');
+      expect(mockCreateTTSProvider).not.toHaveBeenCalled();
+      expect(mockS3Client.send).toHaveBeenCalledTimes(1);
+    });
+
     test('replays a cold-client cache hit after key removal and rejects a miss without decrypt or provider work', async () => {
       mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',

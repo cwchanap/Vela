@@ -1,8 +1,12 @@
 import { describe, expect, test, vi } from 'bun:test';
-import type {
-  ScanCommandInput,
-  ScanCommandOutput,
-  UpdateCommandInput,
+import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
+import {
+  DynamoDBDocumentClient,
+  ScanCommand,
+  UpdateCommand,
+  type ScanCommandInput,
+  type ScanCommandOutput,
+  type UpdateCommandInput,
 } from '@aws-sdk/lib-dynamodb';
 import {
   cleanupLegacyApiKeys,
@@ -17,7 +21,7 @@ import {
   buildCleanupChildArguments,
   buildFixtureTableNames,
   formatFixtureFailure,
-} from '../../scripts/remove-legacy-api-keys.local-fixture';
+} from '../fixtures/remove-legacy-api-keys.local-fixture';
 
 const PROFILES_TABLE = 'fixture-profiles-safe-name';
 const TTS_TABLE = 'fixture-tts-safe-name';
@@ -226,6 +230,69 @@ describe('remove-legacy-api-keys args', () => {
 });
 
 describe('remove-legacy-api-keys sdk client configuration', () => {
+  test('resolves credentials once for STS and DynamoDB before applying a production cleanup', async () => {
+    const expectedAccount = '123456789012';
+    const credentials = { accessKeyId: 'synthetic', secretAccessKey: 'synthetic' };
+    const resolveCredentials = vi.fn(async () => credentials);
+    const previousIgnoreEndpoints = process.env.AWS_IGNORE_CONFIGURED_ENDPOINT_URLS;
+    const stsSend = vi.spyOn(STSClient.prototype, 'send').mockImplementation(async function (
+      this: STSClient,
+      command: unknown,
+    ) {
+      expect(command).toBeInstanceOf(GetCallerIdentityCommand);
+      expect(await this.config.credentials()).toMatchObject(credentials);
+      expect(this.config.ignoreConfiguredEndpointUrls).toBe(true);
+      return { Account: expectedAccount };
+    } as typeof STSClient.prototype.send);
+    const dynamoSend = vi
+      .spyOn(DynamoDBDocumentClient.prototype, 'send')
+      .mockImplementation(async function (
+        this: DynamoDBDocumentClient,
+        command: ScanCommand | UpdateCommand,
+      ) {
+        expect(stsSend).toHaveBeenCalledTimes(1);
+        expect(await this.config.credentials()).toMatchObject(credentials);
+        expect(this.config.ignoreConfiguredEndpointUrls).toBe(true);
+        if (command instanceof ScanCommand && command.input.TableName === DEPLOYED_PROFILES_TABLE) {
+          return scanOutput([{ user_id: 'synthetic-user', preferences: { llm_keys: {} } }]);
+        }
+        return {};
+      } as typeof DynamoDBDocumentClient.prototype.send);
+
+    try {
+      const summary = await cleanupLegacyApiKeys(
+        {
+          region: 'us-east-1',
+          profilesTable: DEPLOYED_PROFILES_TABLE,
+          ttsTable: DEPLOYED_TTS_TABLE,
+          expectedAccount,
+          apply: true,
+        },
+        { credentials: resolveCredentials, logger: vi.fn() },
+      );
+
+      expect(resolveCredentials).toHaveBeenCalledTimes(1);
+      expect(summary).toMatchObject({
+        mode: 'apply',
+        profiles: { removed: 1 },
+        tts: { removed: 0 },
+      });
+      expect(dynamoSend.mock.calls.map(([command]) => command.constructor)).toEqual([
+        ScanCommand,
+        UpdateCommand,
+        ScanCommand,
+      ]);
+    } finally {
+      dynamoSend.mockRestore();
+      stsSend.mockRestore();
+      if (previousIgnoreEndpoints === undefined) {
+        delete process.env.AWS_IGNORE_CONFIGURED_ENDPOINT_URLS;
+      } else {
+        process.env.AWS_IGNORE_CONFIGURED_ENDPOINT_URLS = previousIgnoreEndpoints;
+      }
+    }
+  });
+
   test('ignores configured endpoint URLs and uses direct dummy credentials only for loopback endpoints', () => {
     expect(createDynamoClientConfig({ ...baseOptions, endpoint: undefined, apply: false })).toEqual(
       {

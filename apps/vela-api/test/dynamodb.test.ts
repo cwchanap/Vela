@@ -1,4 +1,5 @@
 import { describe, test, expect, beforeEach, vi } from 'bun:test';
+import type { TranslateConfig } from '@aws-sdk/lib-dynamodb';
 
 let mockSend: ReturnType<typeof vi.fn>;
 let mockScanCommand: ReturnType<typeof vi.fn>;
@@ -18,6 +19,8 @@ let dailyProgress: typeof import('../src/dynamodb').dailyProgress;
 let myDictionaries: typeof import('../src/dynamodb').myDictionaries;
 let ttsSettings: typeof import('../src/dynamodb').ttsSettings;
 let llmCredentials: typeof import('../src/dynamodb').llmCredentials;
+// eslint-disable-next-line no-unused-vars
+let wrapCredentialNumber: (value: string) => unknown;
 const globalMock = globalThis as typeof globalThis & {
   __dynamoMockSend?: ReturnType<typeof vi.fn>;
   __dynamoMockPutCommand?: ReturnType<typeof vi.fn>;
@@ -35,9 +38,11 @@ vi.mock('@aws-sdk/client-dynamodb', () => ({
 
 vi.mock('@aws-sdk/lib-dynamodb', () => ({
   DynamoDBDocumentClient: {
-    from: vi.fn().mockImplementation(() => ({
-      send: (...args: any[]) => globalMock.__dynamoMockSend?.(...args),
-    })),
+    from: vi.fn((_client: unknown, config?: TranslateConfig) => {
+      const wrapNumbers = config?.unmarshallOptions?.wrapNumbers;
+      if (typeof wrapNumbers === 'function') wrapCredentialNumber = wrapNumbers;
+      return { send: (...args: any[]) => globalMock.__dynamoMockSend?.(...args) };
+    }),
   },
   ScanCommand: vi.fn().mockImplementation((input: any) => {
     if (!globalMock.__dynamoMockScanCommand) {
@@ -1246,6 +1251,34 @@ describe('DynamoDB Operations', () => {
   });
 
   describe('LLM Credentials', () => {
+    test.each([
+      ['0', 0],
+      ['2.00', 2],
+      ['2e3', 2000],
+      ['9007199254740991', Number.MAX_SAFE_INTEGER],
+    ] as const)('reads a DynamoDB number %s as an exact generation', async (stored, expected) => {
+      mockSend.mockResolvedValueOnce({
+        Item: { revocation_generation: wrapCredentialNumber(stored) },
+      });
+
+      await expect(llmCredentials.getRevocationGeneration(mockUserId, 'openai')).resolves.toBe(
+        expected,
+      );
+    });
+
+    test.each(['invalid', '-1', '1e1001', '1e16', '1.00000000000000001', '9007199254740992'])(
+      'rejects an invalid exact DynamoDB generation %s',
+      async (stored) => {
+        mockSend.mockResolvedValueOnce({
+          Item: { revocation_generation: wrapCredentialNumber(stored) },
+        });
+
+        await expect(llmCredentials.getRevocationGeneration(mockUserId, 'openai')).rejects.toThrow(
+          'DynamoDB operation failed',
+        );
+      },
+    );
+
     test('paginates same-image presence and generation without returning ciphertext', async () => {
       mockSend
         .mockResolvedValueOnce({
@@ -1415,6 +1448,42 @@ describe('DynamoDB Operations', () => {
           ExpressionAttributeValues: { ':next_generation': 1 },
         }),
       );
+    });
+
+    test('re-reads the current generation when a concurrent removal wins the condition', async () => {
+      mockSend
+        .mockResolvedValueOnce({ Item: { revocation_generation: 4 } })
+        .mockRejectedValueOnce(
+          Object.assign(new Error(), { name: 'ConditionalCheckFailedException' }),
+        )
+        .mockResolvedValueOnce({ Item: { revocation_generation: 5 } })
+        .mockResolvedValueOnce({});
+
+      await llmCredentials.delete(mockUserId, 'openai');
+
+      expect(mockGetCommand).toHaveBeenCalledTimes(2);
+      expect(
+        mockUpdateCommand.mock.calls.map(([input]) => input.ExpressionAttributeValues),
+      ).toEqual([
+        { ':expected_generation': 4, ':next_generation': 5 },
+        { ':expected_generation': 5, ':next_generation': 6 },
+      ]);
+    });
+
+    test('returns a storage error after five concurrent removal conflicts', async () => {
+      for (let generation = 1; generation <= 5; generation++) {
+        mockSend
+          .mockResolvedValueOnce({ Item: { revocation_generation: generation } })
+          .mockRejectedValueOnce(
+            Object.assign(new Error(), { name: 'ConditionalCheckFailedException' }),
+          );
+      }
+
+      await expect(llmCredentials.delete(mockUserId, 'openai')).rejects.toThrow(
+        'DynamoDB operation failed',
+      );
+      expect(mockGetCommand).toHaveBeenCalledTimes(5);
+      expect(mockUpdateCommand).toHaveBeenCalledTimes(5);
     });
 
     test('sanitizes secret-bearing DynamoDB error names and messages', async () => {
