@@ -4018,8 +4018,18 @@ describe('AIChatPage', () => {
 
     it('restores a recent persisted window on thread selection and hides a stale historical one', async () => {
       threadRows = [
-        createMockThread({ ThreadId: 'thread-1', model: anthropicRow, lastLlmAt: T0 - 60_000 }),
-        createMockThread({ ThreadId: 'thread-2', model: anthropicRow, lastLlmAt: T0 - 601_000 }),
+        createMockThread({
+          ThreadId: 'thread-1',
+          model: anthropicRow,
+          lastLlmAt: T0 - 60_000,
+          updatedAt: T0,
+        }),
+        createMockThread({
+          ThreadId: 'thread-2',
+          model: anthropicRow,
+          lastLlmAt: T0 - 601_000,
+          updatedAt: T0 - 1_000,
+        }),
       ];
       messageRows = [createMockMessage('Hello', true)];
       await mountWithFakeTime();
