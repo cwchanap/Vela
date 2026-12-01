@@ -508,18 +508,20 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     };
     await gotoChat(page);
 
-    const assistantSaveRequest = page.waitForRequest(
-      (r) =>
-        r.url().includes('/api/chat-history/save') &&
-        r.method() === 'POST' &&
-        (r.postDataJSON() as Record<string, unknown> | null)?.is_user === false,
-    );
+    const assistantSaveDone = () =>
+      page.waitForResponse(
+        (r) =>
+          r.url().includes('/api/chat-history/save') &&
+          r.request().method() === 'POST' &&
+          (r.request().postDataJSON() as Record<string, unknown> | null)?.is_user === false,
+      );
+    const firstSaveDone = assistantSaveDone();
     await page.getByTestId('llm-chat-input').fill('Warm this thread');
     await page.getByTestId('llm-chat-send').click();
     await expect(page.locator('.chat-container')).toContainText('Mock AI reply');
 
     // Positive usage rode the existing assistant save (no extra HTTP call).
-    const firstAssistantSave = (await assistantSaveRequest).postDataJSON() as Record<
+    const firstAssistantSave = (await firstSaveDone).request().postDataJSON() as Record<
       string,
       unknown
     >;
@@ -533,13 +535,6 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     // A zero-cache response omits lastLlmAt so the same transaction REMOVEs
     // the evidence this thread still carries. Await the save response so the
     // fixture row mutation has settled before asserting removal.
-    const assistantSaveDone = () =>
-      page.waitForResponse(
-        (r) =>
-          r.url().includes('/api/chat-history/save') &&
-          r.request().method() === 'POST' &&
-          (r.request().postDataJSON() as Record<string, unknown> | null)?.is_user === false,
-      );
     apiMock.chatUsage = {
       inputTokens: 5,
       outputTokens: 7,
