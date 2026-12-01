@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
 import { DynamoDBClient, UpdateItemCommand } from '@aws-sdk/client-dynamodb';
-import { credentialClient, llmCredentials, ttsSettings } from '../src/dynamodb';
+import {
+  credentialClient,
+  credentialReadClient,
+  llmCredentials,
+  ttsSettings,
+} from '../src/dynamodb';
 
 type Attribute = { S?: string; N?: string; B?: string; NULL?: boolean };
 type Item = Record<string, Attribute>;
@@ -19,6 +24,33 @@ function response(statusCode: number, value: unknown) {
       body: new TextEncoder().encode(JSON.stringify(value)),
     },
   };
+}
+
+function canonicalDecimal(value: string): string | null {
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(value);
+  if (!match) return null;
+  let coefficient = BigInt(`${match[1] === '-' ? '-' : ''}${match[2]}${match[3] ?? ''}`);
+  let scale = BigInt(match[3]?.length ?? 0) - BigInt(match[4] ?? 0);
+  if (coefficient === 0n) return '0/0';
+  while (coefficient % 10n === 0n) {
+    coefficient /= 10n;
+    scale -= 1n;
+  }
+  return `${coefficient}/${scale}`;
+}
+
+function sameDynamoNumber(left: string | undefined, right: string | undefined): boolean {
+  if (left === undefined || right === undefined) return false;
+  const leftCanonical = canonicalDecimal(left);
+  return leftCanonical !== null && leftCanonical === canonicalDecimal(right);
+}
+
+function removedAttributes(updateExpression: string | undefined): string[] {
+  if (!updateExpression) return [];
+  const clause = updateExpression.startsWith('REMOVE ')
+    ? updateExpression.slice('REMOVE '.length)
+    : updateExpression.split(' REMOVE ')[1];
+  return clause ? clause.split(',').map((attribute) => attribute.trim()) : [];
 }
 
 const handler = {
@@ -78,7 +110,7 @@ const handler = {
       (condition.includes('attribute_not_exists(revocation_generation)') &&
         current.revocation_generation !== undefined) ||
       (condition.includes('revocation_generation = :expected_generation') &&
-        Number(current.revocation_generation?.N) !== Number(values[':expected_generation']?.N)) ||
+        !sameDynamoNumber(current.revocation_generation?.N, values[':expected_generation']?.N)) ||
       (condition.includes('#provider = :provider') &&
         (current.provider?.S !== values[':provider']?.S || !current.encrypted_api_key));
     if (stale) {
@@ -89,9 +121,9 @@ const handler = {
     if (values[':provider']) current.provider = values[':provider'];
     if (values[':voice_id']) current.voice_id = values[':voice_id'];
     if (values[':model']) current.model = values[':model'];
-    if (body.UpdateExpression?.includes('REMOVE encrypted_api_key'))
-      delete current.encrypted_api_key;
-    if (body.UpdateExpression?.includes('api_key')) delete current.api_key;
+    const removals = removedAttributes(body.UpdateExpression);
+    if (removals.includes('encrypted_api_key')) delete current.encrypted_api_key;
+    if (removals.includes('api_key')) delete current.api_key;
     rows.set(key, current);
     if (mode === 'lost-ack')
       throw Object.assign(new Error('synthetic lost acknowledgement'), { name: 'TimeoutError' });
@@ -101,11 +133,14 @@ const handler = {
 };
 
 credentialClient.config.requestHandler = handler as never;
+credentialReadClient.config.requestHandler = handler as never;
 credentialClient.config.credentials = async () => ({
   accessKeyId: 'synthetic',
   secretAccessKey: 'synthetic',
 });
 credentialClient.config.region = async () => 'us-east-1';
+credentialReadClient.config.credentials = credentialClient.config.credentials;
+credentialReadClient.config.region = credentialClient.config.region;
 
 const llmSave = () =>
   llmCredentials.put({
@@ -303,6 +338,83 @@ describe('real SDK credential wire attempts', () => {
       rows.set(key, { ...itemKey, revocation_generation: { N: raw } });
       expect((await ttsSettings.get('user-a'))?.revocation_generation).toBe(expected);
     }
+  });
+
+  test('wire generation comparison preserves DynamoDB decimal precision', async () => {
+    const itemKey: Item = { user_id: { S: 'user-a' }, provider: { S: 'openai' } };
+    const key = `vela-llm-credentials:${JSON.stringify(itemKey)}`;
+    rows.set(key, {
+      ...itemKey,
+      revocation_generation: { N: '9007199254740991.00000001' },
+      encrypted_api_key: { B: 'AQ==' },
+    });
+
+    await expect(
+      llmCredentials.put({
+        user_id: 'user-a',
+        provider: 'openai',
+        encrypted_api_key: new Uint8Array([4]),
+        expectedGeneration: 9007199254740991,
+      }),
+    ).rejects.toMatchObject({ name: 'CredentialConflictError' });
+    expect(rows.get(key)?.encrypted_api_key?.B).toBe('AQ==');
+
+    rows.set(key, {
+      ...itemKey,
+      revocation_generation: { N: '9007199254740991' },
+      encrypted_api_key: { B: 'AQ==' },
+    });
+    await llmCredentials.put({
+      user_id: 'user-a',
+      provider: 'openai',
+      encrypted_api_key: new Uint8Array([4]),
+      expectedGeneration: 9007199254740991,
+    });
+    expect(rows.get(key)?.encrypted_api_key?.B).toBe('BA==');
+  });
+
+  test('LLM credential reads reject fractional fences without rounding', async () => {
+    const itemKey: Item = { user_id: { S: 'user-a' }, provider: { S: 'openai' } };
+    const key = `vela-llm-credentials:${JSON.stringify(itemKey)}`;
+    rows.set(key, {
+      ...itemKey,
+      revocation_generation: { N: '0.9999999999999999999' },
+      encrypted_api_key: { B: 'AQ==' },
+    });
+    await expect(llmCredentials.get('user-a', 'openai')).rejects.toThrow();
+
+    rows.set(key, {
+      ...itemKey,
+      revocation_generation: { N: '9007199254740991' },
+      encrypted_api_key: { B: 'AQ==' },
+    });
+    await expect(llmCredentials.get('user-a', 'openai')).resolves.toMatchObject({
+      revocation_generation: 9007199254740991,
+    });
+  });
+
+  test('TTS replacement removes only the legacy plaintext attribute named by REMOVE', async () => {
+    const itemKey: Item = { user_id: { S: 'user-a' } };
+    const key = `vela-tts-settings:${JSON.stringify(itemKey)}`;
+    rows.set(key, {
+      ...itemKey,
+      provider: { S: 'openai' },
+      revocation_generation: { N: '3' },
+      encrypted_api_key: { B: 'AQ==' },
+      api_key: { S: 'legacy-plaintext' },
+    });
+
+    await ttsSettings.put({
+      user_id: 'user-a',
+      provider: 'openai',
+      encrypted_api_key: new Uint8Array([4]),
+      expectedGeneration: 3,
+      voice_id: 'alloy',
+      model: 'model',
+    });
+
+    expect(rows.get(key)?.api_key).toBeUndefined();
+    expect(rows.get(key)?.encrypted_api_key?.B).toBe('BA==');
   });
 
   test('safe TTS settings read excludes corrupt generation while status, DELETE, and retention fail closed', async () => {

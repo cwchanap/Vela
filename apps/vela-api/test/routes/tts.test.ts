@@ -869,6 +869,7 @@ describe('TTS Route', () => {
       expect(await response.json()).toEqual({
         error: 'Credential service temporarily unavailable. Please try again.',
         code: 'tts_credential_service_unavailable',
+        mutationOutcome: 'unknown',
       });
       expect(state.current).toMatchObject({
         provider: 'openai',
@@ -922,6 +923,7 @@ describe('TTS Route', () => {
       expect(await response.json()).toEqual({
         error: 'Credential service temporarily unavailable. Please try again.',
         code: 'tts_credential_service_unavailable',
+        mutationOutcome: 'unknown',
       });
       expect(mockTtsSettingsDB.putRetainingKey).toHaveBeenCalledTimes(1);
       expect(state.current).toMatchObject({
@@ -1756,6 +1758,7 @@ describe('TTS Route', () => {
       expect(await res.json()).toEqual({
         error: 'Credential service temporarily unavailable. Please try again.',
         code: 'tts_credential_service_unavailable',
+        mutationOutcome: 'unknown',
       });
       expect(committed).toBe(true);
     });
@@ -1781,6 +1784,7 @@ describe('TTS Route', () => {
       expect(await res.json()).toEqual({
         error: 'Credential service temporarily unavailable. Please try again.',
         code: 'tts_credential_service_unavailable',
+        mutationOutcome: 'unknown',
       });
     });
 
@@ -1850,6 +1854,7 @@ describe('TTS Route', () => {
       expect(await first.json()).toEqual({
         error: 'Credential service temporarily unavailable. Please try again.',
         code: 'tts_credential_service_unavailable',
+        mutationOutcome: 'unknown',
       });
       expect(state.current?.revocation_generation).toBe(1);
       expect((await app.request('/settings/key', { method: 'DELETE' })).status).toBe(200);
@@ -1887,6 +1892,7 @@ describe('TTS Route', () => {
       expect(await res.json()).toEqual({
         error: 'Credential service temporarily unavailable. Please try again.',
         code: 'tts_credential_service_unavailable',
+        mutationOutcome: 'unknown',
       });
     });
 

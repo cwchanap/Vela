@@ -363,6 +363,7 @@ async function runFixture(): Promise<void> {
   });
   const documentClient = DynamoDBDocumentClient.from(client);
   const createdTables: string[] = [];
+  let successPayload: unknown;
 
   try {
     await createFixtureTable(client, tableNames.profilesTable);
@@ -427,17 +428,14 @@ async function runFixture(): Promise<void> {
       sortByUserId(expectedProfilesAfterCleanup(profileRows)),
     );
     deepStrictEqual(sortByUserId(actualTts), sortByUserId(expectedTtsAfterCleanup(ttsRows)));
-
-    console.log(
-      JSON.stringify({
-        fixture: 'remove-legacy-api-keys',
-        result: 'ok',
-        firstDryRun,
-        apply,
-        secondDryRun,
-        remainingLegacyRows: remaining,
-      }),
-    );
+    successPayload = {
+      fixture: 'remove-legacy-api-keys',
+      result: 'ok',
+      firstDryRun,
+      apply,
+      secondDryRun,
+      remainingLegacyRows: remaining,
+    };
   } finally {
     try {
       if (createdTables.length > 0) {
@@ -448,6 +446,8 @@ async function runFixture(): Promise<void> {
       client.destroy();
     }
   }
+
+  console.log(JSON.stringify(successPayload));
 }
 
 export function formatFixtureFailure(error: unknown): string {

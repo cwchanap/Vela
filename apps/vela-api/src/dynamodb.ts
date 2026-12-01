@@ -115,10 +115,17 @@ class ExactDynamoNumber {
   }
 }
 
+const exactNumberReadOptions = {
+  unmarshallOptions: { wrapNumbers: (value: string) => new ExactDynamoNumber(value) },
+};
+
+// Exact-number reads are idempotent, so they keep the default retry policy.
+export const credentialReadClient = DynamoDBDocumentClient.from(client, exactNumberReadOptions);
+
 // Conditional credential writes must not be replayed after an ambiguous result.
 export const credentialClient = DynamoDBDocumentClient.from(
   new DynamoDBClient({ ...clientConfig, maxAttempts: 1 }),
-  { unmarshallOptions: { wrapNumbers: (value) => new ExactDynamoNumber(value) } },
+  exactNumberReadOptions,
 );
 
 export class CredentialConflictError extends Error {
@@ -181,7 +188,7 @@ async function removeCredential(
 ): Promise<void> {
   try {
     for (let attempt = 0; attempt < 5; attempt++) {
-      const read = await credentialClient.send(
+      const read = await credentialReadClient.send(
         new GetCommand({
           TableName: table,
           Key: key,
@@ -226,7 +233,7 @@ async function readRevocationGeneration(
   key: Record<string, string>,
 ): Promise<RevocationGeneration> {
   try {
-    const read = await credentialClient.send(
+    const read = await credentialReadClient.send(
       new GetCommand({
         TableName: table,
         Key: key,
@@ -1048,7 +1055,7 @@ export const llmCredentials = {
       }> = [];
       let lastEvaluatedKey: Record<string, unknown> | undefined;
       do {
-        const response = await credentialClient.send(
+        const response = await credentialReadClient.send(
           new QueryCommand({
             TableName: TABLE_NAMES.LLM_CREDENTIALS,
             KeyConditionExpression: 'user_id = :userId',
@@ -1064,7 +1071,8 @@ export const llmCredentials = {
           rows.push({
             provider: item.provider,
             generation: storedRevocationGeneration(item),
-            configured: Object.hasOwn(item, 'encrypted_api_key'),
+            configured:
+              item.encrypted_api_key instanceof Uint8Array && item.encrypted_api_key.byteLength > 0,
           });
         }
         lastEvaluatedKey = response.LastEvaluatedKey as Record<string, unknown> | undefined;
@@ -1082,7 +1090,7 @@ export const llmCredentials = {
         Key: { user_id: userId, provider },
         ConsistentRead: true,
       });
-      const response = await docClient.send(command);
+      const response = await credentialReadClient.send(command);
       const item = response.Item as LlmCredentialRecord | undefined;
       if (item && Object.hasOwn(item, 'revocation_generation')) {
         item.revocation_generation = storedRevocationGeneration(item);
@@ -1159,7 +1167,7 @@ export type TtsKeyRetentionResult = 'retained' | 'stale';
 export const ttsSettings = {
   async getSettings(userId: string) {
     try {
-      const response = await credentialClient.send(
+      const response = await credentialReadClient.send(
         new GetCommand({
           TableName: TABLE_NAMES.TTS_SETTINGS,
           Key: { user_id: userId },
@@ -1182,7 +1190,7 @@ export const ttsSettings = {
         Key: { user_id: userId },
         ConsistentRead: true,
       });
-      const response = await credentialClient.send(command);
+      const response = await credentialReadClient.send(command);
       if (response.Item && Object.hasOwn(response.Item, 'revocation_generation')) {
         response.Item.revocation_generation = storedRevocationGeneration(response.Item);
       }

@@ -44,11 +44,23 @@ const serializeLogArg = (arg: unknown): string => {
   if (typeof arg === 'string') return arg;
   if (arg instanceof Error) return `${arg.name}: ${arg.message}`;
   try {
-    return JSON.stringify(arg) ?? String(arg);
+    return (
+      JSON.stringify(arg, (_key, value) =>
+        value instanceof Error
+          ? { name: value.name, message: value.message, stack: value.stack }
+          : value,
+      ) ?? String(arg)
+    );
   } catch {
     return String(arg);
   }
 };
+
+test('profile log serializer exposes nested Error messages to secret assertions', () => {
+  expect(serializeLogArg({ error: new Error('sk-nested-log-sentinel') })).toContain(
+    'sk-nested-log-sentinel',
+  );
+});
 
 // Install spies before the request runs and restore them afterwards, so the
 // captured output proves what validation emitted during the request itself.
@@ -749,6 +761,27 @@ describe('Profiles Route', () => {
     });
     expect(res.status).toBe(200);
     expect(mockProfilesDb.update.mock.calls[0][1].preferences.darkMode).toBe(true);
+  });
+
+  test('PUT /update accepts an unchanged cached llm with empty legacy keys on an unrelated save', async () => {
+    mockProfilesDb.get.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { llm: validLlm },
+    });
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { darkMode: true, llm: validLlm },
+    });
+    const res = await putUpdate({
+      user_id: 'test-user',
+      expected_preferences_version: null,
+      preferences: { darkMode: true, llm: { ...validLlm, keys: {} } },
+    });
+
+    expect(res.status).toBe(200);
+    const written = mockProfilesDb.update.mock.calls[0][1].preferences;
+    expect(written.darkMode).toBe(true);
+    expect(written.llm).toEqual(validLlm);
   });
 
   test('PreferencesReadSchema strips legacy keys without exposing them', () => {
