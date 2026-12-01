@@ -1,3 +1,6 @@
+import { isRevocationGeneration, type RevocationGeneration } from './llm';
+import { createContractReaders } from './parsers';
+
 /** Closed list of supported providers; the single source for provider unions. */
 export const TTS_PROVIDERS = ['elevenlabs', 'openai', 'gemini'] as const;
 export type TtsProvider = (typeof TTS_PROVIDERS)[number];
@@ -147,7 +150,7 @@ export type TtsSelectionMetadata = TtsSelection & {
 };
 
 export type TtsSettings = TtsSelectionMetadata & {
-  revocationGeneration?: number | null;
+  revocationGeneration?: RevocationGeneration;
 };
 
 export type GeneratePronunciationRequest = {
@@ -240,26 +243,7 @@ function isTtsApiErrorCode(value: string): value is TtsApiErrorCode {
   return TTS_API_ERROR_CODE_VALUES.has(value);
 }
 
-function requireRecord(value: unknown, field: string): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new TypeError(`invalid_tts_${field}`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function requireString(value: unknown, field: string): string {
-  if (typeof value !== 'string') {
-    throw new TypeError(`invalid_tts_${field}`);
-  }
-  return value;
-}
-
-function requireBoolean(value: unknown, field: string): boolean {
-  if (typeof value !== 'boolean') {
-    throw new TypeError(`invalid_tts_${field}`);
-  }
-  return value;
-}
+const { requireRecord, requireString, requireBoolean } = createContractReaders('invalid_tts');
 
 function requireHttpsAudioUrl(value: unknown, field: string): string {
   const audioUrl = requireString(value, field);
@@ -280,15 +264,19 @@ export function parseTtsSettings(value: unknown): TtsSettings {
     throw new TypeError('invalid_tts_settings:provider');
   }
 
+  if (
+    root.revocationGeneration !== undefined &&
+    !isRevocationGeneration(root.revocationGeneration)
+  ) {
+    throw new TypeError('invalid_tts_settings:revocationGeneration');
+  }
+
   return {
     provider,
     voiceId: requireString(root.voiceId, 'settings:voiceId'),
     model: requireString(root.model, 'settings:model'),
     hasApiKey: requireBoolean(root.hasApiKey, 'settings:hasApiKey'),
-    ...(root.revocationGeneration === null ||
-    (typeof root.revocationGeneration === 'number' &&
-      Number.isSafeInteger(root.revocationGeneration) &&
-      root.revocationGeneration >= 0)
+    ...(root.revocationGeneration !== undefined
       ? { revocationGeneration: root.revocationGeneration }
       : {}),
   };

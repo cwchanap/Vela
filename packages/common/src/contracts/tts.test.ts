@@ -202,17 +202,17 @@ describe('TTS contracts', () => {
   );
 
   it.each([-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '1', {}, true])(
-    'does not turn malformed generation %s into a valid absent precondition',
+    'rejects malformed revocation generation %s instead of treating it as absent',
     (generation) => {
-      const settings = parseTtsSettings({
-        provider: 'openai',
-        voiceId: 'alloy',
-        model: 'tts-1',
-        hasApiKey: true,
-        revocationGeneration: generation,
-      });
-      expect(settings).not.toHaveProperty('revocationGeneration');
-      expect(settings.hasApiKey).toBe(true);
+      expect(() =>
+        parseTtsSettings({
+          provider: 'openai',
+          voiceId: 'alloy',
+          model: 'tts-1',
+          hasApiKey: true,
+          revocationGeneration: generation,
+        }),
+      ).toThrow('invalid_tts_settings:revocationGeneration');
     },
   );
 

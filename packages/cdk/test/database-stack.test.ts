@@ -204,6 +204,7 @@ describe('DatabaseStack', () => {
     expect(key.UpdateReplacePolicy).toBe('Retain');
     expect(key.Properties.KeySpec ?? 'SYMMETRIC_DEFAULT').toBe('SYMMETRIC_DEFAULT');
     expect(key.Properties.KeyUsage ?? 'ENCRYPT_DECRYPT').toBe('ENCRYPT_DECRYPT');
+    expect(key.Properties.EnableKeyRotation).toBe(true);
   });
 
   test('exposes explicit non-secret credential resource outputs', () => {

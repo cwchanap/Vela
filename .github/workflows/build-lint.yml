@@ -64,6 +64,9 @@ jobs:
       - name: Build frontend
         run: bun run build
 
+      - name: Typecheck mobile app
+        run: bun run typecheck
+
       - name: Verify built bundles contain only their own injected config
         # Assert each app's sentinels are present in its own bundle and that
         # no marker unique to the other app's env file leaked in — that
