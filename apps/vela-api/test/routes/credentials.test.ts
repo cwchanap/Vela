@@ -429,7 +429,10 @@ describe('LLM credential routes', () => {
     release();
     const response = await save;
     expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({ error: 'Credential service unavailable' });
+    expect(await response.json()).toEqual({
+      error: 'Credential service unavailable',
+      mutationOutcome: 'unknown',
+    });
     expect(store.get(key('user-a', 'openai'))?.encrypted_api_key).toBeUndefined();
   });
 
@@ -447,7 +450,10 @@ describe('LLM credential routes', () => {
       );
     const first = await request();
     expect(first.status).toBe(503);
-    expect(await first.json()).toEqual({ error: 'Credential service unavailable' });
+    expect(await first.json()).toEqual({
+      error: 'Credential service unavailable',
+      mutationOutcome: 'unknown',
+    });
     expect(store.get(key('user-a', 'openai'))?.revocation_generation).toBe(1);
     expect((await request()).status).toBe(200);
     expect(store.get(key('user-a', 'openai'))?.revocation_generation).toBe(2);
@@ -617,7 +623,10 @@ describe('LLM credential routes', () => {
     const res = await putCredential('/api/credentials/llm/openai', { apiKey: 'new-secret' });
 
     expect(res.status).toBe(503);
-    expect(await res.json()).toEqual({ error: 'Credential service unavailable' });
+    expect(await res.json()).toEqual({
+      error: 'Credential service unavailable',
+      mutationOutcome: 'unknown',
+    });
     expect(store.has(key('user-a', 'openai'))).toBe(true);
   });
 
@@ -656,7 +665,10 @@ describe('LLM credential routes', () => {
     );
 
     expect(res.status).toBe(503);
-    expect(await res.json()).toEqual({ error: 'Credential service unavailable' });
+    expect(await res.json()).toEqual({
+      error: 'Credential service unavailable',
+      mutationOutcome: 'unknown',
+    });
   });
 
   test("two subjects cannot list, replace, or remove each other's credentials", async () => {

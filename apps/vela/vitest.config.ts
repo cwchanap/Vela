@@ -43,6 +43,10 @@ export default defineConfig({
     alias: {
       '@': resolve(__dirname, './src'),
       '@vela/common/tokenizer': resolve(__dirname, '../../packages/common/src/tokenizer.ts'),
+      '@vela/common/contracts/llm': resolve(
+        __dirname,
+        '../../packages/common/src/contracts/llm.ts',
+      ),
       '@vela/common': resolve(__dirname, '../../packages/common/src/index.ts'),
       '#q-app': resolve(__dirname, './src/test/mocks/q-app-wrappers.ts'),
     },

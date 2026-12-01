@@ -107,7 +107,7 @@ credentials.put('/llm/:provider', async (c) => {
       return c.json({ error: 'Credential changed. Refresh and try again.' }, 409);
     }
     logCredentialError('Store LLM credential failed', error, 'credential_store');
-    return c.json({ error: 'Credential service unavailable' }, 503);
+    return c.json({ error: 'Credential service unavailable', mutationOutcome: 'unknown' }, 503);
   }
 
   return c.json({ provider, configured: true });
@@ -128,7 +128,7 @@ credentials.delete('/llm/:provider', async (c) => {
     await llmCredentialsDB.delete(userId, provider);
   } catch (error) {
     logCredentialError('Delete LLM credential failed', error, 'credential_store');
-    return c.json({ error: 'Credential service unavailable' }, 503);
+    return c.json({ error: 'Credential service unavailable', mutationOutcome: 'unknown' }, 503);
   }
 
   return c.json({ provider, configured: false });

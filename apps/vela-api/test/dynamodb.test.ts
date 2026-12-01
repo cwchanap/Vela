@@ -1319,6 +1319,22 @@ describe('DynamoDB Operations', () => {
       expect(JSON.stringify(result)).not.toContain('encrypted_api_key');
     });
 
+    test('listMetadata reports an empty ciphertext slot as unconfigured but keeps its generation', async () => {
+      mockSend.mockResolvedValueOnce({
+        Items: [
+          {
+            provider: 'openai',
+            revocation_generation: 2,
+            encrypted_api_key: new Uint8Array(),
+          },
+        ],
+      });
+
+      await expect(llmCredentials.listMetadata(mockUserId)).resolves.toEqual([
+        { provider: 'openai', generation: 2, configured: false },
+      ]);
+    });
+
     test.each([null, '1', -1, 0.5, Number.MAX_SAFE_INTEGER + 1, {}])(
       'fails closed for corrupt persisted LLM generation %s',
       async (generation) => {
@@ -1620,6 +1636,9 @@ describe('DynamoDB Operations', () => {
             if (term === 'attribute_not_exists(revocation_generation)') {
               return !state.item || !('revocation_generation' in state.item);
             }
+            if (!/^[#\w]+\s*=\s*:[\w]+$/.test(term)) {
+              throw new Error(`Unsupported test condition: ${term}`);
+            }
             const [rawAttribute, placeholder] = term.split(/\s*=\s*/);
             const attribute = resolveAttr(rawAttribute);
             return state.item?.[attribute] === value(placeholder);
@@ -1712,6 +1731,28 @@ describe('DynamoDB Operations', () => {
         revocation_generation: 'corrupt',
       });
       expect(state.item?.encrypted_api_key).toBe(ciphertext);
+    });
+
+    test('the stateful TTS double rejects unsupported condition syntax', async () => {
+      const state = useStatefulTtsItem({
+        user_id: mockUserId,
+        provider: 'openai',
+        encrypted_api_key: new Uint8Array([1]),
+      });
+
+      await expect(
+        mockSend({
+          input: {
+            TableName: 'vela-tts-settings',
+            Key: { user_id: mockUserId },
+            UpdateExpression: 'SET voice_id = :voice_id',
+            ConditionExpression: 'attribute_not_exists(user_id)',
+            ExpressionAttributeValues: { ':voice_id': 'new-voice' },
+          },
+        }),
+      ).rejects.toThrow('Unsupported test condition');
+      expect(state.item?.encrypted_api_key).toEqual(new Uint8Array([1]));
+      expect(state.item).not.toHaveProperty('voice_id');
     });
 
     test('put applies its single update atomically and removes legacy plaintext', async () => {

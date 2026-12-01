@@ -3,6 +3,7 @@ import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import {
   ExpectedPreferencesVersionSchema,
+  isPlainObject,
   llmMatchesReadSnapshot,
   LlmWriteContractSchema,
   normalizePreferences,
@@ -19,17 +20,31 @@ import { UserIdQuerySchema } from '../validation';
 import { sanitizeError } from '../utils/sanitize-error';
 
 // Validation schemas
-const UpdateProfileSchema = z.object({
-  user_id: z.string().min(1, 'user_id is required'),
-  expected_preferences_version: ExpectedPreferencesVersionSchema,
-  // Request metadata only: never written. Validated here so a malformed
-  // marker is a 400 before the handler runs.
-  llm_write_contract: LlmWriteContractSchema,
-  username: z.string().optional(),
-  avatar_url: z.string().optional(),
-  native_language: z.string().optional(),
-  preferences: PreferencesSchema.optional(),
-});
+const UpdateProfileSchema = z.preprocess(
+  (value) => {
+    // Pre-cutover tabs echo an empty legacy `keys` object on unrelated preference
+    // saves. Drop only that empty object before strict validation; nonempty key
+    // material remains a strict 400 rather than plaintext the server accepts.
+    if (!isPlainObject(value) || value.llm_write_contract !== undefined) return value;
+    if (!isPlainObject(value.preferences) || !isPlainObject(value.preferences.llm)) return value;
+    const keys = value.preferences.llm.keys;
+    if (!isPlainObject(keys) || Object.keys(keys).length > 0) return value;
+    const llm = { ...value.preferences.llm };
+    delete llm.keys;
+    return { ...value, preferences: { ...value.preferences, llm } };
+  },
+  z.object({
+    user_id: z.string().min(1, 'user_id is required'),
+    expected_preferences_version: ExpectedPreferencesVersionSchema,
+    // Request metadata only: never written. Validated here so a malformed
+    // marker is a 400 before the handler runs.
+    llm_write_contract: LlmWriteContractSchema,
+    username: z.string().optional(),
+    avatar_url: z.string().optional(),
+    native_language: z.string().optional(),
+    preferences: PreferencesSchema.optional(),
+  }),
+);
 
 const createProfilesRoute = (env: Env) => {
   console.debug('Creating profiles route with env:', env ? 'provided' : 'not provided');

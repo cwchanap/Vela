@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { LLM_PROVIDERS } from '@vela/common/contracts/llm';
+import { LLM_PROVIDERS } from '@vela/common';
 import {
   isPlainObject,
   PreferencesSchema,
@@ -57,6 +57,7 @@ export function sanitizeLegacyPreferencesForRead(preferences: unknown) {
 }
 
 export function legacyLlmMatchesReadSnapshot(sentLlm: unknown, storedPreferences: unknown) {
-  const readLlm = sanitizeLegacyPreferencesForRead(storedPreferences)?.preferences.llm;
+  const storedLlm = isPlainObject(storedPreferences) ? storedPreferences.llm : undefined;
+  const readLlm = sanitizeLegacyPreferencesForRead({ llm: storedLlm })?.preferences.llm;
   return isDeepStrictEqual(sentLlm, readLlm);
 }

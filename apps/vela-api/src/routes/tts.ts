@@ -573,7 +573,7 @@ const createTTSRoute = (env: Env) => {
             );
           }
           console.error('Save TTS credential failed', sanitizeError(error, 'credential_store'));
-          return c.json(CREDENTIAL_SERVICE_ERROR, 503);
+          return c.json({ ...CREDENTIAL_SERVICE_ERROR, mutationOutcome: 'unknown' }, 503);
         }
       } else {
         let existing;
@@ -633,7 +633,7 @@ const createTTSRoute = (env: Env) => {
           });
         } catch (error) {
           console.error('Retain TTS credential failed', sanitizeError(error, 'credential_store'));
-          return c.json(CREDENTIAL_SERVICE_ERROR, 503);
+          return c.json({ ...CREDENTIAL_SERVICE_ERROR, mutationOutcome: 'unknown' }, 503);
         }
         if (retention === 'stale') {
           return c.json(
@@ -664,7 +664,7 @@ const createTTSRoute = (env: Env) => {
       await ttsSettingsDB.deleteKey(userId);
     } catch (error) {
       console.error('Delete TTS credential failed', sanitizeError(error, 'credential_store'));
-      return c.json(CREDENTIAL_SERVICE_ERROR, 503);
+      return c.json({ ...CREDENTIAL_SERVICE_ERROR, mutationOutcome: 'unknown' }, 503);
     }
     return c.json({ success: true });
   });
