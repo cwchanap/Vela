@@ -6,9 +6,9 @@
     "dev:extension-test": "bun run dev",
     "build": "NODE_ENV=production bun build src/index.ts --outdir dist --target bun --minify --sourcemap",
     "test": "bun run test:unit",
-    "test:unit": "bun test",
-    "test:watch": "bun test --watch",
-    "test:coverage": "bun test --coverage",
+    "test:unit": "bun test --isolate",
+    "test:watch": "bun test --isolate --watch",
+    "test:coverage": "bun test --isolate --coverage",
     "compile": "tsc --noEmit"
   },
   "devDependencies": {

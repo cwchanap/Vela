@@ -80,6 +80,9 @@ jobs:
   api-tests:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
+    env:
+      # API suites replace modules with file-specific mocks.
+      BUN_VERSION: '1.4.4'
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -98,13 +101,8 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Run API unit tests with coverage
-        shell: bash
-        # Single run: bun has no --exclude flag (it's silently ignored), and
-        # bunfig.toml regenerates coverage for every `bun test`, so a second
-        # `||` command would clobber lcov.info with a narrower report.
-        run: |
-          cd apps/vela-api
-          bun test --coverage
+        working-directory: apps/vela-api
+        run: bun run test:coverage
 
       - name: Check coverage file exists (api)
         run: |

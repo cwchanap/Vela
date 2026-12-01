@@ -2,6 +2,12 @@
 
 A Hono-based API for the Vela Japanese Learning App, migrated from the original worker code.
 
+## Testing
+
+Use Bun 1.4.4 to match the API CI job. Run `bun run test:unit` or
+`bun run test:coverage` from this directory. Both commands isolate test files
+so module mocks stay within their own suites.
+
 ## Features
 
 - **LLM Chat API**: Google Gemini, OpenAI, Anthropic, and OpenRouter chat generation (requires authentication)

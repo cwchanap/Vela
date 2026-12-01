@@ -1,5 +1,15 @@
 import { z } from 'zod';
-import { LLM_PROVIDERS } from '@vela/common/contracts/llm';
+import { LLM_PROVIDERS, parseExpectedGeneration } from '@vela/common/contracts/llm';
+
+export function parseCredentialGeneration(value: unknown) {
+  // Mutation requests use decimal strings so JSON rounding cannot change the fence.
+  if (value !== null && typeof value !== 'string') return undefined;
+  try {
+    return parseExpectedGeneration(value);
+  } catch {
+    return undefined;
+  }
+}
 
 // Chat History Schemas
 export const ChatThreadModelSchema = z.object({
