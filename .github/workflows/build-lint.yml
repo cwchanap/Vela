@@ -36,6 +36,9 @@ jobs:
       - name: Run linter
         run: bun run lint
 
+      - name: Run shared common unit tests
+        run: bun --cwd=packages/common run test:unit
+
       - name: Write synthetic production env files
         # These files mirror the VITE_* key sets that inject-env.ts generates
         # after a CDK deploy. CI has no cdk-outputs.json, so the same shape is
