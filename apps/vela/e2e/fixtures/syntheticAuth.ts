@@ -2,15 +2,16 @@ import { test as base, expect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import {
   ExpectedPreferencesVersionSchema,
-  llmMatchesReadSnapshot,
   normalizePreferences,
   PREFERENCES_READ_CONTRACT,
-  PreferencesSchema,
-  preserveStoredLlm,
   replacesLlm,
-  sanitizePreferencesForRead,
 } from '../../../vela-api/src/profile-preferences';
 import type { BrowserContext, Page, Route } from '@playwright/test';
+import {
+  legacyLlmMatchesReadSnapshot,
+  parseLegacyPreferences,
+  sanitizeLegacyPreferencesForRead,
+} from './legacyProfilePreferences';
 import {
   SYNTHETIC_COGNITO_ENV,
   SYNTHETIC_USER_A,
@@ -309,7 +310,7 @@ const profileResponse = (
 ) => {
   const { preferences_read_contract: _stored, ...stored } = profile;
   const contract = contractOverride !== undefined ? contractOverride : state.readContract;
-  const sanitized = sanitizePreferencesForRead(profile.preferences);
+  const sanitized = sanitizeLegacyPreferencesForRead(profile.preferences);
   if (!sanitized) return stored;
   const payload = {
     ...stored,
@@ -445,9 +446,9 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
     if (body.preferences !== undefined) {
       if (body.expected_preferences_version === undefined)
         return jsonResponse(route, { error: 'Reload your profile' }, 428);
-      const parsed = PreferencesSchema.safeParse(body.preferences);
-      if (!parsed.success) return jsonResponse(route, { error: 'Invalid preferences' }, 400);
-      parsedPreferences = parsed.data as Record<string, unknown>;
+      const parsed = parseLegacyPreferences(body.preferences);
+      if (!parsed) return jsonResponse(route, { error: 'Invalid preferences' }, 400);
+      parsedPreferences = parsed;
       // A tab that read an older API cannot prove its LLM snapshot is
       // complete; refuse changed llm before touching storage, while letting
       // old tabs sending unchanged cached llm save unrelated preferences.
@@ -455,7 +456,7 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
         const existing = state.profiles.get(userId);
         if (
           parsedPreferences.llm !== undefined &&
-          !llmMatchesReadSnapshot(parsedPreferences.llm, existing?.preferences)
+          !legacyLlmMatchesReadSnapshot(parsedPreferences.llm, existing?.preferences)
         ) {
           return jsonResponse(route, { error: 'Reload the app before saving LLM settings' }, 428);
         }
@@ -468,7 +469,9 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
       if (body.expected_preferences_version !== (profile.preferences_version ?? null))
         return jsonResponse(route, { error: 'Preferences changed elsewhere' }, 409);
       const next: Record<string, unknown> = normalizePreferences(parsedPreferences);
-      preserveStoredLlm(next, profile.preferences);
+      if (next.llm === undefined && Object.hasOwn(profile.preferences, 'llm')) {
+        next.llm = profile.preferences.llm;
+      }
       profile.preferences = next;
       profile.preferences_version = randomUUID();
     }
