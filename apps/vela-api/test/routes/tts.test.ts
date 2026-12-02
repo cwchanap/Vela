@@ -1821,12 +1821,17 @@ describe('TTS Route', () => {
         body: JSON.stringify({
           provider: 'elevenlabs',
           apiKey: 'test-api-key',
+          expectedGeneration: null,
           voiceId: '21m00Tcm4TlvDq8ikWAM',
           model: 'gpt-realtime-2.1-mini',
         }),
       });
 
       expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({
+        error: 'Unsupported TTS model',
+        code: 'tts_invalid_provider_configuration',
+      });
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
     });
 
