@@ -1,7 +1,7 @@
 import { Stack, StackProps, Duration } from 'aws-cdk-lib';
 import { Function, Runtime, Code } from 'aws-cdk-lib/aws-lambda';
 import { RestApi, LambdaIntegration, Cors } from 'aws-cdk-lib/aws-apigateway';
-import { Policy, PolicyStatement, Effect } from 'aws-cdk-lib/aws-iam';
+import { PolicyStatement, Effect } from 'aws-cdk-lib/aws-iam';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { AuthStack } from './auth-stack';
@@ -105,26 +105,29 @@ export class ApiStack extends Stack {
     if (!apiLambdaRole) {
       throw new Error('VelaApiFunction must have a role for credential permissions');
     }
-    new Policy(this, 'VelaApiCredentialsPolicy', {
-      roles: [apiLambdaRole],
-      statements: [
-        new PolicyStatement({
-          effect: Effect.ALLOW,
-          actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem', 'dynamodb:Query'],
-          resources: [database.llmCredentialsTable.tableArn],
-        }),
-        new PolicyStatement({
-          effect: Effect.ALLOW,
-          actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
-          resources: [database.ttsSettingsTable.tableArn],
-        }),
-        new PolicyStatement({
-          effect: Effect.ALLOW,
-          actions: ['kms:Encrypt', 'kms:Decrypt'],
-          resources: [database.credentialsKmsKey.keyArn],
-        }),
-      ],
-    });
+    // Keep these statements on the Lambda's existing role policy so the same
+    // deploy cannot update the function before the narrower grants attach.
+    apiLambda.addToRolePolicy(
+      new PolicyStatement({
+        effect: Effect.ALLOW,
+        actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem', 'dynamodb:Query'],
+        resources: [database.llmCredentialsTable.tableArn],
+      }),
+    );
+    apiLambda.addToRolePolicy(
+      new PolicyStatement({
+        effect: Effect.ALLOW,
+        actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
+        resources: [database.ttsSettingsTable.tableArn],
+      }),
+    );
+    apiLambda.addToRolePolicy(
+      new PolicyStatement({
+        effect: Effect.ALLOW,
+        actions: ['kms:Encrypt', 'kms:Decrypt'],
+        resources: [database.credentialsKmsKey.keyArn],
+      }),
+    );
 
     apiLambda.addToRolePolicy(
       new PolicyStatement({

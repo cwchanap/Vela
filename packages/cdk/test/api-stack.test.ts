@@ -214,20 +214,15 @@ describe('ApiStack', () => {
     expect(lambdaRoleLogicalId).toMatch(/^VelaApiFunctionServiceRole/);
     expect(template.findResources('AWS::IAM::Role')[lambdaRoleLogicalId]).toBeDefined();
 
-    const credentialPolicies = Object.entries(template.findResources('AWS::IAM::Policy')).filter(
-      ([logicalId]) => logicalId.startsWith('VelaApiCredentialsPolicy'),
-    );
-    expect(credentialPolicies).toHaveLength(1);
-    const credentialPolicy = credentialPolicies[0]?.[1];
-    expect(credentialPolicy?.Properties?.Roles).toEqual([{ Ref: lambdaRoleLogicalId }]);
-
-    const statements: Array<{
+    const attachedStatements: Array<{
       Action?: string | string[];
       Effect?: string;
       Resource?: unknown;
-    }> = credentialPolicy?.Properties?.PolicyDocument?.Statement ?? [];
-    expect(statements).toHaveLength(3);
-    const normalizedStatements = statements.map((statement) => ({
+    }> = Object.values(template.findResources('AWS::IAM::Policy'))
+      .filter((policy) => JSON.stringify(policy.Properties?.Roles).includes(lambdaRoleLogicalId))
+      .flatMap((policy) => policy.Properties?.PolicyDocument?.Statement ?? []);
+    expect(attachedStatements.length).toBeGreaterThan(0);
+    const normalizedStatements = attachedStatements.map((statement) => ({
       ...statement,
       Action: Array.isArray(statement.Action) ? [...statement.Action].sort() : [statement.Action],
       Resource: Array.isArray(statement.Resource) ? statement.Resource : [statement.Resource],
@@ -260,9 +255,6 @@ describe('ApiStack', () => {
         Resource: [{ 'Fn::ImportValue': expect.stringMatching(/VelaTTSSettingsTable/) }],
       },
     ]);
-    const attachedStatements = Object.values(template.findResources('AWS::IAM::Policy'))
-      .filter((policy) => JSON.stringify(policy.Properties?.Roles).includes(lambdaRoleLogicalId))
-      .flatMap((policy) => policy.Properties?.PolicyDocument?.Statement ?? []);
     const allTtsGrants = attachedStatements.filter((statement: { Resource?: unknown }) =>
       JSON.stringify(statement.Resource).includes('VelaTTSSettingsTable'),
     );

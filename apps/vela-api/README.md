@@ -176,7 +176,8 @@ Most endpoints maintain their existing frontend interface. The server-side BYOK 
 Authenticated `GET /api/tts/settings/selection` returns only `provider`, `model`,
 `voiceId`, and `hasApiKey`, with a strongly consistent, private no-store read.
 It excludes the revocation generation and key material, so cached-audio lookup
-and same-provider settings-only retention remain usable if a corrupt fence
-prevents `GET /api/tts/settings` from returning credential status. It is not a
-precondition for a key save: those still require a valid generation from the
-status endpoint, and DELETE remains fail-closed.
+remains usable if a corrupt fence prevents `GET /api/tts/settings` from
+returning credential status. It is not a precondition for a key save: those
+still require a valid generation from the status endpoint. A corrupt fence also
+fails closed for same-provider settings-only retention (409) and DELETE (503);
+both require a valid generation or a repaired row.

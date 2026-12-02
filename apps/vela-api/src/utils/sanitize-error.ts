@@ -33,6 +33,14 @@ const SAFE_ERROR_NAMES = new Set([
   'KMSInvalidStateException',
   'LimitExceededException',
   'NotFoundException',
+  // Stable DynamoDB error names. Messages remain excluded.
+  'ResourceNotFoundException',
+  'ValidationException',
+  'ProvisionedThroughputExceededException',
+  'TransactionCanceledException',
+  'InternalServerError',
+  'ServiceUnavailableException',
+  'ConditionalCheckFailedException',
 ]);
 
 export function extractErrorName(error: unknown): string {

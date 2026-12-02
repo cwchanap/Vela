@@ -66,14 +66,11 @@ const createProfilesRoute = (env: Env) => {
         return c.json({ error: "Forbidden: Cannot access another user's profile" }, 403);
       }
 
-      console.log('Fetching profile for user_id:', user_id);
-
       // Try to get existing profile
       let profile = await profilesDB.get(user_id);
 
       // If profile doesn't exist, create it
       if (!profile) {
-        console.log('Profile not found for user_id, creating new one:', user_id);
         const defaultPreferences = normalizePreferences({});
         const newProfile: Profile = {
           user_id,

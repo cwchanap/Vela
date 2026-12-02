@@ -172,6 +172,16 @@ export function storedRevocationGeneration(
   if (!item || !Object.hasOwn(item, 'revocation_generation')) return null;
   const value = item.revocation_generation;
   if (value instanceof ExactDynamoNumber) return exactGeneration(value.value);
+  // Older Lambda-runtime SDKs may only accept a boolean wrapNumbers flag and
+  // return their own { value: string } wrapper instead of our exact class.
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'value' in value &&
+    typeof (value as { value: unknown }).value === 'string'
+  ) {
+    return exactGeneration((value as { value: string }).value);
+  }
   if (typeof value === 'number' && isRevocationGeneration(value)) return value;
   throw new Error('Invalid credential generation');
 }
@@ -1119,10 +1129,12 @@ export const llmCredentials = {
     encrypted_api_key: Uint8Array;
     expectedGeneration: RevocationGeneration;
   }): Promise<void> {
+    // Validate required user_id before the storage catch so caller input errors
+    // are not misclassified as DynamoDB failures.
+    if (!credential.user_id || typeof credential.user_id !== 'string') {
+      throw new Error('user_id is required and must be a string');
+    }
     try {
-      if (!credential.user_id || typeof credential.user_id !== 'string') {
-        throw new Error('user_id is required and must be a string');
-      }
       const now = Date.now();
       const condition = generationCondition(credential.expectedGeneration);
       const command = new UpdateCommand({

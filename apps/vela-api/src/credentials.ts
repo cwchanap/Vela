@@ -20,11 +20,20 @@ const MAX_API_KEY_BYTES = 4096;
 
 let kmsClient: KMSClient | null = null;
 
+function kmsRegionFromArn(keyArn: string): string | undefined {
+  const match = /^arn:[^:]+:kms:([^:]+):/.exec(keyArn);
+  return match?.[1];
+}
+
 function getKmsClient(): KMSClient {
   // Constructing the client lazily keeps module import side-effect free and
   // allows tests/Lambda to supply AWS configuration before first use.
   if (!kmsClient) {
-    kmsClient = new KMSClient({ region: process.env.AWS_REGION || 'us-east-1' });
+    // The key ARN is authoritative for the local .env that sets DDB_REGION but
+    // leaves AWS_REGION unset; a mismatched default region would fail every
+    // credential save.
+    const region = kmsRegionFromArn(getKmsKeyArn()) ?? process.env.AWS_REGION ?? 'us-east-1';
+    kmsClient = new KMSClient({ region });
   }
   return kmsClient;
 }
