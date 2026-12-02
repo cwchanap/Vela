@@ -283,14 +283,16 @@ describe('normalizeLlmRequest — thinking/effort resolution', () => {
 });
 
 describe('normalizeLlmRequest — provider validation', () => {
-  test('rejects an unsupported provider', () => {
-    const result = normalizeLlmRequest({ provider: 'chutes', prompt: 'hi' });
+  test('rejects an unsupported provider without reflecting the rejected value', () => {
+    const rejected = 'attacker-controlled-provider-value';
+    const result = normalizeLlmRequest({ provider: rejected, prompt: 'hi' });
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.status).toBe(400);
-      expect(result.error).toContain('chutes');
+      expect(result.error).toContain('Unsupported provider');
       expect(result.error).toContain('openrouter');
+      expect(result.error).not.toContain(rejected);
     }
   });
 });

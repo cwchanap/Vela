@@ -45,7 +45,7 @@ export function normalizeLlmRequest(input: NormalizeLlmInput): NormalizeLlmResul
     return {
       ok: false,
       status: 400,
-      error: `Unsupported provider '${input.provider}'. Supported providers: ${LLM_PROVIDERS.join(', ')}.`,
+      error: `Unsupported provider. Supported providers: ${LLM_PROVIDERS.join(', ')}.`,
     };
   }
 

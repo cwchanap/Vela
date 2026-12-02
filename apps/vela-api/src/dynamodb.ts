@@ -1053,8 +1053,6 @@ export interface LlmCredentialRecord {
   provider: string;
   encrypted_api_key: Uint8Array;
   revocation_generation?: RevocationGeneration;
-  created_at?: number;
-  updated_at?: number;
 }
 
 export const llmCredentials = {
@@ -1103,6 +1101,8 @@ export const llmCredentials = {
         TableName: TABLE_NAMES.LLM_CREDENTIALS,
         Key: { user_id: userId, provider },
         ConsistentRead: true,
+        ProjectionExpression: 'user_id, #provider, encrypted_api_key, revocation_generation',
+        ExpressionAttributeNames: { '#provider': 'provider' },
       });
       const response = await credentialReadClient.send(command);
       const item = response.Item as LlmCredentialRecord | undefined;
@@ -1158,6 +1158,9 @@ export const llmCredentials = {
   },
 
   async delete(userId: string, provider: string): Promise<void> {
+    if (!userId || typeof userId !== 'string') {
+      throw new Error('user_id is required and must be a string');
+    }
     await removeCredential(
       TABLE_NAMES.LLM_CREDENTIALS,
       { user_id: userId, provider },
@@ -1180,6 +1183,12 @@ interface TTSSSettings {
 /** Result of retaining a stored key without rewriting it. */
 export type TtsKeyRetentionResult = 'retained' | 'stale';
 
+const TTS_SETTINGS_READ_PROJECTION = {
+  ProjectionExpression:
+    'user_id, #provider, encrypted_api_key, api_key, voice_id, #model, revocation_generation',
+  ExpressionAttributeNames: { '#provider': 'provider', '#model': 'model' },
+};
+
 export const ttsSettings = {
   async getSettings(userId: string) {
     try {
@@ -1188,9 +1197,7 @@ export const ttsSettings = {
           TableName: TABLE_NAMES.TTS_SETTINGS,
           Key: { user_id: userId },
           ConsistentRead: true,
-          ProjectionExpression:
-            'user_id, #provider, encrypted_api_key, api_key, voice_id, #model, revocation_generation, created_at, updated_at',
-          ExpressionAttributeNames: { '#provider': 'provider', '#model': 'model' },
+          ...TTS_SETTINGS_READ_PROJECTION,
         }),
       );
       return response.Item;
@@ -1205,6 +1212,7 @@ export const ttsSettings = {
         TableName: TABLE_NAMES.TTS_SETTINGS,
         Key: { user_id: userId },
         ConsistentRead: true,
+        ...TTS_SETTINGS_READ_PROJECTION,
       });
       const response = await credentialReadClient.send(command);
       if (response.Item && Object.hasOwn(response.Item, 'revocation_generation')) {
