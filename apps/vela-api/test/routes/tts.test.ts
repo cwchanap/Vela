@@ -388,6 +388,40 @@ describe('TTS Route', () => {
       expect(mockCreateTTSProvider).not.toHaveBeenCalled();
     });
 
+    test('logs a sanitized corrupt fence when blank-key retention conflicts before the write', async () => {
+      mockTtsSettingsDB.getSettings.mockResolvedValue({
+        user_id: 'test-user-id',
+        provider: 'elevenlabs',
+        encrypted_api_key: ciphertextFor('synthetic-key'),
+        voice_id: 'ErXwobaYiN019PkySvjV',
+        model: 'eleven_v4',
+        revocation_generation: 'corrupt',
+      });
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const res = await createTestApp().request('/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: 'elevenlabs',
+            expectedGeneration: null,
+            voiceId: 'new-voice',
+            model: 'eleven_v4',
+          }),
+        });
+
+        expect(res.status).toBe(409);
+        expect(errorSpy).toHaveBeenCalledWith('Read TTS credential generation failed', {
+          operation: 'credential_store',
+          errorName: 'Error',
+          category: 'credential_store',
+        });
+        expect(mockTtsSettingsDB.putRetainingKey).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
     test('reports an absent generation with private no-store caching', async () => {
       mockTtsSettingsDB.get.mockResolvedValueOnce(null);
       const app = createTestApp();

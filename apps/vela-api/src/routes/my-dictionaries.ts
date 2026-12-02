@@ -209,12 +209,7 @@ app.delete('/:sentenceId', async (c) => {
 app.post('/analyze', async (c) => {
   try {
     const authenticatedUserId = c.get('userId');
-    const authenticatedUserEmail = c.get('userEmail');
-
-    // Keep backward compatibility for existing dictionary records keyed by email.
-    const dictionaryUserId = authenticatedUserEmail || authenticatedUserId;
-
-    if (!dictionaryUserId) {
+    if (!authenticatedUserId) {
       return c.json({ error: 'Unauthorized' }, 401);
     }
 
@@ -281,9 +276,6 @@ app.post('/analyze', async (c) => {
       messages,
     } = normalized.value;
 
-    if (!authenticatedUserId) {
-      return c.json({ error: 'Unauthorized' }, 401);
-    }
     let apiKey: string | null;
     try {
       // Credentials are scoped to the verified Cognito subject. The email-first

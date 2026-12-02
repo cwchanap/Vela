@@ -44,6 +44,73 @@ Send chat requests to LLM providers (Google Gemini, OpenAI, Anthropic, or OpenRo
 - Credentials: the authenticated user's saved provider credential is resolved on the server. Request-body `apiKey` is rejected; a missing credential returns 400 with `llm_not_configured`, and no shared server-funded fallback is used.
 - Responds with `{ "text": string, "usage": { "inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens" } }`. Vendor payloads, thinking traces, and API keys are never echoed.
 
+### LLM Credential API
+
+**Requires Authentication**: Valid Cognito ID token in the `Authorization: Bearer <token>` header. Responses expose metadata only; a submitted key is never returned.
+
+**GET /api/credentials/llm**
+
+Returns the caller's provider configuration state with `Cache-Control: private, no-store`:
+
+```json
+{
+  "configuredProviders": ["openai"],
+  "revocationGenerations": {
+    "google": null,
+    "openai": 0,
+    "anthropic": null,
+    "openrouter": null
+  }
+}
+```
+
+**PUT /api/credentials/llm/:provider**
+
+Save or replace the caller's key for one provider (`google`, `openai`, `anthropic`, or `openrouter`). The key is encrypted with KMS before storage. `expectedGeneration` must be the generation returned by the status read (`null` for an unfenced or absent slot); a stale generation returns 409 instead of overwriting a newer credential state.
+
+```json
+{
+  "apiKey": "provider-api-key",
+  "expectedGeneration": null
+}
+```
+
+Returns `{ "provider": "openai", "configured": true }`.
+
+**DELETE /api/credentials/llm/:provider**
+
+Remove the caller's key for one provider and advance that slot's revocation generation so saves racing the removal cannot resurrect superseded plaintext. Returns `{ "provider": "openai", "configured": false }`.
+
+### TTS Settings API
+
+**Requires Authentication**: Valid Cognito ID token in the `Authorization: Bearer <token>` header. TTS credentials are independent from LLM credentials, even for the same provider.
+
+**GET /api/tts/settings**
+
+Returns metadata-only TTS settings with `Cache-Control: private, no-store`: `provider`, `model`, `voiceId`, `hasApiKey`, and `revocationGeneration`. Key material is never included.
+
+**GET /api/tts/settings/selection**
+
+Returns only `provider`, `model`, `voiceId`, and `hasApiKey`. This fence-independent selection read lets cached audio remain available when the credential fence itself is corrupt.
+
+**POST /api/tts/settings**
+
+Save TTS provider settings. A nonempty `apiKey` is KMS-encrypted and replaces the stored TTS credential; a blank or omitted key retains the existing ciphertext only when it belongs to the same provider. `expectedGeneration` is required and stale generations return 409.
+
+```json
+{
+  "provider": "openai",
+  "apiKey": "provider-api-key",
+  "expectedGeneration": null,
+  "voiceId": "alloy",
+  "model": "gpt-realtime-2.1-mini"
+}
+```
+
+**DELETE /api/tts/settings/key**
+
+Remove TTS credential material while preserving provider/model/voice settings. The revocation generation advances so a concurrent settings save cannot retain or replay the removed key. Returns `{ "success": true }`.
+
 ### Chat History API
 
 **Requires Authentication**: All endpoints require a valid Cognito ID token in the `Authorization: Bearer <token>` header. The authenticated user's ID is derived from the token — the API accepts no user id parameter and ignores any `UserId`/`Timestamp` sent by the client in favour of server-side values.
@@ -146,6 +213,22 @@ LLM provider keys are user-supplied through the authenticated Settings credentia
 
 Local development allows generated browser-extension origins when no extension IDs are configured.
 Production deploys must set `CORS_ALLOWED_EXTENSION_IDS` for the published extension.
+
+## Legacy credential cleanup
+
+`scripts/remove-legacy-api-keys.ts` removes retired plaintext credential fields without reading or printing their values: `preferences.llm.keys` and `preferences.llm_keys` in the profiles table, plus `api_key` in the TTS settings table. It uses strongly consistent scans and conditional REMOVE-only writes, reports aggregate counts only, and pins production runs to a 12-digit AWS account.
+
+Run it from the repository root. First perform a dry run:
+
+```bash
+bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
+  --region us-east-1 \
+  --profiles-table vela-profiles \
+  --tts-table vela-tts-settings \
+  --expected-account 123456789012
+```
+
+After reviewing the dry-run counts, repeat the same command with `--apply`, then run one final dry run and require zero remaining legacy fields. `--endpoint` is restricted to explicit loopback HTTP URLs for DynamoDB Local fixture runs.
 
 ## Development
 

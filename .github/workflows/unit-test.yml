@@ -80,9 +80,6 @@ jobs:
   api-tests:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
-    env:
-      # API suites replace modules with file-specific mocks.
-      BUN_VERSION: '1.4.4'
     steps:
       - name: Checkout code
         uses: actions/checkout@v7

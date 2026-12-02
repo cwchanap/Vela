@@ -340,6 +340,71 @@ describe('real SDK credential wire attempts', () => {
     }
   });
 
+  test('LLM credential reads omit numeric timestamps', async () => {
+    const itemKey: Item = { user_id: { S: 'user-a' }, provider: { S: 'openai' } };
+    const key = `vela-llm-credentials:${JSON.stringify(itemKey)}`;
+    rows.set(key, {
+      ...itemKey,
+      encrypted_api_key: { B: 'AQ==' },
+      revocation_generation: { N: '0' },
+      created_at: { N: '111' },
+      updated_at: { N: '222' },
+    });
+
+    const item = await llmCredentials.get('user-a', 'openai');
+    expect(item).toMatchObject({
+      user_id: 'user-a',
+      provider: 'openai',
+      revocation_generation: 0,
+    });
+    expect(item).not.toHaveProperty('created_at');
+    expect(item).not.toHaveProperty('updated_at');
+  });
+
+  test('TTS credential reads omit numeric timestamps', async () => {
+    const itemKey: Item = { user_id: { S: 'user-a' } };
+    const key = `vela-tts-settings:${JSON.stringify(itemKey)}`;
+    rows.set(key, {
+      ...itemKey,
+      provider: { S: 'openai' },
+      encrypted_api_key: { B: 'AQ==' },
+      voice_id: { S: 'alloy' },
+      model: { S: 'model' },
+      revocation_generation: { N: '0' },
+      created_at: { N: '111' },
+      updated_at: { N: '222' },
+    });
+
+    const settings = await ttsSettings.getSettings('user-a');
+    expect(settings).toMatchObject({
+      user_id: 'user-a',
+      provider: 'openai',
+      voice_id: 'alloy',
+      model: 'model',
+    });
+    expect(settings).not.toHaveProperty('created_at');
+    expect(settings).not.toHaveProperty('updated_at');
+
+    const fencedSettings = await ttsSettings.get('user-a');
+    expect(fencedSettings).toMatchObject({
+      user_id: 'user-a',
+      provider: 'openai',
+      voice_id: 'alloy',
+      model: 'model',
+      revocation_generation: 0,
+    });
+    expect(fencedSettings).not.toHaveProperty('created_at');
+    expect(fencedSettings).not.toHaveProperty('updated_at');
+  });
+
+  test('LLM credential removal validates user_id before any wire request', async () => {
+    reads = 0;
+    updates = 0;
+    await expect(llmCredentials.delete('', 'openai')).rejects.toThrow('user_id is required');
+    expect(reads).toBe(0);
+    expect(updates).toBe(0);
+  });
+
   test('wire generation comparison preserves DynamoDB decimal precision', async () => {
     const itemKey: Item = { user_id: { S: 'user-a' }, provider: { S: 'openai' } };
     const key = `vela-llm-credentials:${JSON.stringify(itemKey)}`;

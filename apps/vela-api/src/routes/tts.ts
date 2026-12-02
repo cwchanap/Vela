@@ -599,7 +599,11 @@ const createTTSRoute = (env: Env) => {
         let fenceCurrent = false;
         try {
           fenceCurrent = storedRevocationGeneration(existing) === expectedGeneration;
-        } catch {
+        } catch (error) {
+          console.error(
+            'Read TTS credential generation failed',
+            sanitizeError(error, 'credential_store'),
+          );
           fenceCurrent = false;
         }
         if (!fenceCurrent) {

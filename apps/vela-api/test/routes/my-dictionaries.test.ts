@@ -954,6 +954,20 @@ describe('My Dictionaries Route', () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
+    test('returns 401 before body validation when userId is missing despite a legacy email', async () => {
+      mockAuthConfig.userId = '';
+      mockAuthConfig.userEmail = 'test@example.com';
+
+      const app = createTestApp();
+      const res = await app.request(analyzeRequest('not-valid-json'));
+
+      expect(res.status).toBe(401);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toBe('Unauthorized');
+      expect(mockResolveLlmApiKey).not.toHaveBeenCalled();
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
     test('returns 401 before any upstream call when unauthenticated', async () => {
       mockAuthConfig.userId = '';
       mockAuthConfig.userEmail = '';
