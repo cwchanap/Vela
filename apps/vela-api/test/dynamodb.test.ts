@@ -30,7 +30,9 @@ const globalMock = globalThis as typeof globalThis & {
   __dynamoMockGetCommand?: ReturnType<typeof vi.fn>;
   __dynamoMockUpdateCommand?: ReturnType<typeof vi.fn>;
   __dynamoMockDeleteCommand?: ReturnType<typeof vi.fn>;
+  __dynamoDocumentClientBases?: Array<{ client: unknown; config?: TranslateConfig }>;
 };
+globalMock.__dynamoDocumentClientBases = [];
 
 vi.mock('@aws-sdk/client-dynamodb', () => ({
   DynamoDBClient: vi.fn().mockImplementation(() => ({})),
@@ -39,6 +41,7 @@ vi.mock('@aws-sdk/client-dynamodb', () => ({
 vi.mock('@aws-sdk/lib-dynamodb', () => ({
   DynamoDBDocumentClient: {
     from: vi.fn((_client: unknown, config?: TranslateConfig) => {
+      globalMock.__dynamoDocumentClientBases?.push({ client: _client, config });
       const wrapNumbers = config?.unmarshallOptions?.wrapNumbers;
       if (typeof wrapNumbers === 'function') wrapCredentialNumber = wrapNumbers;
       return { send: (...args: any[]) => globalMock.__dynamoMockSend?.(...args) };
@@ -135,6 +138,19 @@ describe('DynamoDB Operations', () => {
     globalMock.__dynamoMockGetCommand = mockGetCommand;
     globalMock.__dynamoMockUpdateCommand = mockUpdateCommand;
     globalMock.__dynamoMockDeleteCommand = mockDeleteCommand;
+  });
+
+  test('uses isolated DynamoDB clients for exact-number credential operations', () => {
+    const bases = globalMock.__dynamoDocumentClientBases ?? [];
+    const ordinary = bases.find((entry) => entry.config === undefined);
+    const exactNumberClients = bases.filter(
+      (entry) => entry.config?.unmarshallOptions?.wrapNumbers,
+    );
+    expect(ordinary).toBeDefined();
+    expect(exactNumberClients).toHaveLength(2);
+    for (const entry of exactNumberClients) {
+      expect(entry.client).not.toBe(ordinary?.client);
+    }
   });
 
   describe('Saved Sentences', () => {
@@ -1641,6 +1657,10 @@ describe('DynamoDB Operations', () => {
             }
             const [rawAttribute, placeholder] = term.split(/\s*=\s*/);
             const attribute = resolveAttr(rawAttribute);
+            const values = input.ExpressionAttributeValues ?? {};
+            if (!Object.hasOwn(values, placeholder)) {
+              throw new Error(`Missing test condition value: ${placeholder}`);
+            }
             return state.item?.[attribute] === value(placeholder);
           });
           if (!holds) throw conditionalCheckFailed();
@@ -1752,6 +1772,27 @@ describe('DynamoDB Operations', () => {
         }),
       ).rejects.toThrow('Unsupported test condition');
       expect(state.item?.encrypted_api_key).toEqual(new Uint8Array([1]));
+      expect(state.item).not.toHaveProperty('voice_id');
+    });
+
+    test('the stateful TTS double rejects a missing equality binding', async () => {
+      const state = useStatefulTtsItem({
+        user_id: mockUserId,
+        provider: 'openai',
+        encrypted_api_key: new Uint8Array([1]),
+      });
+
+      await expect(
+        mockSend({
+          input: {
+            TableName: 'vela-tts-settings',
+            Key: { user_id: mockUserId },
+            UpdateExpression: 'SET voice_id = :voice_id',
+            ConditionExpression: 'revocation_generation = :expected_generation',
+            ExpressionAttributeValues: { ':voice_id': 'new-voice' },
+          },
+        }),
+      ).rejects.toThrow('Missing test condition value: :expected_generation');
       expect(state.item).not.toHaveProperty('voice_id');
     });
 
