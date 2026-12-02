@@ -1,4 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach, vi } from 'bun:test';
+import { KMSClient } from '@aws-sdk/client-kms';
 
 const mockLlmCredentials = {
   get: vi.fn(),
@@ -78,6 +79,19 @@ describe('credential encryption helpers', () => {
     } else {
       process.env.CREDENTIALS_KMS_KEY_ARN = originalKmsArn;
     }
+  });
+
+  test('constructs the KMS client in the key ARN region, not AWS_REGION', async () => {
+    const originalRegion = process.env.AWS_REGION;
+    process.env.AWS_REGION = 'eu-central-1';
+    try {
+      await encryptApiKey(context(), 'secret-api-key');
+    } finally {
+      if (originalRegion === undefined) delete process.env.AWS_REGION;
+      else process.env.AWS_REGION = originalRegion;
+    }
+
+    expect(KMSClient).toHaveBeenCalledWith({ region: 'us-east-1' });
   });
 
   test('encryptApiKey trims the submitted key and passes the exact encryption context', async () => {
@@ -337,6 +351,25 @@ describe('shared error sanitization', () => {
     expect(sanitized.errorName).toBe('InvalidCiphertextException');
     expect(JSON.stringify(sanitized)).not.toContain(SECRET_MARKER);
     expect(sanitized).not.toHaveProperty('errorMessage');
+  });
+
+  test('allows stable DynamoDB error names without exposing their messages', () => {
+    const SECRET_MARKER = 'sk-dynamodb-message-secret-XYZ';
+    for (const name of [
+      'ResourceNotFoundException',
+      'ValidationException',
+      'ProvisionedThroughputExceededException',
+      'TransactionCanceledException',
+      'InternalServerError',
+      'ServiceUnavailableException',
+      'ConditionalCheckFailedException',
+    ]) {
+      const error = new Error(`DynamoDB response included ${SECRET_MARKER}`);
+      error.name = name;
+      const sanitized = sanitizeError(error, 'dynamodb');
+      expect(sanitized.errorName).toBe(name);
+      expect(JSON.stringify(sanitized)).not.toContain(SECRET_MARKER);
+    }
   });
 
   test('extractErrorName reads Error and error-like names but falls back safely', () => {

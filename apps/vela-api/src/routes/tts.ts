@@ -531,7 +531,10 @@ const createTTSRoute = (env: Env) => {
       const expectedGeneration = parseCredentialGeneration(expectedGenerationInput);
       if (expectedGeneration === undefined) {
         return c.json(
-          ttsError('Invalid credential generation', 'tts_invalid_provider_configuration'),
+          ttsError(
+            'Invalid credential generation. Refresh your settings and try again.',
+            'tts_settings_conflict',
+          ),
           400,
         );
       }

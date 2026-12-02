@@ -646,8 +646,6 @@ describe('TTS Route', () => {
 
     test.each([
       -1,
-      0,
-      1,
       0.5,
       Number.MAX_SAFE_INTEGER + 1,
       '01',
@@ -674,18 +672,26 @@ describe('TTS Route', () => {
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
     });
 
-    test.each(['1.00000000000000001', '1e0'])(
-      'rejects raw numeric generation %s before KMS and storage',
-      async (numericToken) => {
+    test.each([0, 1])(
+      'accepts numeric generation %p from a status response',
+      async (expectedGeneration) => {
+        installFenceTtsStore({
+          user_id: 'test-user-id',
+          revocation_generation: expectedGeneration,
+        });
         const res = await createTestApp().request('/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: `{"provider":"elevenlabs","apiKey":"synthetic-key","expectedGeneration":${numericToken}}`,
+          body: JSON.stringify({
+            provider: 'elevenlabs',
+            apiKey: 'synthetic-key',
+            expectedGeneration,
+          }),
         });
-        expect(res.status).toBe(400);
-        expect(mockEncryptApiKey).not.toHaveBeenCalled();
-        expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
-        expect(mockTtsSettingsDB.get).not.toHaveBeenCalled();
+        expect(res.status).toBe(200);
+        expect(mockTtsSettingsDB.put).toHaveBeenCalledWith(
+          expect.objectContaining({ expectedGeneration }),
+        );
       },
     );
 
@@ -959,8 +965,8 @@ describe('TTS Route', () => {
         });
         expect(res.status).toBe(400);
         expect(await res.json()).toEqual({
-          error: 'Invalid credential generation',
-          code: 'tts_invalid_provider_configuration',
+          error: 'Invalid credential generation. Refresh your settings and try again.',
+          code: 'tts_settings_conflict',
         });
         expect(mockTtsSettingsDB.putRetainingKey).not.toHaveBeenCalled();
         expect(mockEncryptApiKey).not.toHaveBeenCalled();

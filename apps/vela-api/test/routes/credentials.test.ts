@@ -196,8 +196,6 @@ describe('LLM credential routes', () => {
 
   test.each([
     -1,
-    0,
-    1,
     0.5,
     Number.MAX_SAFE_INTEGER + 1,
     '01',
@@ -218,26 +216,22 @@ describe('LLM credential routes', () => {
     expect(mockLlmCredentials.put).not.toHaveBeenCalled();
   });
 
-  test.each(['1.00000000000000001', '1e0'])(
-    'rejects raw numeric generation %s before KMS and storage',
-    async (numericToken) => {
+  test.each([0, 1])(
+    'accepts numeric generation %p from a status response',
+    async (expectedGeneration) => {
       store.set(key('user-a', 'openai'), {
-        revocation_generation: 1,
+        revocation_generation: expectedGeneration,
         created_at: 0,
         updated_at: 0,
       });
-      const app = createTestApp();
-      const res = await app.request(
-        '/api/credentials/llm/openai',
-        authed('', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: `{"apiKey":"synthetic-key","expectedGeneration":${numericToken}}`,
-        }),
+      const res = await putCredential('/api/credentials/llm/openai', {
+        apiKey: 'synthetic-key',
+        expectedGeneration,
+      });
+      expect(res.status).toBe(200);
+      expect(mockLlmCredentials.put).toHaveBeenCalledWith(
+        expect.objectContaining({ expectedGeneration }),
       );
-      expect(res.status).toBe(400);
-      expect(mockEncryptApiKey).not.toHaveBeenCalled();
-      expect(mockLlmCredentials.put).not.toHaveBeenCalled();
     },
   );
 

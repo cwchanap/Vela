@@ -83,12 +83,19 @@ const LlmPreferencesReadSchema = z.preprocess((val) => {
   };
 }, LlmPreferencesSchema.optional().catch(undefined));
 
-// Writes that omit llm preserve only its sanitized non-secret projection.
+// Writes that omit llm preserve the stored subtree verbatim, removing only
+// credential fields. Sanitizing here would rewrite a provider/model this build
+// does not recognize (e.g. after a rollback) on an unrelated save.
 export const preserveStoredLlm = (next: Record<string, unknown>, stored: unknown) => {
   if (!isPlainObject(stored) || !('llm' in stored)) return;
   if (next.llm !== undefined) return;
-  const parsed = LlmPreferencesReadSchema.safeParse(stored.llm);
-  if (parsed.success && parsed.data !== undefined) next.llm = parsed.data;
+  if (!isPlainObject(stored.llm)) {
+    next.llm = stored.llm;
+    return;
+  }
+  const llm = { ...stored.llm };
+  delete llm.keys;
+  next.llm = llm;
 };
 
 const isSameJsonValue = (a: unknown, b: unknown): boolean => {

@@ -1295,6 +1295,30 @@ describe('DynamoDB Operations', () => {
       },
     );
 
+    test('reads an older SDK NumberValue wrapper as an exact generation', async () => {
+      mockSend.mockResolvedValueOnce({
+        Item: { revocation_generation: { value: '3' } },
+      });
+
+      await expect(llmCredentials.getRevocationGeneration(mockUserId, 'openai')).resolves.toBe(3);
+    });
+
+    test('llmCredentials.put rejects an empty user_id before touching DynamoDB', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      await expect(
+        llmCredentials.put({
+          user_id: '',
+          provider: 'openai',
+          encrypted_api_key: new Uint8Array([1]),
+          expectedGeneration: null,
+        }),
+      ).rejects.toThrow('user_id is required');
+      expect(errorSpy).not.toHaveBeenCalled();
+
+      errorSpy.mockRestore();
+    });
+
     test('paginates same-image presence and generation without returning ciphertext', async () => {
       mockSend
         .mockResolvedValueOnce({

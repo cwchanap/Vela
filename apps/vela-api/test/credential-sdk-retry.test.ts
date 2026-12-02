@@ -27,6 +27,7 @@ test('credential updates make a single real SDK wire attempt', () => {
     },
   );
   expect(result.error).toBeUndefined();
-  expect(result.stderr).toContain('pass');
+  expect(result.stderr).toMatch(/^\s*25 pass$/m);
+  expect(result.stderr).toMatch(/^\s*0 fail$/m);
   expect(result.status).toBe(0);
-}, 15000);
+}, 35000);

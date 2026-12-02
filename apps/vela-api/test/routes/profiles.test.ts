@@ -815,7 +815,7 @@ describe('Profiles Route', () => {
     expect(mockProfilesDb.update).not.toHaveBeenCalled();
   });
 
-  test('PUT /update without llm needs no write marker and keeps the raw stored subtree', async () => {
+  test('PUT /update without llm keeps the stored subtree except credential fields', async () => {
     const rawLlm = {
       keys: { google: 'kept' },
       thinking: { 'gemini-4-argon': 'high' },
@@ -841,12 +841,34 @@ describe('Profiles Route', () => {
     expect(res.status).toBe(200);
     expect(mockProfilesDb.update.mock.calls[0][1].preferences.llm).toEqual({
       thinking: rawLlm.thinking,
-      defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
+      defaultModel: rawLlm.defaultModel,
     });
     expect(JSON.stringify(mockProfilesDb.update.mock.calls[0][1].preferences.llm)).not.toContain(
       'kept',
     );
     expect(mockProfilesDb.update.mock.calls[0][1]).not.toHaveProperty('llm_write_contract');
+  });
+
+  test('PUT /update without llm preserves a malformed stored llm subtree', async () => {
+    mockProfilesDb.get.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { llm: 'corrupt' },
+    });
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { darkMode: true, llm: 'corrupt' },
+    });
+    const res = await createTestApp().request('/update', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: 'test-user',
+        expected_preferences_version: null,
+        preferences: { darkMode: true },
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect(mockProfilesDb.update.mock.calls[0][1].preferences.llm).toBe('corrupt');
   });
 
   test('GET / drops invalid darkMode values from stored profiles without 500', async () => {

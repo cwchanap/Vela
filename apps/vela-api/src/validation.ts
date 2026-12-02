@@ -2,8 +2,8 @@ import { z } from 'zod';
 import { LLM_PROVIDERS, parseExpectedGeneration } from '@vela/common/contracts/llm';
 
 export function parseCredentialGeneration(value: unknown) {
-  // Mutation requests use decimal strings so JSON rounding cannot change the fence.
-  if (value !== null && typeof value !== 'string') return undefined;
+  // Status responses carry the generation as a JSON number; decimal strings
+  // above 53 bits stay supported for lossless clients.
   try {
     return parseExpectedGeneration(value);
   } catch {

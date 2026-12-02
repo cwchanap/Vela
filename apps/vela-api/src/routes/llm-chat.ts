@@ -84,4 +84,8 @@ llmChat.post('/', async (c) => {
   }
 });
 
+// Temporary compatibility for pre-cutover clients: no server-key fallbacks
+// exist, so the legacy probe must report an empty list instead of 404ing.
+llmChat.get('/capabilities', (c) => c.json({ serverKeyProviders: [] }));
+
 export { llmChat };
