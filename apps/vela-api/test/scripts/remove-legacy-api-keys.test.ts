@@ -499,7 +499,14 @@ describe('remove-legacy-api-keys cleanup', () => {
       const call = callsByTable[tableName];
       const pageKey = { user_id: `${tableName}-page-1` };
       if (call === 1) return scanOutput([], 1, pageKey);
-      return scanOutput([], 1);
+      // Terminal pages carry rows too: a loop that stops after the last
+      // LastEvaluatedKey would drop them.
+      return tableName === PROFILES_TABLE
+        ? scanOutput(
+            [{ user_id: 'profile-terminal', preferences: { llm_keys: { google: 'secret' } } }],
+            1,
+          )
+        : scanOutput([{ user_id: 'tts-terminal', api_key: 'secret' }], 1);
     });
 
     const summary = await cleanupLegacyApiKeys(
@@ -509,6 +516,10 @@ describe('remove-legacy-api-keys cleanup', () => {
 
     expect(summary.profiles.scanned).toBe(2);
     expect(summary.tts.scanned).toBe(2);
+    expect(summary.profiles.rowsWithLegacyFields).toBe(1);
+    expect(summary.profiles.fields['preferences.llm_keys']).toBe(1);
+    expect(summary.tts.rowsWithLegacyFields).toBe(1);
+    expect(summary.tts.fields.api_key).toBe(1);
     const profileScans = scanInputs.filter((input) => input.TableName === PROFILES_TABLE);
     const ttsScans = scanInputs.filter((input) => input.TableName === TTS_TABLE);
     expect(profileScans).toHaveLength(2);
