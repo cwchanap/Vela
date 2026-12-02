@@ -119,8 +119,12 @@ const exactNumberReadOptions = {
   unmarshallOptions: { wrapNumbers: (value: string) => new ExactDynamoNumber(value) },
 };
 
-// Exact-number reads are idempotent, so they keep the default retry policy.
-export const credentialReadClient = DynamoDBDocumentClient.from(client, exactNumberReadOptions);
+// DynamoDBDocumentClient mutates client.config.translateConfig, so exact-number
+// reads need an isolated low-level client. Reads keep the default retry policy.
+export const credentialReadClient = DynamoDBDocumentClient.from(
+  new DynamoDBClient(clientConfig),
+  exactNumberReadOptions,
+);
 
 // Conditional credential writes must not be replayed after an ambiguous result.
 export const credentialClient = DynamoDBDocumentClient.from(
