@@ -19,7 +19,10 @@ const refetch = vi.fn();
 vi.mock('@/composables/queries/useConfiguredLlmProviders', () => ({
   useConfiguredLlmProviders: () => ({
     credentialStatusQuery: {
-      data: computed(() => ({ configuredProviders: configured.value })),
+      data: computed(() => ({
+        configuredProviders: configured.value,
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+      })),
       isError: error,
       isPending: pending,
       isSuccess: computed(() => hasData.value && !pending.value && !error.value),

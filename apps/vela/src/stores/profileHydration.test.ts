@@ -116,7 +116,10 @@ const installTransport = () => {
       return { profile: routeProfile() };
     }
     if (url.includes('credentials/llm')) {
-      return { configuredProviders: ['google', 'openrouter'] };
+      return {
+        configuredProviders: ['google', 'openrouter'],
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+      };
     }
     throw new Error(`unmocked request: ${url}`);
   });

@@ -18,9 +18,16 @@ import { useLLMSettingsStore } from '../../stores/llmSettings';
 import { useAuthStore } from '../../stores/auth';
 import * as llmModule from '../../services/llm';
 import { refreshCredentialMetadata } from '../../utils/credentialOperations';
-import type { LlmResponse, LlmUsage } from '@vela/common';
+import type { LlmCredentialStatus, LlmProvider, LlmResponse, LlmUsage } from '@vela/common';
 import type { ChatThreadSummaryDTO } from '../../services/chatHistoryService';
 import * as awsAmplify from 'aws-amplify/auth';
+
+const credentialStatusFixture = (
+  configuredProviders: LlmProvider[] = ['google', 'openai', 'anthropic', 'openrouter'],
+): LlmCredentialStatus => ({
+  configuredProviders,
+  revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+});
 
 // Mock modules
 vi.mock('aws-amplify/auth', () => ({
@@ -31,9 +38,10 @@ vi.mock('../../services/llm', () => ({
   llmClient: {
     generate: vi.fn(),
     analyzeSentenceStream: vi.fn(),
-    credentialStatus: vi
-      .fn()
-      .mockResolvedValue({ configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] }),
+    credentialStatus: vi.fn().mockResolvedValue({
+      configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+    }),
   },
   describeLlmError: vi.fn((error: unknown, fallback: string) =>
     error instanceof Error && error.message ? error.message : fallback,
@@ -290,9 +298,7 @@ describe('AIChatPage', () => {
     // clearAllMocks leaves unused one-shot implementations behind; a slower
     // send path must not inherit a rejection queued by the previous test.
     vi.mocked(llmModule.llmClient.credentialStatus).mockReset();
-    vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue({
-      configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
-    });
+    vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue(credentialStatusFixture());
 
     // Reset store state for test isolation
     const chatStore = useChatStore();
@@ -1931,7 +1937,7 @@ describe('AIChatPage', () => {
     });
 
     it('keeps the replacement session pending reply when a stale user save lands', async () => {
-      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      const configured = credentialStatusFixture();
       // Mount (A), A pre-send, B mount, B pre-send, then B's post-save read
       // fails so B keeps its own recovery continuation.
       vi.mocked(llmModule.llmClient.credentialStatus)
@@ -3713,7 +3719,7 @@ describe('AIChatPage', () => {
     });
 
     it('pauses sends while credential status is pending/error and retries from the picker', async () => {
-      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      const statusGate = deferred<LlmCredentialStatus>();
       vi.mocked(llmModule.llmClient.credentialStatus).mockImplementationOnce(
         () => statusGate.promise,
       );
@@ -3747,9 +3753,9 @@ describe('AIChatPage', () => {
 
       const retry = wrapper.find('[data-testid="chat-retry-credential-status"]');
       expect(retry.exists()).toBe(true);
-      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValueOnce({
-        configuredProviders: ['google'],
-      });
+      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValueOnce(
+        credentialStatusFixture(['google']),
+      );
       await retry.trigger('click');
       await flushPromises();
 
@@ -3759,7 +3765,7 @@ describe('AIChatPage', () => {
     });
 
     it('resumes generation for the saved turn when the credential-status retry succeeds', async () => {
-      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      const configured = credentialStatusFixture();
       vi.mocked(llmModule.llmClient.credentialStatus)
         .mockResolvedValueOnce(configured)
         .mockResolvedValueOnce(configured)
@@ -3803,7 +3809,7 @@ describe('AIChatPage', () => {
     it('shows retry for a pending reply when the status wait times out behind a stuck refetch', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
       try {
-        const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+        const configured = credentialStatusFixture();
         let resolveStuckStatus!: (_value: typeof configured) => void;
         const stuckStatus = new Promise<typeof configured>((resolve) => {
           resolveStuckStatus = resolve;
@@ -3853,7 +3859,7 @@ describe('AIChatPage', () => {
     });
 
     it('retries the pending reply when the same text is sent again instead of appending it', async () => {
-      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      const configured = credentialStatusFixture();
       vi.mocked(llmModule.llmClient.credentialStatus)
         .mockResolvedValueOnce(configured)
         .mockResolvedValueOnce(configured)
@@ -3880,7 +3886,7 @@ describe('AIChatPage', () => {
     });
 
     it('keeps the pending reply retry when a different send is declined before committing', async () => {
-      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      const configured = credentialStatusFixture();
       vi.mocked(llmModule.llmClient.credentialStatus)
         .mockResolvedValueOnce(configured)
         .mockResolvedValueOnce(configured)
@@ -3913,7 +3919,7 @@ describe('AIChatPage', () => {
     it('retries a pending reply with its original history instead of later unsaved turns', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
       try {
-        const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+        const configured = credentialStatusFixture();
         let resolveStuckStatus!: (_value: typeof configured) => void;
         const stuckStatus = new Promise<typeof configured>((resolve) => {
           resolveStuckStatus = resolve;
@@ -4003,7 +4009,7 @@ describe('AIChatPage', () => {
     });
 
     it('keeps the pending reply retry when its retry is attempted offline', async () => {
-      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      const configured = credentialStatusFixture();
       vi.mocked(llmModule.llmClient.credentialStatus)
         .mockResolvedValueOnce(configured)
         .mockResolvedValueOnce(configured)
@@ -4032,8 +4038,8 @@ describe('AIChatPage', () => {
 
     it('rechecks a cached configured provider before saving a new user turn', async () => {
       vi.mocked(llmModule.llmClient.credentialStatus)
-        .mockResolvedValueOnce({ configuredProviders: ['google'] })
-        .mockResolvedValue({ configuredProviders: [] });
+        .mockResolvedValueOnce(credentialStatusFixture(['google']))
+        .mockResolvedValue(credentialStatusFixture([]));
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -4053,7 +4059,7 @@ describe('AIChatPage', () => {
     });
 
     it('keeps pending reply recovery across a page remount', async () => {
-      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      const configured = credentialStatusFixture();
       vi.mocked(llmModule.llmClient.credentialStatus)
         .mockResolvedValueOnce(configured)
         .mockResolvedValueOnce(configured)
@@ -4083,7 +4089,7 @@ describe('AIChatPage', () => {
     });
 
     it('does not resume a pending reply after the thread changes', async () => {
-      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      const configured = credentialStatusFixture();
       vi.mocked(llmModule.llmClient.credentialStatus)
         .mockResolvedValueOnce(configured)
         .mockResolvedValueOnce(configured)
@@ -4110,7 +4116,7 @@ describe('AIChatPage', () => {
     });
 
     it('does not resume a pending reply after the session changes', async () => {
-      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      const configured = credentialStatusFixture();
       vi.mocked(llmModule.llmClient.credentialStatus)
         .mockResolvedValueOnce(configured)
         .mockResolvedValueOnce(configured)
@@ -4135,9 +4141,9 @@ describe('AIChatPage', () => {
     });
 
     it('blocks sending with a confirmed missing credential and hints at settings', async () => {
-      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue({
-        configuredProviders: [],
-      });
+      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue(
+        credentialStatusFixture([]),
+      );
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -4160,8 +4166,8 @@ describe('AIChatPage', () => {
 
     it('refreshes credential status once before sending when the cached snapshot misses the provider', async () => {
       vi.mocked(llmModule.llmClient.credentialStatus)
-        .mockResolvedValueOnce({ configuredProviders: [] })
-        .mockResolvedValue({ configuredProviders: ['google'] });
+        .mockResolvedValueOnce(credentialStatusFixture([]))
+        .mockResolvedValue(credentialStatusFixture(['google']));
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -4184,9 +4190,9 @@ describe('AIChatPage', () => {
         defaultModel: { provider: 'anthropic', model: 'claude-opus-5-5' },
       };
       vi.mocked(llmModule.llmClient.credentialStatus)
-        .mockResolvedValueOnce({ configuredProviders: ['anthropic'] })
-        .mockResolvedValueOnce({ configuredProviders: ['anthropic'] })
-        .mockResolvedValue({ configuredProviders: [] });
+        .mockResolvedValueOnce(credentialStatusFixture(['anthropic']))
+        .mockResolvedValueOnce(credentialStatusFixture(['anthropic']))
+        .mockResolvedValue(credentialStatusFixture([]));
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -4212,11 +4218,11 @@ describe('AIChatPage', () => {
     });
 
     it('abandons a superseded send after the awaited credential-status refetch', async () => {
-      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      const statusGate = deferred<LlmCredentialStatus>();
       vi.mocked(llmModule.llmClient.credentialStatus)
-        .mockResolvedValueOnce({ configuredProviders: ['google'] })
+        .mockResolvedValueOnce(credentialStatusFixture(['google']))
         .mockImplementationOnce(() => statusGate.promise)
-        .mockResolvedValue({ configuredProviders: ['google'] });
+        .mockResolvedValue(credentialStatusFixture(['google']));
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -4233,7 +4239,7 @@ describe('AIChatPage', () => {
       signIn(createMockUser({ id: 'user-999', email: 'other@example.com' }));
       signIn(mockUser);
       await flushPromises();
-      statusGate.resolve({ configuredProviders: ['google'] });
+      statusGate.resolve(credentialStatusFixture(['google']));
       await sendPromise;
       await flushPromises();
 
@@ -4242,11 +4248,11 @@ describe('AIChatPage', () => {
     });
 
     it('preserves draft edits made while the credential check is in flight', async () => {
-      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      const statusGate = deferred<LlmCredentialStatus>();
       vi.mocked(llmModule.llmClient.credentialStatus)
-        .mockResolvedValueOnce({ configuredProviders: [] })
+        .mockResolvedValueOnce(credentialStatusFixture([]))
         .mockImplementationOnce(() => statusGate.promise)
-        .mockResolvedValue({ configuredProviders: ['google'] });
+        .mockResolvedValue(credentialStatusFixture(['google']));
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -4262,7 +4268,7 @@ describe('AIChatPage', () => {
       wrapper!
         .findComponent({ name: 'ChatComposer' })
         .vm.$emit('update:modelValue', 'first draft plus more');
-      statusGate.resolve({ configuredProviders: ['google'] });
+      statusGate.resolve(credentialStatusFixture(['google']));
       await flushPromises();
 
       expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
@@ -4271,11 +4277,11 @@ describe('AIChatPage', () => {
     });
 
     it('holds the loading lock through the credential check so a model pick cannot interleave', async () => {
-      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      const statusGate = deferred<LlmCredentialStatus>();
       vi.mocked(llmModule.llmClient.credentialStatus)
-        .mockResolvedValueOnce({ configuredProviders: [] })
+        .mockResolvedValueOnce(credentialStatusFixture([]))
         .mockImplementationOnce(() => statusGate.promise)
-        .mockResolvedValue({ configuredProviders: ['google'] });
+        .mockResolvedValue(credentialStatusFixture(['google']));
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -4295,7 +4301,7 @@ describe('AIChatPage', () => {
         model: 'gemini-3.8-flash',
       });
 
-      statusGate.resolve({ configuredProviders: ['google'] });
+      statusGate.resolve(credentialStatusFixture(['google']));
       await flushPromises();
 
       expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
@@ -4305,9 +4311,9 @@ describe('AIChatPage', () => {
     });
 
     it('releases the send lock instead of hanging when the status refetch pauses offline', async () => {
-      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue({
-        configuredProviders: [],
-      });
+      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue(
+        credentialStatusFixture([]),
+      );
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -4360,13 +4366,11 @@ describe('AIChatPage', () => {
     });
 
     it('keeps the send-committed model when profile hydration lands during the credential check', async () => {
-      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      const statusGate = deferred<LlmCredentialStatus>();
       vi.mocked(llmModule.llmClient.credentialStatus)
-        .mockResolvedValueOnce({ configuredProviders: [] })
+        .mockResolvedValueOnce(credentialStatusFixture([]))
         .mockImplementationOnce(() => statusGate.promise)
-        .mockResolvedValue({
-          configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
-        });
+        .mockResolvedValue(credentialStatusFixture());
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -4395,7 +4399,7 @@ describe('AIChatPage', () => {
         },
       });
       await flushPromises();
-      statusGate.resolve({ configuredProviders: ['google'] });
+      statusGate.resolve(credentialStatusFixture(['google']));
       await sendPromise;
       await flushPromises();
 
@@ -4412,18 +4416,14 @@ describe('AIChatPage', () => {
     });
 
     it('waits for the Settings replacement read instead of generating on a superseded snapshot', async () => {
-      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
-      const replacementGate = deferred<{ configuredProviders: Array<'google'> }>();
+      const statusGate = deferred<LlmCredentialStatus>();
+      const replacementGate = deferred<LlmCredentialStatus>();
       vi.mocked(llmModule.llmClient.credentialStatus)
-        .mockResolvedValueOnce({
-          configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
-        })
-        .mockResolvedValueOnce({
-          configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
-        })
+        .mockResolvedValueOnce(credentialStatusFixture())
+        .mockResolvedValueOnce(credentialStatusFixture())
         .mockImplementationOnce(() => statusGate.promise)
         .mockImplementationOnce(() => replacementGate.promise)
-        .mockResolvedValue({ configuredProviders: [] });
+        .mockResolvedValue(credentialStatusFixture([]));
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -4436,9 +4436,9 @@ describe('AIChatPage', () => {
       // A Settings save's tracked refresh cancels the send's pre-generate
       // refetch and queues a replacement read that reports the removed key.
       void refreshCredentialMetadata(queryClient, llmKeys.credentials('user-123'));
-      statusGate.resolve({ configuredProviders: ['google'] });
+      statusGate.resolve(credentialStatusFixture(['google']));
       await flushPromises();
-      replacementGate.resolve({ configuredProviders: [] });
+      replacementGate.resolve(credentialStatusFixture([]));
       await sendPromise;
       await flushPromises();
 
@@ -4461,9 +4461,9 @@ describe('AIChatPage', () => {
       await flushPromises();
       // A cached miss routes the send's credential check through a gated
       // refetch, so hydration can land while the send holds the loading lock.
-      const statusGate = deferred<{ configuredProviders: Array<'google'> }>();
+      const statusGate = deferred<LlmCredentialStatus>();
       vi.mocked(llmModule.llmClient.credentialStatus)
-        .mockResolvedValueOnce({ configuredProviders: [] })
+        .mockResolvedValueOnce(credentialStatusFixture([]))
         .mockImplementationOnce(() => statusGate.promise);
       mockLLMResponse();
       mountComponent();
@@ -4486,7 +4486,7 @@ describe('AIChatPage', () => {
       // lock is released instead of leaving the stale seed until remount.
       authStore.user = hydratedUser();
       await flushPromises();
-      statusGate.resolve({ configuredProviders: [] });
+      statusGate.resolve(credentialStatusFixture([]));
       await sendPromise;
       await flushPromises();
 
@@ -4496,11 +4496,9 @@ describe('AIChatPage', () => {
     });
 
     it('joins a Settings replacement read instead of superseding it', async () => {
-      const statusGate = deferred<{ configuredProviders: string[] }>();
+      const statusGate = deferred<LlmCredentialStatus>();
       vi.mocked(llmModule.llmClient.credentialStatus)
-        .mockResolvedValueOnce({
-          configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
-        })
+        .mockResolvedValueOnce(credentialStatusFixture())
         .mockImplementationOnce(() => statusGate.promise);
       mockLLMResponse();
       mountComponent();
@@ -4518,17 +4516,13 @@ describe('AIChatPage', () => {
       await flushPromises();
       // The shared read is still gated, so the send's refetch could only
       // have joined it — never started a third fetch.
-      statusGate.resolve({
-        configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
-      });
+      statusGate.resolve(credentialStatusFixture());
       await flushPromises();
 
       // Joining meant no superseding pre-save fetch; the third read is the
       // required post-save verification before generation.
       expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(3);
-      await expect(tracked).resolves.toEqual({
-        configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
-      });
+      await expect(tracked).resolves.toEqual(credentialStatusFixture());
       expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
       expect(useChatStore().isLoading).toBe(false);
     });

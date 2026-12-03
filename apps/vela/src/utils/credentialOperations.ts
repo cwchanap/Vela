@@ -405,7 +405,7 @@ export function refreshCredentialMetadata<T>(
     try {
       void client.invalidateQueries({ queryKey, exact: true, refetchType: 'none' });
       await client.cancelQueries({ queryKey, exact: true }, { revert: false });
-      await client.invalidateQueries({ queryKey });
+      await client.invalidateQueries({ queryKey, exact: true });
       const state = client.getQueryState<T>(queryKey);
       if (state?.status !== 'success' || state.isInvalidated || state.fetchStatus !== 'idle') {
         return undefined;

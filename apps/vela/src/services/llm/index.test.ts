@@ -214,7 +214,10 @@ describe('llmClient.credentialStatus', () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       headers: new Headers({ 'content-type': 'application/json' }),
-      json: async () => ({ configuredProviders: ['google', 'openrouter'] }),
+      json: async () => ({
+        configuredProviders: ['google', 'openrouter'],
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+      }),
     });
 
     const result = await llmClient.credentialStatus();
@@ -239,6 +242,19 @@ describe('llmClient.credentialStatus', () => {
     expect(error).toBeInstanceOf(Error);
     expect(error.message).toBe('Unauthorized');
     expect(error.status).toBe(401);
+  });
+
+  it('rejects a malformed 200 credential-status payload', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ configuredProviders: ['google'] }),
+    });
+
+    await expect(llmClient.credentialStatus()).rejects.toThrow(
+      'invalid_llm_credential_status:revocationGenerations',
+    );
   });
 });
 

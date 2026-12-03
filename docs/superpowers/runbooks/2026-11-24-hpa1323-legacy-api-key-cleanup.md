@@ -15,10 +15,10 @@ The cleanup never copies plaintext into ciphertext storage, rewrites whole rows,
 ## Preconditions
 
 - The HPA-1323 PR stack has passed review and CI at its final heads. The stack is, bottom to top:
-  1. `hpa-1323/1-foundation` → `main` — additive shared contracts and CDK infrastructure (KMS key, `vela-llm-credentials` table, IAM grants);
-  2. `hpa-1323/2-api-backend` → `hpa-1323/1-foundation` — strict backend, credential routes, revocation fence, cleanup script;
-  3. PR #106 (`docs/hpa-1323-server-byok-credentials`) → `hpa-1323/2-api-backend` — web/mobile clients, E2E, and documentation.
-- The foundation PR has already merged and deployed before the maintenance window. Its infrastructure changes are additive only, so that deploy carries no behavioral risk and pre-provisions the KMS key and credentials table.
+  1. PR #107 (`hpa-1323/1-foundation` → `main`) — additive shared contracts and CDK infrastructure (KMS key, `vela-llm-credentials` table, IAM grants), merged;
+  2. PR #108 (`hpa-1323/2-api-backend` → `main`) — strict backend, credential routes, revocation fence, cleanup script, merged;
+  3. PR #106 (`docs/hpa-1323-server-byok-credentials` → `main`) — web/mobile clients, E2E, and documentation.
+- PRs #107 and #108 have already merged before this maintenance window. Before cleanup, verify that the strict backend deployment from PR #108 is the deployed Lambda revision and that the KMS key/credentials table configuration is present.
 - The DynamoDB Local cleanup fixture passes before merge.
 - The operator knows the intended AWS account, region, Lambda function name, and table names.
 - No other deployment is running or queued.
@@ -91,9 +91,9 @@ This is twice the configured 60-second Lambda timeout. It is a practical drain m
 
 Official reference: <https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html>
 
-## 3. Merge and deploy the strict implementation
+## 3. Verify the merged strict implementation
 
-Merge `hpa-1323/2-api-backend` into `main` while reserved concurrency remains `0`. (Merging the foundation PR retargets it automatically if branches are deleted in order; verify the base is `main` before merging.) Allow the existing serialized deployment workflow to deploy the full stack.
+PR #108 is already merged. While reserved concurrency remains `0`, verify that the existing serialized deployment workflow has deployed that strict backend revision. If it has not, keep concurrency at `0` and complete or fix forward that deployment before continuing.
 
 During deployment:
 

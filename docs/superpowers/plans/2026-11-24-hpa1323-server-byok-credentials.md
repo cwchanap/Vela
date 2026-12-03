@@ -1,14 +1,14 @@
 # HPA-1323 — remaining delivery plan
 
-**PR:** [#106](https://github.com/cwchanap/Vela/pull/106)  
+**PR:** [#106](https://github.com/cwchanap/Vela/pull/106) (PR 3/3)
 **Spec:** [secure server-side BYOK credentials](../specs/2026-11-24-hpa1323-server-byok-credentials-design.md)  
 **Decision:** [maintenance-window cutover](../2026-11-29-hpa1323-cutover-feasibility.md)
 
-The implementation is already present on the single HPA-1323 PR. This plan covers the remaining review, verification, merge, cutover, and deployed acceptance work. It supersedes the earlier seven-stage implementation checklist.
+The implementation is present on PR #106, the client/E2E/documentation PR at the top of the three-PR HPA-1323 stack. PRs #107 and #108 are merged. This plan covers the remaining review, verification, merge, cutover, and deployed acceptance work. It supersedes the earlier seven-stage implementation checklist.
 
 ## Constraints
 
-- Keep one PR for the ticket.
+- Preserve the three-PR stack boundaries; do not reopen or rewrite the merged foundation/backend PRs.
 - Preserve direct KMS encryption, separate LLM/TTS storage, metadata-only reads, explicit replace/remove, server-side resolution, and targeted cleanup.
 - Do not restore raw keys to profile or inference contracts.
 - No GSI type guards, replacement tables, AWS Support clarification, special live AWS runner, or zero-downtime migration.

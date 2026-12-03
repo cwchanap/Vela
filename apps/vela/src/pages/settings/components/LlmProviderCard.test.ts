@@ -167,7 +167,10 @@ describe('LlmProviderCard', () => {
       'user-1',
       expect.any(Function),
     );
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: llmKeys.credentials('user-1') });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: llmKeys.credentials('user-1'),
+      exact: true,
+    });
     expect(wrapper.vm.draftKey).toBe('sk-test-credential');
     expect(Notify.create).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -181,11 +184,11 @@ describe('LlmProviderCard', () => {
     const key = llmKeys.credentials('user-1');
     const before = {
       configuredProviders: [] as string[],
-      revocationGenerations: { google: null, openai: null },
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
     };
     const after = {
       configuredProviders: ['openai'],
-      revocationGenerations: { google: 1, openai: null },
+      revocationGenerations: { google: 1, openai: null, anthropic: null, openrouter: null },
     };
     queryClient.setQueryData(key, before);
     let resolveOld!: (_value: typeof before) => void;
@@ -243,11 +246,11 @@ describe('LlmProviderCard', () => {
   it('cancels a pre-save metadata GET before refetching a first save', async () => {
     const before = {
       configuredProviders: [] as LlmProvider[],
-      revocationGenerations: { google: null },
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
     };
     const after = {
       configuredProviders: ['google'] as LlmProvider[],
-      revocationGenerations: { google: null },
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
     };
     let resolveOld!: (_value: typeof before) => void;
     const old = new Promise<typeof before>((resolve) => (resolveOld = resolve));
@@ -416,7 +419,10 @@ describe('LlmProviderCard', () => {
     await wrapper.vm.saveKey();
     expect(llmClient.saveCredential).toHaveBeenCalledTimes(1);
     expect(wrapper.vm.draftKey).toBe('synthetic-draft');
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: llmKeys.credentials('user-1') });
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: llmKeys.credentials('user-1'),
+      exact: true,
+    });
   });
 
   it.each(['rejected', 'not-dispatched'] as const)(
@@ -519,12 +525,23 @@ describe('LlmProviderCard', () => {
       const queryKey = llmKeys.credentials(userId);
       const before = {
         configuredProviders: [] as string[],
-        revocationGenerations: { google: null },
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
       };
       const after =
         saveOutcome === 'conflict'
-          ? { configuredProviders: [] as string[], revocationGenerations: { google: 3 } }
-          : { configuredProviders: ['google'], revocationGenerations: { google: null } };
+          ? {
+              configuredProviders: [] as string[],
+              revocationGenerations: { google: 3, openai: null, anthropic: null, openrouter: null },
+            }
+          : {
+              configuredProviders: ['google'],
+              revocationGenerations: {
+                google: null,
+                openai: null,
+                anthropic: null,
+                openrouter: null,
+              },
+            };
       queryClient.setQueryData(queryKey, before);
       let deliver!: (_value: typeof after) => void;
       const fetchStatus = vi.fn(
@@ -653,7 +670,7 @@ describe('LlmProviderCard', () => {
     const key = llmKeys.credentials('llm-cache-refresh-failure');
     queryClient.setQueryData(key, {
       configuredProviders: [],
-      revocationGenerations: { google: null },
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
     });
     const observer = new QueryObserver(queryClient, {
       queryKey: key,
@@ -712,8 +729,14 @@ describe('LlmProviderCard', () => {
       const userId = `llm-reverse-${saveResult}-${readResult}`;
       signIn(userId);
       const key = llmKeys.credentials(userId);
-      const before = { configuredProviders: ['google'], revocationGenerations: { google: null } };
-      const removed = { configuredProviders: [], revocationGenerations: { google: 1 } };
+      const before = {
+        configuredProviders: ['google'],
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+      };
+      const removed = {
+        configuredProviders: [],
+        revocationGenerations: { google: 1, openai: null, anthropic: null, openrouter: null },
+      };
       queryClient.setQueryData(key, before);
       let resolveRead!: (_value: typeof removed) => void;
       let rejectRead!: (_error: Error) => void;
@@ -802,9 +825,18 @@ describe('LlmProviderCard', () => {
   it('confirmed LLM removal supersedes an in-flight save refresh', async () => {
     signIn('llm-cache-confirmed-removal');
     const key = llmKeys.credentials('llm-cache-confirmed-removal');
-    const before = { configuredProviders: [], revocationGenerations: { google: null } };
-    const saved = { configuredProviders: ['google'], revocationGenerations: { google: null } };
-    const removed = { configuredProviders: [], revocationGenerations: { google: 1 } };
+    const before = {
+      configuredProviders: [],
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+    };
+    const saved = {
+      configuredProviders: ['google'],
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+    };
+    const removed = {
+      configuredProviders: [],
+      revocationGenerations: { google: 1, openai: null, anthropic: null, openrouter: null },
+    };
     queryClient.setQueryData(key, before);
     let deliverOld!: (_value: typeof saved) => void;
     const fetchStatus = vi
@@ -864,11 +896,25 @@ describe('LlmProviderCard', () => {
       const userId = `llm-pending-after-remove-${outcome}`;
       signIn(userId);
       const key = llmKeys.credentials(userId);
-      const before = { configuredProviders: [], revocationGenerations: { google: null } };
+      const before = {
+        configuredProviders: [],
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+      };
       const after =
         outcome === 'committed'
-          ? { configuredProviders: ['google'], revocationGenerations: { google: null } }
-          : { configuredProviders: [], revocationGenerations: { google: 4 } };
+          ? {
+              configuredProviders: ['google'],
+              revocationGenerations: {
+                google: null,
+                openai: null,
+                anthropic: null,
+                openrouter: null,
+              },
+            }
+          : {
+              configuredProviders: [],
+              revocationGenerations: { google: 4, openai: null, anthropic: null, openrouter: null },
+            };
       queryClient.setQueryData(key, before);
       const observer = new QueryObserver(queryClient, {
         queryKey: key,
@@ -918,11 +964,14 @@ describe('LlmProviderCard', () => {
     const oldGet = new Promise((resolve) => {
       resolveOldGet = resolve;
     });
-    const fresh = { configuredProviders: [], revocationGenerations: { google: 1 } };
+    const fresh = {
+      configuredProviders: [],
+      revocationGenerations: { google: 1, openai: null, anthropic: null, openrouter: null },
+    };
     const fetchStatus = vi.fn().mockReturnValueOnce(oldGet).mockResolvedValue(fresh);
     queryClient.setQueryData(llmKeys.credentials('user-1'), {
       configuredProviders: ['google'],
-      revocationGenerations: { google: null },
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
     });
     const observer = new QueryObserver(queryClient, {
       queryKey: llmKeys.credentials('user-1'),
@@ -945,7 +994,10 @@ describe('LlmProviderCard', () => {
     void observer.refetch();
     await flushPromises();
     await wrapper.vm.removeKey();
-    resolveOldGet({ configuredProviders: ['google'], revocationGenerations: { google: null } });
+    resolveOldGet({
+      configuredProviders: ['google'],
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+    });
     resolveSave({ provider: 'google', configured: true });
     await oldSave;
     await flushPromises();
@@ -956,8 +1008,14 @@ describe('LlmProviderCard', () => {
 
   it('another provider waiting for authentication cannot cancel a committed refresh', async () => {
     const key = llmKeys.credentials('user-1');
-    const before = { configuredProviders: ['google'], revocationGenerations: { google: null } };
-    const after = { configuredProviders: [], revocationGenerations: { google: 1 } };
+    const before = {
+      configuredProviders: ['google'],
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+    };
+    const after = {
+      configuredProviders: [],
+      revocationGenerations: { google: 1, openai: null, anthropic: null, openrouter: null },
+    };
     queryClient.setQueryData(key, before);
     let deliver!: (_value: typeof after) => void;
     const observer = new QueryObserver(queryClient, {
@@ -1000,8 +1058,14 @@ describe('LlmProviderCard', () => {
 
   it('keeps a canceled post-commit snapshot ineligible until the newer refresh succeeds', async () => {
     const key = llmKeys.credentials('user-refresh-race');
-    const before = { configuredProviders: ['google'], revocationGenerations: { google: null } };
-    const after = { configuredProviders: [], revocationGenerations: { google: 1 } };
+    const before = {
+      configuredProviders: ['google'],
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+    };
+    const after = {
+      configuredProviders: [],
+      revocationGenerations: { google: 1, openai: null, anthropic: null, openrouter: null },
+    };
     queryClient.setQueryData(key, before);
     const releases: Array<(_value: typeof before | typeof after) => void> = [];
     const observer = new QueryObserver(queryClient, {
@@ -1036,11 +1100,14 @@ describe('LlmProviderCard', () => {
     const key = llmKeys.credentials('user-1');
     queryClient.setQueryData(key, {
       configuredProviders: ['google'],
-      revocationGenerations: { google: null },
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
     });
     const observer = new QueryObserver(queryClient, {
       queryKey: key,
-      queryFn: async () => ({ configuredProviders: [], revocationGenerations: { google: 1 } }),
+      queryFn: async () => ({
+        configuredProviders: [],
+        revocationGenerations: { google: 1, openai: null, anthropic: null, openrouter: null },
+      }),
       staleTime: Infinity,
       retry: false,
     });
@@ -1140,7 +1207,10 @@ describe('LlmProviderCard', () => {
       'user-1',
       expect.any(Function),
     );
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: llmKeys.credentials('user-1') });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: llmKeys.credentials('user-1'),
+      exact: true,
+    });
   });
 
   it('saves thinking separately without any credential field', async () => {

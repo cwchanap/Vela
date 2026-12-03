@@ -382,6 +382,13 @@ test.describe('LLM Settings - Same-provider purpose independence', () => {
     await expect(page.getByText(refusal).first()).toBeVisible();
     expect(apiMock.ttsSettingsPosts).toHaveLength(0);
     await expect(page.getByTestId('tts-api-key-input')).toHaveValue('synthetic-replacement');
+
+    // The user can recover in-page once the status endpoint is healthy again.
+    apiMock.ttsSettingsGetError = null;
+    const retryGet = waitForTtsSettingsGet(page);
+    await page.getByTestId('tts-retry-settings').click();
+    await retryGet;
+    await expect(page.getByText('Status unknown', { exact: true })).toBeHidden();
   });
 
   test('keeps same-provider LLM and TTS keys independent across save and removal', async ({

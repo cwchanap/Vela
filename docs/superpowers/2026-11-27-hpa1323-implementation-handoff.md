@@ -2,7 +2,7 @@
 
 ## Current state
 
-Work remains on `docs/hpa-1323-server-byok-credentials` in [PR #106](https://github.com/cwchanap/Vela/pull/106). The implementation is present, but the PR remains draft until fresh CI, final review, and the remaining pre-merge checks are complete.
+Work remains on `docs/hpa-1323-server-byok-credentials` in [PR #106](https://github.com/cwchanap/Vela/pull/106), the third and final PR in the HPA-1323 stack. PR #107 (additive contracts/infrastructure) and PR #108 (strict backend) are merged. The client implementation is present, but PR #106 remains draft until fresh CI, final review, and the remaining pre-merge checks are complete.
 
 The former enterprise-style cutover investigation is superseded by the owner-approved [maintenance-window decision](2026-11-29-hpa1323-cutover-feasibility.md). No GSI type guard, replacement-table migration, AWS Support clarification, formal proof of every historical write, or pre-merge production live suite is required.
 
@@ -27,15 +27,15 @@ Earlier local handoff work recorded focused web, mobile, API, storage/credential
 
 A prior test-scope incident ran broader synthetic tests than intended. Avoid repeating prohibited shared-resource or cleanup scenarios. Production cleanup is performed only through the release runbook.
 
-## Pre-merge verification status (2026-11-29, head `54c4227e`)
+## Earlier pre-merge verification (2026-11-29, head `54c4227e`)
 
-All pre-merge gates are complete:
+These gates were complete for that earlier head. They are evidence for the implementation approach, not fresh final-head verification; the same gates must pass again at the final post-review head before merge:
 
 1. PR title/body describe the implementation.
 2. Whole-branch architecture review: **APPROVED** after seven converging review rounds. Six initial Important findings (post-decrypt plaintext acquisition, blank-key fence bypass, silent TTS `apiKey` acceptance, cleanup table-swap acceptance, OpenAI SDK debug logging, stale missing-status declines) plus all follow-up race findings were fixed and regression-tested; each fix verified by tests that fail without it. Accepted residuals documented by the reviewer: UI-level status staleness is advisory only because the server re-checks the credential before every provider call.
 3. Fresh verification at the final head: all 13 plan-named gates pass (common build+tests, API compile+tests, web unit tests, web lint, web build, root typecheck, mobile tests, CDK lambda build+tests+lint+synth). Mocked browser E2E 57/57 pass. DynamoDB Local cleanup fixture: dry-run/apply/dry-run round trip ends at zero legacy fields with unrelated data preserved (the cleanup script is unchanged since that validated run).
 4. Screenshot inspection (desktop 1280px and narrow 375px): Settings saved/missing states, default-model picker, TTS section, and chat model picker show no clipping or overflow. One apparent narrow-width overlap was investigated to conclusion: it is the `vite-plugin-vue-devtools` floating launcher, dev-server-only chrome that never ships in production builds — not an application defect.
-5. This PR remains the single HPA-1323 delivery PR.
+5. PR #106 is PR 3/3: web/mobile clients, E2E, and documentation.
 
 No native-device or human acceptance gate is required. Remaining work is the owner-operated maintenance window below; the merge itself must coincide with the start of that window because merging deploys.
 
@@ -47,17 +47,16 @@ If those assumptions change, stop and redesign the cutover before release.
 
 ## Maintenance cutover
 
-The work ships as a three-PR stack, bottom to top: `hpa-1323/1-foundation` (additive contracts + CDK infrastructure), `hpa-1323/2-api-backend` (strict backend + cleanup script), and PR #106 (clients + documentation). Merge the foundation PR ahead of the window — it is additive-only — then follow the [cleanup and cutover runbook](runbooks/2026-11-24-hpa1323-legacy-api-key-cleanup.md):
+The work ships as a three-PR stack: PR #107 (`hpa-1323/1-foundation`, additive contracts + CDK infrastructure) and PR #108 (`hpa-1323/2-api-backend`, strict backend + cleanup script) are merged; PR #106 (clients + documentation) is PR 3/3. Follow the [cleanup and cutover runbook](runbooks/2026-11-24-hpa1323-legacy-api-key-cleanup.md):
 
 1. record the current Lambda concurrency setting;
 2. set reserved concurrency for `vela-api` to `0` and verify it;
 3. stop known clients and wait 120 seconds;
-4. merge/deploy the strict backend (`hpa-1323/2-api-backend`) while concurrency remains `0`;
-5. verify the strict deployment and new KMS/table configuration;
-6. run cleanup dry-run → apply → dry-run;
-7. merge/deploy the client PR (#106) while concurrency remains `0`;
-8. rotate old provider keys, restore concurrency, and re-enter the new keys;
-9. perform the deployed MCP smoke and visual check.
+4. verify the merged strict-backend deployment and new KMS/table configuration while concurrency remains `0`;
+5. run cleanup dry-run → apply → dry-run;
+6. merge/deploy the client PR (#106) while concurrency remains `0`;
+7. rotate old provider keys, restore concurrency, and re-enter the new keys;
+8. perform the deployed MCP smoke and visual check.
 
 The 120-second drain is an owner-accepted operational margin, not formal distributed-settlement proof.
 

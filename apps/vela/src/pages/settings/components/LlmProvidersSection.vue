@@ -226,11 +226,16 @@ const saveDefault = async () => {
     }
     pair = { provider: 'openrouter', model };
   } else {
-    const separator = draftPairValue.value.indexOf('::');
-    pair = {
-      provider: draftPairValue.value.slice(0, separator) as LlmProvider,
-      model: draftPairValue.value.slice(separator + 2),
-    };
+    const decodedPair = decodeModelValue(draftPairValue.value);
+    if (!decodedPair) {
+      Notify.create({
+        type: 'negative',
+        message: 'Choose a valid model before saving',
+        position: 'top',
+      });
+      return;
+    }
+    pair = decodedPair;
   }
   const generation = authStore.sessionGeneration;
   const submittedValue = draftPairValue.value;

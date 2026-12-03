@@ -289,7 +289,6 @@ const queryClient = useQueryClient();
 const addFlashcardMutation = useAddFlashcardMutation();
 const llmSettings = useLLMSettingsStore();
 const {
-  configuredProviders,
   ensureProviderConfigured,
   isPending: credentialsPending,
   isError: credentialsError,
@@ -655,15 +654,6 @@ async function handleAskAI(entry: MyDictionaryEntry) {
     });
     return;
   }
-  if (credentialsError.value) {
-    $q.notify({
-      type: 'warning',
-      message:
-        'API key status could not be checked. Retry the check in Settings or Chat before analyzing.',
-      position: 'top',
-    });
-    return;
-  }
   // Snapshot the selection before the credential refresh await below so the
   // availability check and the streamed request use the same pair.
   const activeSelection = selection.value;
@@ -685,7 +675,7 @@ async function handleAskAI(entry: MyDictionaryEntry) {
     });
     return;
   }
-  if (!isPairAvailable(buildLlmModelOptions(configuredProviders.value), pair)) {
+  if (!isPairAvailable(buildLlmModelOptions([pair.provider]), pair)) {
     $q.notify({
       type: 'warning',
       message:

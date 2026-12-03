@@ -14,6 +14,11 @@ vi.mock('../services/authService', () => ({
   authService: mockAuthService,
 }));
 
+const mockClearAudioUrlCache = vi.fn();
+vi.mock('../services/ttsService', () => ({
+  clearAudioUrlCache: mockClearAudioUrlCache,
+}));
+
 const mockQueryClient = {
   getQueryState: vi.fn(() => null),
   getQueryData: vi.fn(() => null),
@@ -33,6 +38,12 @@ vi.mock('@vela/common', () => ({
     session: () => ['auth', 'session'],
     user: () => ['auth', 'user'],
     profile: (id: string) => ['auth', 'profile', id],
+  },
+  llmKeys: {
+    credentials: (id: string) => ['llm', 'credentials', id],
+  },
+  ttsKeys: {
+    settings: (id: string) => ['tts', 'settings', id],
   },
 }));
 
@@ -143,6 +154,25 @@ describe('useAuthStore', () => {
       expect(store.session).toBeNull();
       expect(store.error).toBeNull();
       expect(store.isLoading).toBe(false);
+    });
+
+    it('invalidates credential metadata and clears cached audio URLs', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+
+      store.clearAuth();
+
+      expect(mockQueryClient.invalidateQueries).toHaveBeenCalledWith({
+        queryKey: ['auth', 'profile', 'user-123'],
+      });
+      expect(mockQueryClient.invalidateQueries).toHaveBeenCalledWith({
+        queryKey: ['llm', 'credentials', 'user-123'],
+      });
+      expect(mockQueryClient.invalidateQueries).toHaveBeenCalledWith({
+        queryKey: ['tts', 'settings', 'user-123'],
+      });
+      expect(mockClearAudioUrlCache).toHaveBeenCalledTimes(1);
     });
   });
 
