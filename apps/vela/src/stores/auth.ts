@@ -4,7 +4,7 @@ import { authService, type ProfileData } from '../services/authService';
 import type { UserPreferences, Profile } from '../types/shared';
 import type { AppSession } from '../services/authService';
 import { queryClient, QUERY_STALE_TIME } from '../boot/query';
-import { authKeys, PREFERENCES_READ_CONTRACT } from '@vela/common';
+import { authKeys, llmKeys, PREFERENCES_READ_CONTRACT, ttsKeys } from '@vela/common';
 import { clearAudioUrlCache } from '../services/ttsService';
 
 export interface User {
@@ -461,7 +461,10 @@ export const useAuthStore = defineStore('auth', () => {
     if (previousUserId) {
       sessionGeneration.value += 1;
       queryClient.invalidateQueries({ queryKey: authKeys.profile(previousUserId) });
+      queryClient.invalidateQueries({ queryKey: llmKeys.credentials(previousUserId) });
+      queryClient.invalidateQueries({ queryKey: ttsKeys.settings(previousUserId) });
     }
+    clearAudioUrlCache();
     user.value = null;
     session.value = null;
     error.value = null;
@@ -781,7 +784,6 @@ export const useAuthStore = defineStore('auth', () => {
 
       // Clear all cached queries on sign out
       queryClient.clear();
-      clearAudioUrlCache();
 
       clearAuth();
       return true;

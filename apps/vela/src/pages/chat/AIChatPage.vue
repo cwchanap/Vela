@@ -662,7 +662,7 @@ const ensureSendable = async (
   }
   // A retired/unknown stored model id is display-only even with a configured
   // provider credential: block the send while keeping the selection visible.
-  if (!isPairAvailable(modelOptions.value, pair)) {
+  if (!isPairAvailable(buildLlmModelOptions([pair.provider]), pair)) {
     $q.notify({
       type: 'warning',
       message: `The ${LLM_PROVIDER_REGISTRY[selection.provider].label} model ${selection.model} is retired or unsupported. Pick another model in the header.`,

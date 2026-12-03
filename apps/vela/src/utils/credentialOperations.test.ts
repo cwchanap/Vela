@@ -12,6 +12,21 @@ const deferred = <T>() => {
   return { promise, resolve, reject };
 };
 
+describe('refreshCredentialMetadata', () => {
+  it('scopes both invalidations to the exact credential key', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const key = ['credentials', 'user-1'];
+    client.setQueryData(key, 'stale');
+    const invalidateSpy = vi.spyOn(client, 'invalidateQueries');
+
+    await refreshCredentialMetadata<string>(client, key);
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: key, exact: true, refetchType: 'none' });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: key, exact: true });
+    client.clear();
+  });
+});
+
 describe('settledCredentialMetadata', () => {
   const createClient = () =>
     new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });

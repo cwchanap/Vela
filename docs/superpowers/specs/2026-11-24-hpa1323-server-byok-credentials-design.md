@@ -1,7 +1,7 @@
 # HPA-1323 — secure server-side BYOK credentials
 
 **Status:** implementation design, simplified for the current hobby-project stage  
-**Delivery:** one PR, [#106](https://github.com/cwchanap/Vela/pull/106)
+**Delivery:** three-PR stack; PRs #107 and #108 are merged, and [#106](https://github.com/cwchanap/Vela/pull/106) is PR 3/3
 
 This document replaces the earlier exhaustive version. Detailed historical analysis remains in Git history. The implementation keeps the security boundaries that matter while using a much simpler maintenance-window cutover.
 

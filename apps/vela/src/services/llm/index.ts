@@ -14,7 +14,7 @@ import type {
   LlmResponse,
   RevocationGeneration,
 } from '@vela/common';
-import { isRevocationGeneration } from '@vela/common';
+import { isRevocationGeneration, parseLlmCredentialStatus } from '@vela/common';
 
 /** One non-stream chat generation against the authenticated /llm-chat route. */
 export interface GenerateInput {
@@ -47,11 +47,12 @@ export type AnalysisFrame =
  */
 export const llmClient = {
   async credentialStatus(expectedUserId?: string): Promise<LlmCredentialStatus> {
-    return httpJsonAuth<LlmCredentialStatus>(
+    const payload = await httpJsonAuth<unknown>(
       getApiUrl('credentials/llm'),
       undefined,
       expectedUserId,
     );
+    return parseLlmCredentialStatus(payload);
   },
 
   async saveCredential(

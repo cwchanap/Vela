@@ -44,7 +44,11 @@ const stubs = {
     props: ['modelValue', 'options'],
     emits: ['update:modelValue'],
   },
-  'q-input': { template: '<div />', props: ['modelValue'], emits: ['update:modelValue'] },
+  'q-input': {
+    template: '<div><slot /><slot name="append" /></div>',
+    props: ['modelValue'],
+    emits: ['update:modelValue'],
+  },
   'q-btn': {
     template: '<button :disabled="disable" @click="$emit(\'click\')"><slot /></button>',
     props: ['disable', 'loading'],
@@ -225,6 +229,63 @@ describe('TtsSection', () => {
     expect(saveTTSSettings).not.toHaveBeenCalled();
     expect(wrapper.vm.ttsApiKeyInput).toBe('replacement');
   });
+
+  it('exposes the TTS key visibility toggle as an accessible button', async () => {
+    const toggle = wrapper.find('[data-testid="tts-toggle-key-visibility"]');
+    expect(toggle.exists()).toBe(true);
+    expect(toggle.attributes('aria-label')).toBe('Show API key');
+
+    await toggle.trigger('click');
+
+    expect(wrapper.find('[data-testid="tts-toggle-key-visibility"]').attributes('aria-label')).toBe(
+      'Hide API key',
+    );
+  });
+
+  it.each([
+    ['query error', null, true],
+    ['missing revocation generation', { revocationGeneration: undefined }, false],
+  ] as const)(
+    'offers a retry when TTS status is unknown after a %s',
+    async (_name, patch, isError) => {
+      const userId = `tts-status-retry-${isError}`;
+      authStore.user = {
+        id: userId,
+        email: 'test@example.com',
+        avatar_url: null,
+        preferences: null,
+      };
+      authStore.setSession({ user: authStore.user });
+      const refetch = vi.fn();
+      vi.mocked(useTTSSettingsQuery).mockReturnValue({
+        data: ref(
+          patch === null
+            ? null
+            : {
+                provider: 'elevenlabs',
+                voiceId: 'ErXwobaYiN019PkySvjV',
+                model: 'eleven_v4',
+                hasApiKey: false,
+                ...patch,
+              },
+        ),
+        isPending: ref(false),
+        isError: ref(isError),
+        isFetching: ref(false),
+        isStale: ref(false),
+        refetch,
+      } as never);
+      wrapper.unmount();
+      wrapper = mountComponent();
+      await flushPromises();
+
+      const retry = wrapper.find('[data-testid="tts-retry-settings"]');
+      expect(wrapper.text()).toContain('Status unknown');
+      expect(retry.exists()).toBe(true);
+      await retry.trigger('click');
+      expect(refetch).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('rejects a save when the displayed selections lag behind fresh query data', async () => {
     const userId = 'round4-lagging-selection';
@@ -1669,7 +1730,10 @@ describe('TtsSection', () => {
       await wrapper.vm.saveSettingsHandler();
       expect(saveTTSSettings).toHaveBeenCalledTimes(1);
       expect(wrapper.vm.ttsApiKeyInput).toBe('synthetic-draft');
-      expect(invalidate).toHaveBeenCalledWith({ queryKey: ttsKeys.settings(userId) });
+      expect(invalidate).toHaveBeenCalledWith({
+        queryKey: ttsKeys.settings(userId),
+        exact: true,
+      });
     });
 
     it('identifies the saved TTS slot separately from a different selected provider', async () => {

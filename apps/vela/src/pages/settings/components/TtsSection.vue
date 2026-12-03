@@ -41,9 +41,13 @@
           :hint="ttsApiKeyHint"
         >
           <template #append>
-            <q-icon
-              :name="showTtsApiKey ? 'visibility_off' : 'visibility'"
-              class="cursor-pointer"
+            <q-btn
+              round
+              dense
+              flat
+              :icon="showTtsApiKey ? 'visibility_off' : 'visibility'"
+              :aria-label="showTtsApiKey ? 'Hide API key' : 'Show API key'"
+              data-testid="tts-toggle-key-visibility"
               @click="showTtsApiKey = !showTtsApiKey"
             />
           </template>
@@ -120,7 +124,16 @@
       <div class="col">
         <div class="text-caption">{{ ttsStatusLabel }}</div>
       </div>
-      <div class="col-auto">
+      <div class="col-auto row items-center q-gutter-xs">
+        <q-btn
+          v-if="isAuthenticated && ttsStatusUnknown && !ttsSettingsPending"
+          flat
+          dense
+          color="primary"
+          label="Retry"
+          data-testid="tts-retry-settings"
+          @click="refetchTtsSettings()"
+        />
         <q-badge v-if="ttsStatusUnknown" color="grey" outline>Status unknown</q-badge>
         <q-badge v-else-if="uncertainTts || ttsRetentionRisks.length > 0" color="warning" outline
           >Change uncertain</q-badge
@@ -195,6 +208,7 @@ const {
   isError: ttsSettingsError,
   isFetching: ttsSettingsFetching,
   isStale: ttsSettingsStale,
+  refetch: refetchTtsSettings,
 } = useTTSSettingsQuery();
 const queryClient = useQueryClient();
 
