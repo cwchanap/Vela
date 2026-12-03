@@ -1958,6 +1958,48 @@ describe('AIChatPage', () => {
       expect(chatStore.messages.some((m) => m.content === 'B reply')).toBe(true);
     });
 
+    it('keeps the replacement session pending reply when a stale user save lands', async () => {
+      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      // Mount (A), A pre-send, B mount, B pre-send, then B's post-save read
+      // fails so B keeps its own recovery continuation.
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'));
+      const saveGate = deferred<void>();
+      saveDelay = saveGate.promise;
+
+      mountComponent();
+      const chatStore = useChatStore();
+      await flushPromises();
+
+      await sendMessage('pending under account A');
+      await vi.waitFor(() => {
+        expect(saveBodies.some((body) => body.is_user === true)).toBe(true);
+      });
+
+      await switchToAccountB();
+      // A's request captured the gate when it was issued; B's saves resolve now.
+      saveDelay = null;
+
+      await sendMessage('pending under account B');
+      await vi.waitFor(() => {
+        expect(chatStore.pendingCredentialReply?.uid).toBe('user-b');
+      });
+
+      saveGate.resolve();
+      await flushPromises();
+
+      expect(chatStore.pendingCredentialReply?.uid).toBe('user-b');
+      expect(
+        chatStore.messages.filter(
+          (m) => m.type === 'user' && m.content === 'pending under account B',
+        ),
+      ).toHaveLength(1);
+    });
+
     it('does not apply a pending selection that resolves after switching accounts', async () => {
       threadRows = [createMockThread({ ThreadId: 't-1', title: 'A thread' })];
       messageRows = [createMockMessage('A thread body', false, 0, 't-1')];

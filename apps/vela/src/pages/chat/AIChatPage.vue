@@ -933,9 +933,11 @@ const onSend = async (draft: string) => {
       if (restarted !== null) saveCid = restarted;
     }
     // A durable replacement turn supersedes the older recovery continuation.
-    // Declined sends and unsaved local attempts must not erase that retry path.
-    if (userSaved) chat.clearPendingCredentialReply();
+    // Declined sends and unsaved local attempts must not erase that retry path,
+    // and a save that settles after an account switch must not erase the
+    // replacement session's own continuation.
     if (userSaved && !isStale()) {
+      chat.clearPendingCredentialReply();
       // Cancel any in-flight list GET first: with no cached data a bare
       // invalidate dedupes into that pending snapshot, which can predate this
       // turn's row (initial load) and would then never carry it. Cancelling
