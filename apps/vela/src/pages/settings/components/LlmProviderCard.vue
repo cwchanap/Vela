@@ -122,7 +122,7 @@ import {
 import { effortOptions, registryModels } from '@/utils/llmModelOptions';
 import { useLLMSettingsStore, type LlmThinkingPatch } from '@/stores/llmSettings';
 import { useAuthStore } from '@/stores/auth';
-import { useLlmCredentialMutations } from '@/composables/queries/useCredentialMutations';
+import { llmClient } from '@/services/llm';
 import {
   beginCredentialOperation,
   confirmCredentialRemoval,
@@ -154,7 +154,6 @@ const props = withDefaults(
 const store = useLLMSettingsStore();
 const authStore = useAuthStore();
 const queryClient = useQueryClient();
-const llmCredentials = useLlmCredentialMutations();
 
 const label = computed(() => LLM_PROVIDER_REGISTRY[props.provider].label);
 const providerModels = computed<readonly LlmModelInfo[]>(() => registryModels(props.provider));
@@ -273,7 +272,7 @@ async function saveKey() {
       !sameProvider()
     )
       return;
-    await llmCredentials.saveCredential(
+    await llmClient.saveCredential(
       provider,
       key,
       expectedGeneration,
@@ -361,7 +360,7 @@ async function removeKey() {
       !sameProvider()
     )
       return;
-    await llmCredentials.removeCredential(
+    await llmClient.removeCredential(
       provider,
       userId,
       () =>
