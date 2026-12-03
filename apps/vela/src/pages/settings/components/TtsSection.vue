@@ -148,7 +148,7 @@ import {
   type TtsSettings,
 } from '@vela/common';
 import { useTTSSettingsQuery } from '../../../composables/queries/useTTSQueries';
-import { useTtsCredentialMutations } from '../../../composables/queries/useCredentialMutations';
+import { deleteTTSSettingsKey, saveTTSSettings } from '@/services/ttsService';
 import { ttsKeys } from '@vela/common';
 import { useQueryClient } from '@tanstack/vue-query';
 import {
@@ -175,7 +175,6 @@ import {
 } from '@/utils/httpClient';
 
 const authStore = useAuthStore();
-const { saveTTSSettings, deleteTTSSettingsKey } = useTtsCredentialMutations();
 
 const isAuthenticated = computed(() => authStore.isAuthenticated);
 const currentUserId = computed(() => authStore.user?.id || authStore.session?.user?.id || null);
