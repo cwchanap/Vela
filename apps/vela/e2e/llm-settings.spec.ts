@@ -939,7 +939,7 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
           body: JSON.stringify({
             user_id: userId,
             expected_preferences_version: profile.preferences_version,
-            preferences: { darkMode: true, llm: profile.preferences.llm },
+            preferences: { darkMode: true, llm: { ...profile.preferences.llm, keys: {} } },
           }),
         });
         const changedLlm = await fetch('/api/profiles/update', {
@@ -967,10 +967,9 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
       llm?: { defaultModel?: { provider?: string }; thinking?: Record<string, string> };
     };
     expect(stored.darkMode).toBe(true);
-    // The old client echoes back the read snapshot, which the read path had
-    // already normalized to a supported provider — the fence's job is only to
-    // keep the echo write legal and block real llm edits.
-    expect(stored.llm?.defaultModel?.provider).toBe('google');
+    // The old client echoes back the normalized read snapshot, but omitting
+    // llm from the committed write preserves the stored provider verbatim.
+    expect(stored.llm?.defaultModel?.provider).toBe('retired-provider');
     expect(stored.llm?.thinking).toEqual({ 'gpt-6.1-sol': 'high' });
   });
 
@@ -1969,7 +1968,7 @@ test.describe('Settings - Theme and TTS regression', () => {
     );
     expect(crossProvider.unfenced.status).toBe(400);
     expect(crossProvider.unfenced.body).toMatchObject({
-      code: 'tts_invalid_provider_configuration',
+      code: 'tts_settings_conflict',
     });
     expect(crossProvider.cross.status).toBe(400);
     expect(crossProvider.cross.body).toMatchObject({ code: 'tts_not_configured' });
