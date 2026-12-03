@@ -76,7 +76,7 @@
     >
       {{ availabilityMessage }}
       <q-btn
-        v-if="credentialState === 'error'"
+        v-if="credentialState === 'error' || hasPendingReply"
         flat
         dense
         label="Retry"
@@ -108,6 +108,7 @@ const props = defineProps<{
   disabled?: boolean;
   credentialState?: 'checking' | 'error' | 'ready';
   providerConfigured?: boolean;
+  hasPendingReply?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -197,6 +198,8 @@ const currentUnavailable = computed(
   () => !!props.pair && !isPairAvailable(props.options, props.pair),
 );
 const availabilityMessage = computed(() => {
+  if (props.hasPendingReply)
+    return 'API key status could not be checked. Retry to continue the pending reply.';
   if (props.credentialState === 'checking') return 'Checking saved API keys…';
   if (props.credentialState === 'error') return 'API key status could not be checked.';
   if (!currentUnavailable.value || !props.pair) return '';

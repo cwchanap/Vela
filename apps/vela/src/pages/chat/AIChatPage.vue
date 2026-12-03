@@ -47,6 +47,7 @@
               "
               :credential-state="credentialState"
               :provider-configured="activeProviderConfigured"
+              :has-pending-reply="!!chat.pendingCredentialReply"
               @retry-credentials="retryCredentialStatus()"
               @update:pair="onModelSelect"
               @update:thinking="onThinkingSelect"
