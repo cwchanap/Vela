@@ -1099,6 +1099,42 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
 });
 
 test.describe('Credential revocation fence', () => {
+  test('tts fence mirrors same-provider blank-key retention rules', async () => {
+    const server = await startFenceServer('tts');
+    try {
+      const post = (body: Record<string, unknown>) =>
+        fetch(`${server.url}/api/tts/settings`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-synthetic-subject': SYNTHETIC_USER_A.userId,
+          },
+          body: JSON.stringify(body),
+        });
+      const settingsOnly = (provider: string) => post({ provider, expectedGeneration: null });
+      const withKey = (provider: string, apiKey: string) =>
+        post({ provider, apiKey, expectedGeneration: null });
+
+      const emptyRow = await settingsOnly('elevenlabs');
+      expect(emptyRow.status).toBe(400);
+      expect(await emptyRow.json()).toMatchObject({ code: 'tts_not_configured' });
+
+      expect((await withKey('elevenlabs', 'eleven-key')).status).toBe(200);
+      expect(server.key).toBe('eleven-key');
+
+      const crossProvider = await settingsOnly('openai');
+      expect(crossProvider.status).toBe(400);
+      expect(await crossProvider.json()).toMatchObject({ code: 'tts_not_configured' });
+
+      expect((await withKey('openai', 'openai-key')).status).toBe(200);
+      expect(server.key).toBe('openai-key');
+      expect((await settingsOnly('openai')).status).toBe(200);
+      expect(server.key).toBe('openai-key');
+    } finally {
+      await server.close();
+    }
+  });
+
   for (const purpose of ['llm', 'tts'] as const) {
     for (const mode of ['second client', 'reload'] as const) {
       test(`${purpose} delayed save cannot commit after remove across ${mode}`, async ({
@@ -1187,9 +1223,11 @@ test.describe('Credential revocation fence', () => {
           expect(await server.finished).toBe(409);
           if (saveResponse) {
             expect((await saveResponse).status()).toBe(409);
-            await expect(
-              page.getByText('Settings changed. Please refresh and try again.'),
-            ).toBeVisible();
+            const conflictMessage =
+              purpose === 'llm'
+                ? 'Credential changed. Refresh and try again.'
+                : 'TTS settings changed. Refresh and try again.';
+            await expect(page.getByText(conflictMessage)).toBeVisible();
             await expect(
               page.getByTestId(purpose === 'llm' ? 'llm-key-input-google' : 'tts-api-key-input'),
             ).toHaveValue('synthetic-delayed-key');

@@ -7,4 +7,5 @@ export * from './useTTSQueries';
 export * from './useVocabularyQueries';
 export * from './useLlmCredentialStatusQuery';
 export * from './useConfiguredLlmProviders';
+export * from './useCredentialMutations';
 export * from './useChatThreads';

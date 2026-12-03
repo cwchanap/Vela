@@ -1013,7 +1013,7 @@ describe('ttsService', () => {
 
       await expect(
         saveTTSSettings('elevenlabs', 'invalid-key', undefined, undefined, undefined, null),
-      ).rejects.toThrow('Credential change rejected. Check your settings and try again.');
+      ).rejects.toThrow('Invalid API key');
     });
 
     it('should throw generic error when API error message is missing or not a string', async () => {
@@ -1083,7 +1083,7 @@ describe('ttsService', () => {
       ).rejects.toThrow('Credential change rejected. Check your settings and try again.');
     });
 
-    it('treats an unexpected 422 response as an unknown mutation outcome', async () => {
+    it('treats a 422 response as a rejected mutation', async () => {
       mockFetch.mockResolvedValue(
         new Response('', {
           status: 422,
@@ -1094,7 +1094,7 @@ describe('ttsService', () => {
 
       await expect(
         saveTTSSettings('elevenlabs', 'bad-key', undefined, undefined, undefined, null),
-      ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+      ).rejects.toBeInstanceOf(CredentialMutationRejected);
     });
   });
 

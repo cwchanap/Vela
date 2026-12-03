@@ -13,6 +13,7 @@ import { CredentialMutationOutcomeUnknown, CredentialMutationRejected } from '@/
 import {
   credentialMetadataRefreshQueued,
   refreshCredentialMetadataAfterCurrent,
+  resetCredentialOperations,
 } from '@/utils/credentialOperations';
 import { fetchAuthSession } from 'aws-amplify/auth';
 
@@ -69,7 +70,7 @@ describe('TtsSection', () => {
     authStore = useAuthStore();
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     Notify.create = vi.fn() as never;
     settingsData = ref<unknown>(null);
     vi.mocked(saveTTSSettings).mockResolvedValue({ success: true } as never);
@@ -92,6 +93,8 @@ describe('TtsSection', () => {
 
   afterEach(() => {
     if (wrapper) wrapper.unmount();
+    resetCredentialOperations();
+    sessionStorage.clear();
     vi.unstubAllGlobals();
   });
 
@@ -312,6 +315,8 @@ describe('TtsSection', () => {
       wrapper = mountComponent();
       await flushPromises();
       expect(wrapper.text()).toContain('settings-only save');
+      expect(wrapper.text()).toContain('Change uncertain');
+      expect(wrapper.text()).not.toContain('Status unknown');
       wrapper.vm.ttsApiKeyInput = 'same-provider-key';
       await wrapper.vm.saveSettingsHandler();
       expect(saveTTSSettings).toHaveBeenCalledTimes(1);

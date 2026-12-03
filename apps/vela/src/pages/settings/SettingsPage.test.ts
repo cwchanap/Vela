@@ -180,6 +180,32 @@ describe('SettingsPage', () => {
         .findAllComponents(LlmProviderCard)
         .find((card) => card.props('provider') === 'google');
 
+    it('does not remount credential sections when the profile hydrates for the session user', async () => {
+      const authStore = useAuthStore();
+      authStore.user = null;
+      authStore.setSession({
+        user: { id: 'user-a', email: 'user-a@example.com' },
+        provider: 'cognito',
+      });
+      await flushPromises();
+
+      const beforeTts = wrapper.findComponent(TtsSection);
+      beforeTts.vm.ttsApiKeyInput = 'draft-key-being-typed';
+      const beforeCard = googleCard();
+      beforeCard!.vm.draftKey = 'draft-llm-key-being-typed';
+
+      authStore.user = {
+        id: 'user-a',
+        email: 'user-a@example.com',
+        avatar_url: null,
+        preferences: {},
+      } as never;
+      await flushPromises();
+
+      expect(wrapper.findComponent(TtsSection).vm.ttsApiKeyInput).toBe('draft-key-being-typed');
+      expect(googleCard()!.vm.draftKey).toBe('draft-llm-key-being-typed');
+    });
+
     it('keeps a pending LLM credential save out of the remounted session forms and notifications', async () => {
       const authStore = useAuthStore();
       signInAs(authStore, 'user-a');

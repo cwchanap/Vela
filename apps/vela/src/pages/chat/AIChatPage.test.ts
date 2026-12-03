@@ -287,6 +287,9 @@ describe('AIChatPage', () => {
     // Create fresh Pinia instance for test isolation
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    // clearAllMocks leaves unused one-shot implementations behind; a slower
+    // send path must not inherit a rejection queued by the previous test.
+    vi.mocked(llmModule.llmClient.credentialStatus).mockReset();
     vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue({
       configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
     });
@@ -722,6 +725,7 @@ describe('AIChatPage', () => {
       const chatStore = useChatStore();
 
       await sendMessage('Test message');
+      await vi.waitFor(() => expect(llmModule.llmClient.generate).toHaveBeenCalled());
       await wrapper.vm.$nextTick();
 
       // At this point, LLM is processing and typing indicator should be visible
@@ -742,12 +746,11 @@ describe('AIChatPage', () => {
       const chatStore = useChatStore();
 
       await sendMessage('Hello AI');
-      await flushPromises();
-
-      const messages = chatStore.messages;
-      expect(messages.some((m) => m.content === 'This is AI response' && m.type === 'ai')).toBe(
-        true,
-      );
+      await vi.waitFor(() => {
+        expect(
+          chatStore.messages.some((m) => m.content === 'This is AI response' && m.type === 'ai'),
+        ).toBe(true);
+      });
     });
 
     it('should reject an empty AI response instead of storing an invalid empty turn', async () => {
@@ -3745,6 +3748,7 @@ describe('AIChatPage', () => {
       const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
       vi.mocked(llmModule.llmClient.credentialStatus)
         .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
         .mockRejectedValueOnce(new Error('status read failed'))
         .mockResolvedValueOnce(configured);
       mockLLMResponse();
@@ -3770,7 +3774,7 @@ describe('AIChatPage', () => {
       await retry.trigger('click');
       await flushPromises();
 
-      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(3);
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(4);
       expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
       expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
       expect(chatStore.messages.filter((m) => m.type === 'user')).toHaveLength(1);
@@ -3792,6 +3796,7 @@ describe('AIChatPage', () => {
         });
         vi.mocked(llmModule.llmClient.credentialStatus)
           .mockResolvedValueOnce(configured)
+          .mockResolvedValueOnce(configured)
           .mockImplementationOnce(() => stuckStatus)
           .mockResolvedValue(configured);
         mockLLMResponse();
@@ -3800,7 +3805,7 @@ describe('AIChatPage', () => {
 
         await sendMessage('timeout pending text');
         await flushPromises();
-        expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(3);
 
         await vi.advanceTimersByTimeAsync(30_000);
         await flushPromises();
@@ -3837,6 +3842,7 @@ describe('AIChatPage', () => {
       const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
       vi.mocked(llmModule.llmClient.credentialStatus)
         .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
         .mockRejectedValueOnce(new Error('status read failed'))
         .mockResolvedValueOnce(configured);
       mockLLMResponse();
@@ -3859,9 +3865,116 @@ describe('AIChatPage', () => {
       ).toHaveLength(1);
     });
 
+    it('keeps the pending reply retry when a different send is declined before committing', async () => {
+      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValue(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('saved turn awaiting status retry');
+      await flushPromises();
+      const chatStore = useChatStore();
+      expect(chatStore.pendingCredentialReply).not.toBeNull();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+
+      await sendMessage('a different message');
+      await flushPromises();
+
+      expect(chatStore.pendingCredentialReply).not.toBeNull();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(
+        chatStore.messages.filter((m) => m.type === 'user' && m.content === 'a different message'),
+      ).toHaveLength(0);
+
+      await wrapper.find('[data-testid="chat-retry-credential-status"]').trigger('click');
+      await flushPromises();
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not interrupt a thread restore when a send is declined while offline', async () => {
+      threadRows = [createMockThread({ ThreadId: 'thread-1' })];
+      messageRows = [createMockMessage('Saved history', true)];
+      const messagesGate = deferred<void>();
+      messagesDelays['thread-1'] = messagesGate.promise;
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await wrapper.find('[data-testid="llm-chat-thread-item"]').trigger('click');
+      await flushPromises();
+      expect(useChatStore().threadSelectPending).toBe(true);
+
+      onlineManager.setOnline(false);
+      await sendMessage('offline during thread restore');
+      await flushPromises();
+      messagesGate.resolve();
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(chatStore.threadSelectPending).toBe(false);
+      expect(chatStore.chatId).toBe('thread-1');
+      expect(chatStore.messages.some((m) => m.content === 'Saved history')).toBe(true);
+    });
+
+    it('keeps the pending reply retry when its retry is attempted offline', async () => {
+      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValue(configured);
+      mockLLMResponse();
+      vi.mocked(llmModule.llmClient.generate).mockRejectedValueOnce(
+        new TypeError('network offline'),
+      );
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('pending retry offline text');
+      await flushPromises();
+      expect(useChatStore().pendingCredentialReply).not.toBeNull();
+
+      onlineManager.setOnline(false);
+      await wrapper.find('[data-testid="chat-retry-credential-status"]').trigger('click');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(chatStore.pendingCredentialReply).not.toBeNull();
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(wrapper.find('[data-testid="chat-retry-credential-status"]').exists()).toBe(true);
+    });
+
+    it('rechecks a cached configured provider before saving a new user turn', async () => {
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce({ configuredProviders: ['google'] })
+        .mockResolvedValue({ configuredProviders: [] });
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('key removed since the cached status');
+      await flushPromises();
+
+      expect(saveFetches()).toHaveLength(0);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(useChatStore().messages.some((m) => m.type === 'user')).toBe(false);
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('No API key saved for Google'),
+        }),
+      );
+    });
+
     it('keeps pending reply recovery across a page remount', async () => {
       const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
       vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
         .mockResolvedValueOnce(configured)
         .mockRejectedValueOnce(new Error('status read failed'))
         .mockResolvedValue(configured);
@@ -3892,6 +4005,7 @@ describe('AIChatPage', () => {
       const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
       vi.mocked(llmModule.llmClient.credentialStatus)
         .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
         .mockRejectedValueOnce(new Error('status read failed'))
         .mockResolvedValue(configured);
       mockLLMResponse();
@@ -3917,6 +4031,7 @@ describe('AIChatPage', () => {
     it('does not resume a pending reply after the session changes', async () => {
       const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
       vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
         .mockResolvedValueOnce(configured)
         .mockRejectedValueOnce(new Error('status read failed'))
         .mockResolvedValue(configured);
@@ -3988,6 +4103,7 @@ describe('AIChatPage', () => {
         defaultModel: { provider: 'anthropic', model: 'claude-opus-5-5' },
       };
       vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce({ configuredProviders: ['anthropic'] })
         .mockResolvedValueOnce({ configuredProviders: ['anthropic'] })
         .mockResolvedValue({ configuredProviders: [] });
       mockLLMResponse();
@@ -4221,6 +4337,9 @@ describe('AIChatPage', () => {
         .mockResolvedValueOnce({
           configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
         })
+        .mockResolvedValueOnce({
+          configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+        })
         .mockImplementationOnce(() => statusGate.promise)
         .mockImplementationOnce(() => replacementGate.promise)
         .mockResolvedValue({ configuredProviders: [] });
@@ -4230,7 +4349,7 @@ describe('AIChatPage', () => {
 
       const sendPromise = sendMessage('settings removes key mid-check');
       await vi.waitFor(() => {
-        expect(vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length).toBe(2);
+        expect(vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length).toBe(3);
       });
 
       // A Settings save's tracked refresh cancels the send's pre-generate
@@ -4323,9 +4442,9 @@ describe('AIChatPage', () => {
       });
       await flushPromises();
 
-      // Joining meant no superseding fetch: the Settings caller received
-      // its snapshot and the send consumed the same verified result.
-      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(2);
+      // Joining meant no superseding pre-save fetch; the third read is the
+      // required post-save verification before generation.
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(3);
       await expect(tracked).resolves.toEqual({
         configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
       });

@@ -18,15 +18,16 @@ export class CredentialMutationOutcomeUnknown extends Error {
 export class CredentialMutationRejected extends Error {
   status: number;
 
-  constructor(status: number) {
+  constructor(status: number, serverMessage?: string) {
     const message =
       status === 503
         ? 'Credential service unavailable; no changes were made by this request. Please try again.'
         : status === 401 || status === 403
           ? 'Authentication required. Please sign in.'
-          : status === 409
-            ? 'Settings changed. Please refresh and try again.'
-            : 'Credential change rejected. Check your settings and try again.';
+          : (serverMessage ??
+            (status === 409
+              ? 'Settings changed. Please refresh and try again.'
+              : 'Credential change rejected. Check your settings and try again.'));
     super(message);
     this.name = 'CredentialMutationRejected';
     this.status = status;
@@ -103,6 +104,32 @@ async function getErrorMessage(res: Response): Promise<string> {
   return msg;
 }
 
+const submittedCredentialSecrets = (init: RequestInit | undefined): string[] => {
+  if (typeof init?.body !== 'string') return [];
+  try {
+    const parsed: unknown = JSON.parse(init.body);
+    if (!parsed || typeof parsed !== 'object' || !('apiKey' in parsed)) return [];
+    const apiKey = (parsed as { apiKey?: unknown }).apiKey;
+    if (typeof apiKey !== 'string' || apiKey.length === 0) return [];
+    return [...new Set([apiKey, apiKey.trim()])].filter((value) => value.length > 0);
+  } catch {
+    return [];
+  }
+};
+
+const credentialServerMessage = (
+  detail: string,
+  statusText: string,
+  init: RequestInit | undefined,
+): string | undefined => {
+  let message = detail.trim();
+  for (const secret of submittedCredentialSecrets(init)) {
+    message = message.split(secret).join('[redacted]');
+  }
+  if (!message || message === statusText) return undefined;
+  return message.slice(0, 500);
+};
+
 async function fetchJsonWithTimeout<T>(
   input: RequestInfo,
   init: RequestInit | undefined,
@@ -158,8 +185,12 @@ async function fetchJsonWithTimeout<T>(
 
     if (!res.ok) {
       if (credentialMutation) {
-        if ([400, 401, 403, 409].includes(res.status)) {
-          throw new CredentialMutationRejected(res.status);
+        if (res.status >= 400 && res.status < 500 && res.status !== 408) {
+          const detail = await Promise.race([getErrorMessage(res), abortPromise]);
+          throw new CredentialMutationRejected(
+            res.status,
+            credentialServerMessage(detail, res.statusText, init),
+          );
         }
         if (res.status === 503 && isJsonResponse(res)) {
           const body = await Promise.race([res.json().catch(() => null), abortPromise]);

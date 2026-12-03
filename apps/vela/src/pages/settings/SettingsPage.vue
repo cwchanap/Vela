@@ -23,6 +23,7 @@ import LlmProvidersSection from './components/LlmProvidersSection.vue';
 import TtsSection from './components/TtsSection.vue';
 const authStore = useAuthStore();
 const settingsSectionKey = computed(
-  () => `${authStore.user?.id ?? 'signed-out'}:${authStore.sessionGeneration}`,
+  () =>
+    `${authStore.user?.id ?? authStore.session?.user?.id ?? 'signed-out'}:${authStore.sessionGeneration}`,
 );
 </script>

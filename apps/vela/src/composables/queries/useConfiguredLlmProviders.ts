@@ -58,19 +58,16 @@ export function useConfiguredLlmProviders() {
   };
 
   /**
-   * Refresh-on-miss for a possibly-stale snapshot: when a successful status
-   * read does not list the provider, fetch once more before the caller
-   * declines — the key may have been saved after the cached status was read.
-   * Pending/error queries return 'unknown' without fetching; those states are
-   * the caller's concern. The refreshed snapshot is consumed only after every
-   * tracked refresh and in-flight fetch has settled, so a Settings save that
+   * Verify the provider from a fresh settled status read. Even a positive
+   * cached snapshot can be minutes old, so trusting it would let callers
+   * commit work before discovering that the key was removed. The refreshed
+   * snapshot is consumed only after every tracked refresh and in-flight
+   * fetch has settled, so a Settings save that
    * supersedes this read can never be mistaken for a completed check.
    */
   const ensureProviderConfigured = async (
     provider: LlmProvider,
   ): Promise<ConfiguredProviderCheck> => {
-    if (configuredProviders.value.includes(provider)) return 'configured';
-    if (!credentialStatusQuery.isSuccess.value) return 'unknown';
     const providers = await refreshConfiguredProviders();
     if (providers === undefined) return 'unknown';
     return providers.includes(provider) ? 'configured' : 'missing';
