@@ -1875,34 +1875,6 @@ describe('AIChatPage', () => {
       expect(chatStore.messages.some((m) => m.content === 'slow thread body')).toBe(false);
     });
 
-    it('does not let a pending selection overwrite an in-flight send', async () => {
-      threadRows = [createMockThread({ ThreadId: 't-1', title: 'Slow thread' })];
-      messageRows = [createMockMessage('late thread body', false, 0, 't-1')];
-      const slow = deferred<void>();
-      messagesDelays['t-1'] = slow.promise;
-      const llmGate = deferred<LlmResponse>();
-      vi.spyOn(llmModule.llmClient, 'generate').mockReturnValueOnce(llmGate.promise);
-
-      mountComponent();
-      const chatStore = useChatStore();
-      await flushPromises();
-
-      await wrapper.find('[data-testid="llm-chat-thread-item"]').trigger('click');
-      await sendMessage('Send while selecting');
-      await flushPromises();
-
-      slow.resolve();
-      await flushPromises();
-
-      expect(chatStore.messages.some((m) => m.content === 'late thread body')).toBe(false);
-      expect(chatStore.messages.some((m) => m.content === 'Send while selecting')).toBe(true);
-      expect(chatStore.chatId).not.toBe('t-1');
-
-      llmGate.resolve({ text: 'busy reply' });
-      await flushPromises();
-      expect(chatStore.messages.some((m) => m.content === 'busy reply')).toBe(true);
-    });
-
     it('does not apply an LLM reply that resolves after switching accounts', async () => {
       const llmGate = deferred<LlmResponse>();
       vi.spyOn(llmModule.llmClient, 'generate').mockReturnValueOnce(llmGate.promise);
@@ -3938,7 +3910,65 @@ describe('AIChatPage', () => {
       expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
     });
 
-    it('does not interrupt a thread restore when a send is declined while offline', async () => {
+    it('retries a pending reply with its original history instead of later unsaved turns', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+        let resolveStuckStatus!: (_value: typeof configured) => void;
+        const stuckStatus = new Promise<typeof configured>((resolve) => {
+          resolveStuckStatus = resolve;
+        });
+        vi.mocked(llmModule.llmClient.credentialStatus)
+          .mockResolvedValueOnce(configured)
+          .mockResolvedValueOnce(configured)
+          .mockImplementationOnce(() => stuckStatus)
+          .mockResolvedValue(configured);
+        vi.mocked(llmModule.llmClient.generate)
+          .mockResolvedValueOnce({ text: 'unsaved turn B reply' } as LlmResponse)
+          .mockResolvedValue({ text: 'recovered turn A reply' } as LlmResponse);
+        mountComponent();
+        await flushPromises();
+
+        await sendMessage('saved turn A');
+        await flushPromises();
+        await vi.advanceTimersByTimeAsync(30_000);
+        await flushPromises();
+
+        const chatStore = useChatStore();
+        expect(chatStore.pendingCredentialReply).not.toBeNull();
+        expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+
+        // The stuck read can still land after the waiter times out. That
+        // restores a usable credential snapshot without consuming the pending
+        // continuation, so a later send may pass preflight.
+        resolveStuckStatus(configured);
+        await flushPromises();
+
+        saveFailures.user = true;
+        await sendMessage('unsaved turn B');
+        await flushPromises();
+
+        expect(chatStore.pendingCredentialReply).not.toBeNull();
+        expect(chatStore.messages.some((m) => m.content === 'unsaved turn B')).toBe(true);
+        expect(chatStore.messages.some((m) => m.content === 'unsaved turn B reply')).toBe(true);
+        expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+
+        await wrapper.find('[data-testid="chat-retry-credential-status"]').trigger('click');
+        await flushPromises();
+
+        expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(2);
+        const retryPayload = vi.mocked(llmModule.llmClient.generate).mock.calls[1]![0];
+        expect(
+          retryPayload.messages.filter((m) => m.role === 'user').map((m) => m.content),
+        ).toEqual(['saved turn A']);
+        expect(retryPayload.messages.some((m) => m.content === 'unsaved turn B')).toBe(false);
+        expect(retryPayload.messages.some((m) => m.content === 'unsaved turn B reply')).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('blocks sending while a thread restore is in flight', async () => {
       threadRows = [createMockThread({ ThreadId: 'thread-1' })];
       messageRows = [createMockMessage('Saved history', true)];
       const messagesGate = deferred<void>();
@@ -3951,9 +3981,18 @@ describe('AIChatPage', () => {
       await flushPromises();
       expect(useChatStore().threadSelectPending).toBe(true);
 
-      onlineManager.setOnline(false);
-      await sendMessage('offline during thread restore');
+      await sendMessage('send during thread restore');
       await flushPromises();
+
+      expect(saveFetches()).toHaveLength(0);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(useChatStore().messages.some((m) => m.content === 'send during thread restore')).toBe(
+        false,
+      );
+      expect(
+        (wrapper.find('[data-testid="llm-chat-input"]').element as HTMLInputElement).value,
+      ).toBe('send during thread restore');
+
       messagesGate.resolve();
       await flushPromises();
 

@@ -134,7 +134,6 @@ import {
   LLM_PROVIDERS,
   LLM_PROVIDER_REGISTRY,
   type LlmEffort,
-  type LlmMessage,
   type LlmModelPair,
   type LlmProvider,
 } from '@vela/common';
@@ -695,15 +694,11 @@ const clearPendingCredentialReply = (savedTurn: SavedTurnGeneration) => {
 };
 
 const generateSavedTurn = async (savedTurn: SavedTurnGeneration): Promise<void> => {
-  const { saveCid, uid, activePair, thinkingOverride, turns, userSaved } = savedTurn;
+  const { saveCid, uid, activePair, thinkingOverride, turns, requestMessages, userSaved } =
+    savedTurn;
   const isStale = () => isStaleOperation(savedTurn.opGen, savedTurn.sessionGen);
   const systemPrompt =
     'You are a helpful Japanese learning assistant. Keep responses concise and friendly. When relevant, include romaji for Japanese text.';
-
-  const history: LlmMessage[] = chat.messages.map((m) => ({
-    role: m.type === 'user' ? 'user' : 'assistant',
-    content: m.content,
-  }));
 
   // Resolve the request selection and the explicit override together,
   // immediately before generation: Settings key/effort edits during the
@@ -743,7 +738,7 @@ const generateSavedTurn = async (savedTurn: SavedTurnGeneration): Promise<void> 
       model: requestSelection.model,
       ...(thinking ? { thinking } : {}),
       system: systemPrompt,
-      messages: history,
+      messages: requestMessages.map((message) => ({ ...message })),
     },
     uid,
   );
@@ -858,7 +853,7 @@ const retryCredentialStatus = () => {
 
 const onSend = async (draft: string) => {
   const content = draft.trim();
-  if (!content || chat.isLoading || chat.modelPatchPending) return;
+  if (!content || chat.isLoading || chat.modelPatchPending || chat.threadSelectPending) return;
 
   const pending = chat.pendingCredentialReply;
   const pendingContent = pending?.turns[0]?.isUser ? pending.turns[0].message : undefined;
@@ -959,6 +954,10 @@ const onSend = async (draft: string) => {
       opGen,
       sessionGen,
       turns,
+      requestMessages: chat.messages.map((m) => ({
+        role: m.type === 'user' ? 'user' : 'assistant',
+        content: m.content,
+      })),
       userSaved,
     };
     await generateSavedTurn(savedTurn);

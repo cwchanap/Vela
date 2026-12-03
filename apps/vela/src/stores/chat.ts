@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import type { LlmEffort, LlmModelPair } from '@vela/common';
+import type { LlmEffort, LlmMessage, LlmModelPair } from '@vela/common';
 
 export interface ChatMessage {
   id: string;
@@ -19,6 +19,7 @@ export interface SavedTurnGeneration {
   opGen: number;
   sessionGen: number;
   turns: Array<{ message: string; isUser: boolean }>;
+  requestMessages: readonly Readonly<LlmMessage>[];
   userSaved: boolean;
 }
 
