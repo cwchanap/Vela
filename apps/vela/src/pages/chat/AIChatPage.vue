@@ -47,7 +47,7 @@
               "
               :credential-state="credentialState"
               :provider-configured="activeProviderConfigured"
-              @retry-credentials="credentialStatusQuery.refetch()"
+              @retry-credentials="retryCredentialStatus()"
               @update:pair="onModelSelect"
               @update:thinking="onThinkingSelect"
             />
@@ -137,7 +137,7 @@ import {
   type LlmModelPair,
   type LlmProvider,
 } from '@vela/common';
-import { useChatStore } from '../../stores/chat';
+import { useChatStore, type SavedTurnGeneration } from '../../stores/chat';
 import { useLLMSettingsStore, type LlmSelection } from '../../stores/llmSettings';
 import { useAuthStore } from '../../stores/auth';
 import ChatMessageList from './components/ChatMessageList.vue';
@@ -672,9 +672,189 @@ const ensureSendable = async (
   return true;
 };
 
+// A credential-status failure can happen after the user turn has already been
+// committed. Keep that exact continuation so the picker retry can finish the
+// reply instead of forcing the user to append the same turn a second time.
+const samePendingReply = (a: SavedTurnGeneration, b: SavedTurnGeneration) =>
+  a.opGen === b.opGen && a.sessionGen === b.sessionGen && a.threadId === b.threadId;
+
+const pendingReplyIsLive = (pending: SavedTurnGeneration) => {
+  const current = chat.pendingCredentialReply;
+  return (
+    !!current &&
+    samePendingReply(current, pending) &&
+    !isStaleOperation(pending.opGen, pending.sessionGen) &&
+    chat.chatId === pending.threadId
+  );
+};
+
+const clearPendingCredentialReply = (savedTurn: SavedTurnGeneration) => {
+  const current = chat.pendingCredentialReply;
+  if (current && samePendingReply(current, savedTurn)) chat.clearPendingCredentialReply();
+};
+
+const generateSavedTurn = async (savedTurn: SavedTurnGeneration): Promise<void> => {
+  const { saveCid, uid, activePair, thinkingOverride, turns, userSaved } = savedTurn;
+  const isStale = () => isStaleOperation(savedTurn.opGen, savedTurn.sessionGen);
+  const systemPrompt =
+    'You are a helpful Japanese learning assistant. Keep responses concise and friendly. When relevant, include romaji for Japanese text.';
+
+  const history: LlmMessage[] = chat.messages.map((m) => ({
+    role: m.type === 'user' ? 'user' : 'assistant',
+    content: m.content,
+  }));
+
+  // Resolve the request selection and the explicit override together,
+  // immediately before generation: Settings key/effort edits during the
+  // awaited save above must not leak into this request.
+  const requestSelection = llmSettings.selectionFor(activePair);
+  // One verified status read: a Settings save can supersede a raw refetch,
+  // so the settled path waits for the replacement read and consumes only a
+  // non-invalidated snapshot instead of abandoning a persisted turn.
+  const verifiedProviders = await refreshConfiguredProviders();
+  // The awaited read is another suspension point: A→B and even A→B→A
+  // must not start paid generation or surface guidance in the replacement
+  // session merely because the subject string matches again.
+  if (isStale()) return;
+  if (verifiedProviders === undefined) {
+    chat.setPendingCredentialReply(savedTurn);
+    $q.notify({
+      type: 'warning',
+      message: 'API key status could not be checked. Retry the check before sending.',
+    });
+    return;
+  }
+  // The recovery only covers an inconclusive status read. Once a read
+  // verifies — even when it declines generation — the pending continuation
+  // has been consumed and must not fire from a later unrelated retry.
+  clearPendingCredentialReply(savedTurn);
+  if (!(await ensureSendable(activePair, requestSelection, false, verifiedProviders))) return;
+  // The awaited check is the last suspension point before paid generation:
+  // re-verify the operation identity so a superseded send never generates.
+  if (isStale()) return;
+  const thinking = thinkingOverride ?? requestSelection.thinking;
+  // Snapshot immediately before generate: cache evidence is dated from
+  // request start, not response completion.
+  const requestStartedAt = Date.now();
+  const resp = await llmClient.generate(
+    {
+      provider: requestSelection.provider,
+      model: requestSelection.model,
+      ...(thinking ? { thinking } : {}),
+      system: systemPrompt,
+      messages: history,
+    },
+    uid,
+  );
+  if (isStale()) return;
+
+  // A successful-but-empty reply must not be stored: an empty assistant
+  // turn would make the next request fail content min(1) validation.
+  if (!resp.text.trim()) {
+    throw new Error('The AI returned an empty response. Please try again.');
+  }
+
+  chat.addMessage({ type: 'ai', content: resp.text });
+  turns.push({ message: resp.text, isUser: false });
+
+  // Cache evidence only on positive reads/writes, and only for providers
+  // with a prompt-cache TTL: otherwise clear the timer and omit lastLlmAt
+  // so the assistant-save transaction REMOVEs any old timestamp. A failed
+  // history save below may keep this local estimate but claims nothing.
+  const usage = resp.usage;
+  const hasCacheEvidence = !!usage && (usage.cachedInputTokens > 0 || usage.cacheWriteTokens > 0);
+  const assistantLastLlmAt =
+    hasCacheEvidence && LLM_PROVIDER_REGISTRY[activePair.provider].cacheTtlSeconds !== null
+      ? requestStartedAt
+      : undefined;
+  chat.setCacheStartedAt(assistantLastLlmAt ?? null);
+
+  // Skip the assistant save when the user save failed: the message would be
+  // written without a companion user turn or surviving thread metadata.
+  if (userSaved) {
+    const assistantSave = await persistMessage(
+      saveCid,
+      uid,
+      resp.text,
+      false,
+      isStale,
+      activePair,
+      assistantLastLlmAt,
+      requestStartedAt,
+    );
+    if (assistantSave === 'gone') {
+      await restartDeletedChat(
+        uid,
+        turns,
+        isStale,
+        activePair,
+        assistantLastLlmAt,
+        requestStartedAt,
+      );
+    }
+  }
+};
+
+const reportSendFailure = (e: unknown, isStale: () => boolean) => {
+  if (isStale()) return;
+  console.error(e);
+  const message = describeLlmError(e, 'Failed to get AI response');
+  chat.setError(message);
+  $q.notify({ type: 'negative', message });
+};
+
+const finishSendAttempt = async (isStale: () => boolean) => {
+  if (isStale()) return;
+  chat.setTyping(false);
+  chat.setLoading(false);
+  // A declined send committed no turn: retry the untouched-seed check
+  // here so hydration deferred by the in-flight lock is not lost until
+  // remount. A committed turn already vetoes the reseed on its own.
+  reseedUntouchedSeed();
+  await scrollToBottom();
+};
+
+const resumePendingReply = async (pending: SavedTurnGeneration) => {
+  if (chat.isLoading || chat.modelPatchPending) return;
+  if (!pendingReplyIsLive(pending)) {
+    clearPendingCredentialReply(pending);
+    return;
+  }
+  const isStale = () => isStaleOperation(pending.opGen, pending.sessionGen);
+  chat.clearError();
+  chat.setLoading(true);
+  chat.setTyping(true);
+  try {
+    await generateSavedTurn(pending);
+  } catch (e: unknown) {
+    reportSendFailure(e, isStale);
+  } finally {
+    await finishSendAttempt(isStale);
+  }
+};
+
+const retryCredentialStatus = () => {
+  const pending = chat.pendingCredentialReply;
+  if (!pending) {
+    void credentialStatusQuery.refetch();
+    return;
+  }
+  void resumePendingReply(pending);
+};
+
 const onSend = async (draft: string) => {
   const content = draft.trim();
   if (!content || chat.isLoading || chat.modelPatchPending) return;
+
+  const pending = chat.pendingCredentialReply;
+  const pendingContent = pending?.turns[0]?.isUser ? pending.turns[0].message : undefined;
+  if (pending && pendingReplyIsLive(pending) && pendingContent === content) {
+    // The first attempt already appended and saved this user turn. Treat an
+    // identical resend as the retry for that turn, not as a new turn.
+    input.value = '';
+    await resumePendingReply(pending);
+    return;
+  }
 
   chat.clearError();
 
@@ -743,114 +923,22 @@ const onSend = async (draft: string) => {
     }
     if (isStale()) return;
 
-    const systemPrompt =
-      'You are a helpful Japanese learning assistant. Keep responses concise and friendly. When relevant, include romaji for Japanese text.';
-
-    const history: LlmMessage[] = chat.messages.map((m) => ({
-      role: m.type === 'user' ? 'user' : 'assistant',
-      content: m.content,
-    }));
-
-    // Resolve the request selection and the explicit override together,
-    // immediately before generation: Settings key/effort edits during the
-    // awaited save above must not leak into this request.
-    const requestSelection = llmSettings.selectionFor(activePair);
-    // One verified status read: a Settings save can supersede a raw refetch,
-    // so the settled path waits for the replacement read and consumes only a
-    // non-invalidated snapshot instead of abandoning a persisted turn.
-    const verifiedProviders = await refreshConfiguredProviders();
-    // The awaited read is another suspension point: A→B and even A→B→A
-    // must not start paid generation or surface guidance in the replacement
-    // session merely because the subject string matches again.
-    if (isStale()) return;
-    if (verifiedProviders === undefined) {
-      $q.notify({
-        type: 'warning',
-        message: 'API key status could not be checked. Retry the check before sending.',
-      });
-      return;
-    }
-    if (!(await ensureSendable(activePair, requestSelection, false, verifiedProviders))) return;
-    // The awaited check is the last suspension point before paid generation:
-    // re-verify the operation identity so a superseded send never generates.
-    if (isStale()) return;
-    const thinking = thinkingOverride ?? requestSelection.thinking;
-    // Snapshot immediately before generate: cache evidence is dated from
-    // request start, not response completion.
-    const requestStartedAt = Date.now();
-    const resp = await llmClient.generate(
-      {
-        provider: requestSelection.provider,
-        model: requestSelection.model,
-        ...(thinking ? { thinking } : {}),
-        system: systemPrompt,
-        messages: history,
-      },
+    const savedTurn: SavedTurnGeneration = {
+      saveCid,
+      threadId: chat.chatId ?? saveCid,
       uid,
-    );
-    if (isStale()) return;
-
-    // A successful-but-empty reply must not be stored: an empty assistant
-    // turn would make the next request fail content min(1) validation.
-    if (!resp.text.trim()) {
-      throw new Error('The AI returned an empty response. Please try again.');
-    }
-
-    chat.addMessage({ type: 'ai', content: resp.text });
-    turns.push({ message: resp.text, isUser: false });
-
-    // Cache evidence only on positive reads/writes, and only for providers
-    // with a prompt-cache TTL: otherwise clear the timer and omit lastLlmAt
-    // so the assistant-save transaction REMOVEs any old timestamp. A failed
-    // history save below may keep this local estimate but claims nothing.
-    const usage = resp.usage;
-    const hasCacheEvidence = !!usage && (usage.cachedInputTokens > 0 || usage.cacheWriteTokens > 0);
-    const assistantLastLlmAt =
-      hasCacheEvidence && LLM_PROVIDER_REGISTRY[activePair.provider].cacheTtlSeconds !== null
-        ? requestStartedAt
-        : undefined;
-    chat.setCacheStartedAt(assistantLastLlmAt ?? null);
-
-    // Skip the assistant save when the user save failed: the message would be
-    // written without a companion user turn or surviving thread metadata.
-    if (userSaved) {
-      const assistantSave = await persistMessage(
-        saveCid,
-        uid,
-        resp.text,
-        false,
-        isStale,
-        activePair,
-        assistantLastLlmAt,
-        requestStartedAt,
-      );
-      if (assistantSave === 'gone') {
-        await restartDeletedChat(
-          uid,
-          turns,
-          isStale,
-          activePair,
-          assistantLastLlmAt,
-          requestStartedAt,
-        );
-      }
-    }
+      activePair: { ...activePair },
+      thinkingOverride,
+      opGen,
+      sessionGen,
+      turns,
+      userSaved,
+    };
+    await generateSavedTurn(savedTurn);
   } catch (e: unknown) {
-    if (isStale()) return;
-    console.error(e);
-    const message = describeLlmError(e, 'Failed to get AI response');
-    chat.setError(message);
-    $q.notify({ type: 'negative', message });
+    reportSendFailure(e, isStale);
   } finally {
-    if (!isStale()) {
-      chat.setTyping(false);
-      chat.setLoading(false);
-      // A declined send committed no turn: retry the untouched-seed check
-      // here so hydration deferred by the in-flight lock is not lost until
-      // remount. A committed turn already vetoes the reseed on its own.
-      reseedUntouchedSeed();
-      await scrollToBottom();
-    }
+    await finishSendAttempt(isStale);
   }
 };
 

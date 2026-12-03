@@ -132,7 +132,7 @@ Inspect the single JSON summary. It must contain counts/categories only. Never c
 
 Outside loopback mode the script refuses to run unless `--profiles-table` is `vela-profiles` and `--tts-table` is `vela-tts-settings`, so a swapped pair fails before the account check, any scan, or any write. No additional IAM permission is needed; the check is name-based because both deployed tables share the same `user_id` key schema.
 
-If both tables already report zero retired fields, skip apply and continue to restoration and smoke testing.
+If both tables already report zero retired fields, skip apply and continue to section 5a so the new client deploys before restoration and smoke testing.
 
 ## 5. Apply and verify cleanup
 

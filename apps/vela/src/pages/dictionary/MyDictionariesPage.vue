@@ -764,7 +764,15 @@ watch(aiDialog, (open) => {
 // must not continue spending the replacement account's credential unseen.
 watch(
   () => authStore.sessionGeneration,
-  () => analysisAbort?.abort(),
+  () => {
+    analysisAbort?.abort();
+    aiDialog.value = false;
+    analyzing.value = false;
+    analyzingSentence.value = null;
+    analysisResult.value = null;
+    analysisError.value = '';
+    streamingText.value = '';
+  },
 );
 onUnmounted(() => analysisAbort?.abort());
 

@@ -931,6 +931,43 @@ describe('MyDictionariesPage', () => {
       wrapper.unmount();
       expect(signals[0].aborted).toBe(true);
     });
+
+    it('closes and clears a visible analysis when the account changes', async () => {
+      const { llmClient } = await import('@/services/llm');
+      const signals: AbortSignal[] = [];
+      vi.mocked(llmClient.analyzeSentenceStream).mockImplementation((input, onEvent) => {
+        signals.push(input.signal as AbortSignal);
+        onEvent({
+          type: 'metadata',
+          sentence: mockEntry.sentence,
+          provider: 'google',
+          model: 'gemini-3.8-flash',
+        });
+        onEvent({ type: 'chunk', text: 'previous account output' });
+        return new Promise<void>(() => {});
+      });
+      wrapper = mountComponent();
+      await flushPromises();
+
+      void wrapper.vm.handleAskAI(mockEntry);
+      await flushPromises();
+      expect(wrapper.vm.aiDialog).toBe(true);
+      expect(wrapper.vm.streamingText).toBe('previous account output');
+
+      authStore.setSession({
+        user: { id: 'user-2', email: 'other@example.com' },
+        provider: 'cognito',
+      });
+      await flushPromises();
+
+      expect(signals[0].aborted).toBe(true);
+      expect(wrapper.vm.aiDialog).toBe(false);
+      expect(wrapper.vm.analyzing).toBe(false);
+      expect(wrapper.vm.analyzingSentence).toBeNull();
+      expect(wrapper.vm.analysisResult).toBeNull();
+      expect(wrapper.vm.analysisError).toBe('');
+      expect(wrapper.vm.streamingText).toBe('');
+    });
   });
 
   describe('word highlighting', () => {
