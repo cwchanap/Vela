@@ -56,7 +56,7 @@ Run the cleanup fixture:
 
 ```bash
 docker compose -f packages/cdk/docker-compose.yml up -d dynamodb
-bun apps/vela-api/scripts/remove-legacy-api-keys.local-fixture.ts \
+bun apps/vela-api/test/fixtures/remove-legacy-api-keys.local-fixture.ts \
   --region us-east-1 \
   --endpoint http://127.0.0.1:8000
 ```
