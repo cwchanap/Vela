@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
-import { parseExpectedGeneration } from '@vela/common/contracts/llm';
+import { parseCredentialGeneration } from '../../../vela-api/src/validation';
 import { SYNTHETIC_USER_A, SYNTHETIC_USER_B } from './syntheticEnv';
 
 type Purpose = 'llm' | 'tts';
@@ -105,7 +105,7 @@ export async function startFenceServer(purpose: Purpose, initialKey: string | nu
         let text = '';
         for await (const chunk of req) text += chunk;
         const body = JSON.parse(text) as { apiKey: string; expectedGeneration: unknown };
-        const expected = parseExpectedGeneration(body.expectedGeneration);
+        const expected = parseCredentialGeneration(body.expectedGeneration);
         if (expected === undefined) return send(res, 400, { error: 'Invalid generation' });
         if (focused && holdMode === 'save-before') {
           holdMode = null;
