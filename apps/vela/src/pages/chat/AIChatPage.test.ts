@@ -3741,6 +3741,152 @@ describe('AIChatPage', () => {
       expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
     });
 
+    it('resumes generation for the saved turn when the credential-status retry succeeds', async () => {
+      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValueOnce(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('recover after status failure');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(chatStore.messages.filter((m) => m.type === 'user')).toHaveLength(1);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('API key status could not be checked'),
+        }),
+      );
+
+      const retry = wrapper.find('[data-testid="chat-retry-credential-status"]');
+      expect(retry.exists()).toBe(true);
+      await retry.trigger('click');
+      await flushPromises();
+
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(3);
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(chatStore.messages.filter((m) => m.type === 'user')).toHaveLength(1);
+      const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
+      expect(
+        payload.messages.filter(
+          (m) => m.role === 'user' && m.content === 'recover after status failure',
+        ),
+      ).toHaveLength(1);
+    });
+
+    it('retries the pending reply when the same text is sent again instead of appending it', async () => {
+      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValueOnce(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('same pending text');
+      await flushPromises();
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+
+      await sendMessage('same pending text');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(
+        chatStore.messages.filter((m) => m.type === 'user' && m.content === 'same pending text'),
+      ).toHaveLength(1);
+    });
+
+    it('keeps pending reply recovery across a page remount', async () => {
+      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValue(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('remount pending text');
+      await flushPromises();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+
+      wrapper.unmount();
+      mountComponent();
+      await flushPromises();
+      await sendMessage('remount pending text');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(
+        chatStore.messages.filter((m) => m.type === 'user' && m.content === 'remount pending text'),
+      ).toHaveLength(1);
+    });
+
+    it('does not resume a pending reply after the thread changes', async () => {
+      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValue(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('abandon after thread change');
+      await flushPromises();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+
+      await wrapper.find('[data-testid="llm-chat-new"]').trigger('click');
+      await flushPromises();
+      const retry = wrapper.find('[data-testid="chat-retry-credential-status"]');
+      expect(retry.exists()).toBe(true);
+      await retry.trigger('click');
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+    });
+
+    it('does not resume a pending reply after the session changes', async () => {
+      const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValue(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('abandon after session change');
+      await flushPromises();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+
+      signIn(createMockUser({ id: 'user-999', email: 'other@example.com' }));
+      await flushPromises();
+      expect(wrapper.find('[data-testid="chat-retry-credential-status"]').exists()).toBe(false);
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+    });
+
     it('blocks sending with a confirmed missing credential and hints at settings', async () => {
       vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue({
         configuredProviders: [],

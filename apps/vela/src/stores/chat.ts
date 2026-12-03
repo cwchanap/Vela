@@ -10,6 +10,18 @@ export interface ChatMessage {
   context?: Record<string, unknown>;
 }
 
+export interface SavedTurnGeneration {
+  saveCid: string;
+  threadId: string;
+  uid: string;
+  activePair: LlmModelPair;
+  thinkingOverride: LlmEffort | null;
+  opGen: number;
+  sessionGen: number;
+  turns: Array<{ message: string; isUser: boolean }>;
+  userSaved: boolean;
+}
+
 export const useChatStore = defineStore('chat', () => {
   // State
   const messages = ref<ChatMessage[]>([]);
@@ -38,6 +50,8 @@ export const useChatStore = defineStore('chat', () => {
   const isPersistedThread = ref(false);
   const modelPatchPending = ref(false);
   const threadSelectPending = ref(false);
+  // Recovery state must survive a route remount because the chat itself does.
+  const pendingCredentialReply = ref<SavedTurnGeneration | null>(null);
   let activeModelPatchToken: symbol | null = null;
   let activeThreadSelectToken: symbol | null = null;
 
@@ -59,6 +73,14 @@ export const useChatStore = defineStore('chat', () => {
 
   const setIsPersistedThread = (persisted: boolean) => {
     isPersistedThread.value = persisted;
+  };
+
+  const setPendingCredentialReply = (pending: SavedTurnGeneration) => {
+    pendingCredentialReply.value = pending;
+  };
+
+  const clearPendingCredentialReply = () => {
+    pendingCredentialReply.value = null;
   };
 
   const setModelPatching = (pending: boolean) => {
@@ -92,7 +114,12 @@ export const useChatStore = defineStore('chat', () => {
     threadSelectPending.value = false;
   };
 
-  const nextGeneration = () => ++generation.value;
+  const nextGeneration = () => {
+    generation.value += 1;
+    // A newer chat operation supersedes any saved-turn credential retry.
+    pendingCredentialReply.value = null;
+    return generation.value;
+  };
   const isStale = (gen: number) => gen !== generation.value;
 
   // Actions
@@ -137,6 +164,7 @@ export const useChatStore = defineStore('chat', () => {
     thinkingOverride.value = null;
     cacheStartedAt.value = null;
     isPersistedThread.value = false;
+    pendingCredentialReply.value = null;
     activeModelPatchToken = null;
     modelPatchPending.value = false;
     activeThreadSelectToken = null;
@@ -180,6 +208,7 @@ export const useChatStore = defineStore('chat', () => {
     ownerId,
     ownerSessionGen,
     generation,
+    pendingCredentialReply,
     // Actions
     nextGeneration,
     isStale,
@@ -194,6 +223,8 @@ export const useChatStore = defineStore('chat', () => {
     setThinkingOverride,
     setCacheStartedAt,
     setIsPersistedThread,
+    setPendingCredentialReply,
+    clearPendingCredentialReply,
     setModelPatching,
     startModelPatch,
     finishModelPatch,
