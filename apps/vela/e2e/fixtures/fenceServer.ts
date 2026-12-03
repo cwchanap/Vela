@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import { parseCredentialGeneration } from '../../../vela-api/src/validation';
+import { TTS_PROVIDERS } from '@vela/common/contracts/tts';
 import { SYNTHETIC_USER_A, SYNTHETIC_USER_B } from './syntheticEnv';
 
 type Purpose = 'llm' | 'tts';
@@ -11,6 +12,11 @@ const users = [SYNTHETIC_USER_A.userId, SYNTHETIC_USER_B.userId];
 /** Local endpoint keeps processing held work after browser cancellation. */
 export async function startFenceServer(purpose: Purpose, initialKey: string | null = null) {
   const slots = new Map<string, Slot>();
+  // TTS credentials are one row per user; retention is valid only for the
+  // provider that owns the stored key. New rows default to the same provider
+  // the read contract uses before settings are saved.
+  const ttsProviders = new Map<string, string>();
+  const ttsProviderFor = (subject: string) => ttsProviders.get(subject) ?? 'elevenlabs';
   const slot = (subject: string, provider = 'google'): Slot => {
     const key = `${subject}:${purpose === 'tts' ? 'tts' : provider}`;
     let value = slots.get(key);
@@ -77,7 +83,7 @@ export async function startFenceServer(purpose: Purpose, initialKey: string | nu
                 ),
               }
             : {
-                provider: 'elevenlabs',
+                provider: ttsProviderFor(subject),
                 voiceId: 'ErXwobaYiN019PkySvjV',
                 model: 'eleven_v4',
                 hasApiKey: current.key !== null,
@@ -104,7 +110,16 @@ export async function startFenceServer(purpose: Purpose, initialKey: string | nu
       if (req.method === 'PUT' || req.method === 'POST') {
         let text = '';
         for await (const chunk of req) text += chunk;
-        const body = JSON.parse(text) as { apiKey: string; expectedGeneration: unknown };
+        const body = JSON.parse(text) as {
+          apiKey?: unknown;
+          provider?: unknown;
+          expectedGeneration: unknown;
+        };
+        const providerName = typeof body.provider === 'string' ? body.provider : '';
+        const providedKey = typeof body.apiKey === 'string' && body.apiKey.trim().length > 0;
+        if (purpose === 'tts' && !TTS_PROVIDERS.some((name) => name === providerName)) {
+          return send(res, 400, { error: 'Invalid provider' });
+        }
         const expected = parseCredentialGeneration(body.expectedGeneration);
         if (expected === undefined) return send(res, 400, { error: 'Invalid generation' });
         if (focused && holdMode === 'save-before') {
@@ -114,9 +129,29 @@ export async function startFenceServer(purpose: Purpose, initialKey: string | nu
         }
         if (expected !== current.generation) {
           if (focused) finish(409);
-          return send(res, 409, { error: 'Credential changed. Refresh and try again.' });
+          const error =
+            purpose === 'llm'
+              ? 'Credential changed. Refresh and try again.'
+              : providedKey
+                ? 'TTS settings changed. Refresh and try again.'
+                : 'TTS settings changed while saving. Please reload and try again.';
+          return send(res, 409, { error });
         }
-        current.key = body.apiKey;
+        if (purpose === 'tts') {
+          if (!providedKey && (current.key === null || ttsProviderFor(subject) !== providerName)) {
+            if (focused) finish(400);
+            return send(res, 400, {
+              error: 'TTS API key required. Enter a key for this provider.',
+              code: 'tts_not_configured',
+            });
+          }
+          if (providedKey) {
+            current.key = (body.apiKey as string).trim();
+            ttsProviders.set(subject, providerName);
+          }
+        } else {
+          current.key = typeof body.apiKey === 'string' ? body.apiKey : null;
+        }
         if (focused && holdMode === 'save-after') {
           holdMode = null;
           start();

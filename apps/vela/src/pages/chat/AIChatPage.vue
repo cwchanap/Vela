@@ -356,6 +356,7 @@ const onModelSelect = async (pair: LlmModelPair) => {
   // generation-guarded transitions that are already in flight must not land
   // over it once it resolves.
   const opGen = chat.nextGeneration();
+  chat.clearPendingCredentialReply();
   const patchToken = chat.startModelPatch();
   try {
     await updateThreadMutation.mutateAsync({
@@ -534,6 +535,7 @@ const selectThread = async (t: ChatThreadSummaryDTO) => {
   if (chat.isLoading || chat.modelPatchPending || isDeletePending(t.ThreadId)) return;
   const uid = getUserId();
   const opGen = chat.nextGeneration();
+  chat.clearPendingCredentialReply();
   const sessionGen = auth.sessionGeneration;
   // The pending lock lives in the store: a route remount must not drop it
   // and let a model pick race the in-flight restore.
@@ -608,16 +610,14 @@ const activeProviderConfigured = computed(() =>
   chat.activeModel ? configuredFor(chat.activeModel.provider) : false,
 );
 
-// Availability must hold on the current snapshot both before saving and
+// Availability must hold on a fresh settled snapshot both before saving and
 // again immediately before generate: the awaited save gives Settings time to
 // change (e.g. a removed key), and there is no silent shared-server-key
-// fallback when the user's credential status is unconfirmed or missing. A
-// missing provider on an otherwise successful snapshot gets one fresh read
-// before the send is declined — the key may postdate the cached status.
+// fallback when the user's credential status is unconfirmed or missing.
 const ensureSendable = async (
   pair: LlmModelPair,
   selection: LlmSelection,
-  refreshOnMiss = true,
+  useFreshRead = true,
   verifiedProviders?: LlmProvider[],
 ): Promise<boolean> => {
   if (credentialsPending.value) {
@@ -634,13 +634,13 @@ const ensureSendable = async (
     });
     return false;
   }
-  // Callers that just awaited a settled status read pass refreshOnMiss=false
+  // Callers that just awaited a settled status read pass useFreshRead=false
   // with the verified provider list: the snapshot is already fresh and a
   // missing provider is confirmed. 'unknown' means the check itself could
   // not complete — inconclusive, never a confirmed miss.
   let providerReady: boolean;
   let providerUnconfirmed = false;
-  if (refreshOnMiss) {
+  if (useFreshRead) {
     const check = await ensureProviderConfigured(selection.provider);
     providerReady = check === 'configured';
     providerUnconfirmed = check === 'unknown';
@@ -684,7 +684,7 @@ const pendingReplyIsLive = (pending: SavedTurnGeneration) => {
   return (
     !!current &&
     samePendingReply(current, pending) &&
-    !isStaleOperation(pending.opGen, pending.sessionGen) &&
+    auth.sessionGeneration === pending.sessionGen &&
     chat.chatId === pending.threadId
   );
 };
@@ -821,12 +821,25 @@ const resumePendingReply = async (pending: SavedTurnGeneration) => {
     clearPendingCredentialReply(pending);
     return;
   }
-  const isStale = () => isStaleOperation(pending.opGen, pending.sessionGen);
+  if (!onlineManager.isOnline()) {
+    $q.notify({
+      type: 'warning',
+      message: 'You are offline. Reconnect to retry the pending reply.',
+    });
+    return;
+  }
+  // The retry is itself the current chat operation. Re-keying the recovery
+  // lets a preflight-declined or unsaved replacement send leave the original
+  // continuation retryable while still superseding older in-flight work.
+  const opGen = chat.nextGeneration();
+  const resumedTurn = { ...pending, opGen };
+  chat.setPendingCredentialReply(resumedTurn);
+  const isStale = () => isStaleOperation(resumedTurn.opGen, resumedTurn.sessionGen);
   chat.clearError();
   chat.setLoading(true);
   chat.setTyping(true);
   try {
-    await generateSavedTurn(pending);
+    await generateSavedTurn(resumedTurn);
   } catch (e: unknown) {
     reportSendFailure(e, isStale);
   } finally {
@@ -868,15 +881,20 @@ const onSend = async (draft: string) => {
   const activePair: LlmModelPair = chat.activeModel ?? { ...llmSettings.llm.defaultModel };
   const thinkingOverride = chat.thinkingOverride;
   const activeSelection = llmSettings.selectionFor(activePair);
-  // The credential refresh inside ensureSendable awaits, so the operation
-  // identity is claimed before it: a racing send or session change must not
-  // let this continuation persist or generate for a superseded context.
-  const opGen = chat.nextGeneration();
+  // The credential refresh inside ensureSendable awaits. Do not claim a new
+  // chat operation for a send that is declined before committing: doing so
+  // would supersede both thread restores and any older pending reply for no
+  // replacement turn. The loading lock below bars user-driven operations while
+  // those checks run; the baseline generation still guards unconventional
+  // mutations before the commit point.
+  const generationBeforeChecks = chat.generation;
   const sessionGen = auth.sessionGeneration;
-  const isStale = () => isStaleOperation(opGen, sessionGen);
+  const contextChangedBeforeCommit = () =>
+    chat.generation !== generationBeforeChecks || auth.sessionGeneration !== sessionGen;
   // The live input can diverge from the submitted draft while the credential
   // check awaits; only an untouched draft is cleared below.
   const submittedInput = input.value;
+  let isStale = contextChangedBeforeCommit;
   // Claim the loading lock before the first await: every mutating control —
   // model pick, thread select, new chat, delete, repeat send — gates on
   // isLoading, so the credential refresh cannot be raced by a mid-check
@@ -897,6 +915,9 @@ const onSend = async (draft: string) => {
       });
       return;
     }
+    if (contextChangedBeforeCommit()) return;
+    const opGen = chat.nextGeneration();
+    isStale = () => isStaleOperation(opGen, sessionGen);
     chat.addMessage({ type: 'user', content });
     if (input.value === submittedInput) input.value = '';
     chat.setTyping(true);
@@ -911,6 +932,9 @@ const onSend = async (draft: string) => {
       userSaved = restarted !== null;
       if (restarted !== null) saveCid = restarted;
     }
+    // A durable replacement turn supersedes the older recovery continuation.
+    // Declined sends and unsaved local attempts must not erase that retry path.
+    if (userSaved) chat.clearPendingCredentialReply();
     if (userSaved && !isStale()) {
       // Cancel any in-flight list GET first: with no cached data a bare
       // invalidate dedupes into that pending snapshot, which can predate this
@@ -987,6 +1011,7 @@ const deleteThread = async () => {
   const uid = getUserId();
   const isActiveThread = chat.chatId === thread.ThreadId;
   const opGen = isActiveThread ? chat.nextGeneration() : chat.generation;
+  if (isActiveThread) chat.clearPendingCredentialReply();
   const sessionGen = auth.sessionGeneration;
   const dialogToken = dialogGen.value;
   const key = deleteKey(sessionGen, uid, thread.ThreadId);

@@ -9,6 +9,7 @@ vi.mock('aws-amplify/auth', () => ({
 import { fetchAuthSession } from 'aws-amplify/auth';
 import {
   CredentialMutationOutcomeUnknown,
+  CredentialMutationRejected,
   DEFAULT_HTTP_TIMEOUT_MS,
   getAuthHeaders,
   httpJson,
@@ -416,13 +417,98 @@ describe('httpJsonAuth', () => {
       ).catch((value) => value);
       expect(error).toBeInstanceOf(Error);
       expect(error.message).not.toContain(sentinel);
-      if (status === 418 || status === 422) {
-        expect(error).toBeInstanceOf(CredentialMutationOutcomeUnknown);
-      } else {
-        expect(error).not.toBeInstanceOf(CredentialMutationOutcomeUnknown);
-      }
+      expect(error).not.toBeInstanceOf(CredentialMutationOutcomeUnknown);
     },
   );
+
+  it.each([404, 413, 429])(
+    'treats credential HTTP %i as rejected rather than unknown',
+    async (status) => {
+      mockFetchAuthSession.mockResolvedValue({
+        tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },
+      } as any);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue({
+          ok: false,
+          status,
+          statusText: 'Rejected',
+          json: async () => ({ error: 'Credential change rejected by validation' }),
+        }),
+      );
+      const error = await httpJsonAuth(
+        '/api/credentials/llm/google',
+        { method: 'PUT' },
+        'user-a',
+        true,
+      ).catch((value) => value);
+      expect(error).toBeInstanceOf(CredentialMutationRejected);
+      expect(error).not.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+      expect(error).toMatchObject({ status });
+    },
+  );
+
+  it('treats credential HTTP 408 as an unknown outcome', async () => {
+    mockFetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },
+    } as any);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 408,
+        statusText: 'Request Timeout',
+        json: async () => ({ error: 'Request timeout' }),
+      }),
+    );
+    await expect(
+      httpJsonAuth('/api/credentials/llm/google', { method: 'PUT' }, 'user-a', true),
+    ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+  });
+
+  it('preserves server validation text for rejected credential mutations', async () => {
+    mockFetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },
+    } as any);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        json: async () => ({ error: 'Invalid TTS API key' }),
+      }),
+    );
+    const error = await httpJsonAuth('/api/tts/settings', { method: 'POST' }, 'user-a', true).catch(
+      (value) => value,
+    );
+    expect(error).toBeInstanceOf(CredentialMutationRejected);
+    expect(error.message).toBe('Invalid TTS API key');
+  });
+
+  it('redacts a submitted key echoed inside server validation text', async () => {
+    mockFetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => 'token', payload: { sub: 'user-a' } } },
+    } as any);
+    const sentinel = 'submitted-key-sentinel';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        json: async () => ({ error: `Invalid TTS API key: ${sentinel}` }),
+      }),
+    );
+    const error = await httpJsonAuth(
+      '/api/tts/settings',
+      { method: 'POST', body: JSON.stringify({ apiKey: sentinel }) },
+      'user-a',
+      true,
+    ).catch((value) => value);
+    expect(error.message).toContain('Invalid TTS API key');
+    expect(error.message).not.toContain(sentinel);
+  });
 
   it('includes Authorization Bearer token in request headers', async () => {
     mockFetchAuthSession.mockResolvedValue({

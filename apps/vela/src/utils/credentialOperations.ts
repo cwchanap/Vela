@@ -181,6 +181,11 @@ export const credentialOperationInFlight = (key: string): CredentialOperation | 
   return inFlightOperations.get(key)?.operation;
 };
 
+/** Reset process-local credential operation state; tests use this between independent sessions. */
+export const resetCredentialOperations = (): void => {
+  inFlightOperations.clear();
+};
+
 type QueuedRefresh = { count: number; settled: Promise<void>; resolve: () => void };
 const queuedRefreshes = new WeakMap<QueryClient, Map<string, QueuedRefresh>>();
 const activeRefreshes = new WeakMap<QueryClient, Map<string, Set<Promise<unknown>>>>();

@@ -5,7 +5,7 @@
       Configure a TTS provider for pronunciation features. Audio is AI-generated.
     </div>
     <div v-if="uncertainTts" role="alert" class="text-warning">
-      The last change may still complete. Remove the saved TTS key to fence an uncertain key save.
+      The last change may still complete. Remove the saved TTS key to fence an uncertain TTS change.
     </div>
     <div v-for="risk in ttsRetentionRisks" :key="risk.provider" role="alert" class="text-warning">
       A previous {{ TTS_PROVIDER_REGISTRY[risk.provider].label }} settings-only save is pending or
@@ -121,8 +121,9 @@
         <div class="text-caption">{{ ttsStatusLabel }}</div>
       </div>
       <div class="col-auto">
-        <q-badge v-if="ttsStatusUnknown || uncertainTts" color="grey" outline
-          >Status unknown</q-badge
+        <q-badge v-if="ttsStatusUnknown" color="grey" outline>Status unknown</q-badge>
+        <q-badge v-else-if="uncertainTts || ttsRetentionRisks.length > 0" color="warning" outline
+          >Change uncertain</q-badge
         >
         <q-badge v-else-if="hasSavedKeyForSelectedProvider" color="positive" outline>
           Configured
@@ -147,7 +148,7 @@ import {
   type TtsSettings,
 } from '@vela/common';
 import { useTTSSettingsQuery } from '../../../composables/queries/useTTSQueries';
-import { deleteTTSSettingsKey, saveTTSSettings } from '../../../services/ttsService';
+import { useTtsCredentialMutations } from '../../../composables/queries/useCredentialMutations';
 import { ttsKeys } from '@vela/common';
 import { useQueryClient } from '@tanstack/vue-query';
 import {
@@ -174,6 +175,7 @@ import {
 } from '@/utils/httpClient';
 
 const authStore = useAuthStore();
+const { saveTTSSettings, deleteTTSSettingsKey } = useTtsCredentialMutations();
 
 const isAuthenticated = computed(() => authStore.isAuthenticated);
 const currentUserId = computed(() => authStore.user?.id || authStore.session?.user?.id || null);

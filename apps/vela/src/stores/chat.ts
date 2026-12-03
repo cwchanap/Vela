@@ -116,8 +116,6 @@ export const useChatStore = defineStore('chat', () => {
 
   const nextGeneration = () => {
     generation.value += 1;
-    // A newer chat operation supersedes any saved-turn credential retry.
-    pendingCredentialReply.value = null;
     return generation.value;
   };
   const isStale = (gen: number) => gen !== generation.value;
