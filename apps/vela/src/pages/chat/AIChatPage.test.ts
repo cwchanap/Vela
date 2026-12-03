@@ -3782,6 +3782,57 @@ describe('AIChatPage', () => {
       ).toHaveLength(1);
     });
 
+    it('shows retry for a pending reply when the status wait times out behind a stuck refetch', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
+        let resolveStuckStatus!: (_value: typeof configured) => void;
+        const stuckStatus = new Promise<typeof configured>((resolve) => {
+          resolveStuckStatus = resolve;
+        });
+        vi.mocked(llmModule.llmClient.credentialStatus)
+          .mockResolvedValueOnce(configured)
+          .mockImplementationOnce(() => stuckStatus)
+          .mockResolvedValue(configured);
+        mockLLMResponse();
+        mountComponent();
+        await flushPromises();
+
+        await sendMessage('timeout pending text');
+        await flushPromises();
+        expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(2);
+
+        await vi.advanceTimersByTimeAsync(30_000);
+        await flushPromises();
+
+        expect(notifyCreateSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: 'warning',
+            message: expect.stringContaining('API key status could not be checked'),
+          }),
+        );
+        expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+        const retry = wrapper.find('[data-testid="chat-retry-credential-status"]');
+        expect(retry.exists()).toBe(true);
+
+        resolveStuckStatus(configured);
+        await flushPromises();
+        await retry.trigger('click');
+        await flushPromises();
+
+        const chatStore = useChatStore();
+        expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+        expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+        expect(
+          chatStore.messages.filter(
+            (m) => m.type === 'user' && m.content === 'timeout pending text',
+          ),
+        ).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('retries the pending reply when the same text is sent again instead of appending it', async () => {
       const configured = { configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'] };
       vi.mocked(llmModule.llmClient.credentialStatus)
