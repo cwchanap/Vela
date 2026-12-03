@@ -27,15 +27,17 @@ Earlier local handoff work recorded focused web, mobile, API, storage/credential
 
 A prior test-scope incident ran broader synthetic tests than intended. Avoid repeating prohibited shared-resource or cleanup scenarios. Production cleanup is performed only through the release runbook.
 
-## Earlier pre-merge verification (2026-11-29, head `54c4227e`)
+## Post-review pre-merge verification (2026-12-03, code/test head `911b632`)
 
-These gates were complete for that earlier head. They are evidence for the implementation approach, not fresh final-head verification; the same gates must pass again at the final post-review head before merge:
+The post-review client fixes and test/documentation reconciliation were committed at `911b632`; the immediately following documentation-only commit records this verification result without changing the tested code. Verification at that code/test head is complete:
 
 1. PR title/body describe the implementation.
-2. Whole-branch architecture review: **APPROVED** after seven converging review rounds. Six initial Important findings (post-decrypt plaintext acquisition, blank-key fence bypass, silent TTS `apiKey` acceptance, cleanup table-swap acceptance, OpenAI SDK debug logging, stale missing-status declines) plus all follow-up race findings were fixed and regression-tested; each fix verified by tests that fail without it. Accepted residuals documented by the reviewer: UI-level status staleness is advisory only because the server re-checks the credential before every provider call.
-3. Fresh verification at the final head: all 13 plan-named gates pass (common build+tests, API compile+tests, web unit tests, web lint, web build, root typecheck, mobile tests, CDK lambda build+tests+lint+synth). Mocked browser E2E 57/57 pass. DynamoDB Local cleanup fixture: dry-run/apply/dry-run round trip ends at zero legacy fields with unrelated data preserved (the cleanup script is unchanged since that validated run).
-4. Screenshot inspection (desktop 1280px and narrow 375px): Settings saved/missing states, default-model picker, TTS section, and chat model picker show no clipping or overflow. One apparent narrow-width overlap was investigated to conclusion: it is the `vite-plugin-vue-devtools` floating launcher, dev-server-only chrome that never ships in production builds — not an application defect.
-5. PR #106 is PR 3/3: web/mobile clients, E2E, and documentation.
+2. Whole-branch architecture review: **APPROVED** after seven converging review rounds. The accepted residual remains unchanged: UI-level status staleness is advisory only because the server re-checks the credential before every provider call.
+3. All plan-named gates pass: common build+tests, API compile+tests, web unit tests (2409/2409), web lint, web build, root typecheck, mobile tests, and CDK lambda build+tests+lint+synth.
+4. Focused mocked browser E2E passes: `e2e/llm-settings.spec.ts` 43/43 and `e2e/chat-sidebar.spec.ts` 14/14.
+5. DynamoDB Local cleanup fixture passes: dry-run/apply/dry-run ends at zero legacy fields with unrelated data preserved.
+6. Earlier screenshot inspection (desktop 1280px and narrow 375px) found no application clipping or overflow; the only apparent overlap was the dev-server-only Vue DevTools launcher.
+7. PR #106 is PR 3/3: web/mobile clients, E2E, and documentation.
 
 No native-device or human acceptance gate is required. Remaining work is the owner-operated maintenance window below; the merge itself must coincide with the start of that window because merging deploys.
 
