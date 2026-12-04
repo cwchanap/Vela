@@ -34,14 +34,12 @@ const planInput = (overrides: Partial<Parameters<typeof planRetry>[0]> = {}) => 
   ...overrides,
 });
 
-/** Asserts the put payload unconditionally before the call site inspects it. */
+/** Type guard: throws unless `plan` is a PUT carrying preferences; narrows via control flow, no casts. */
 const putPreferences = (plan: RetryPlan): Record<string, unknown> => {
-  expect(plan.kind).toBe('put');
-  expect(plan.preferences).toBeDefined();
-  return (plan as { kind: string; preferences?: Record<string, unknown> }).preferences as Record<
-    string,
-    unknown
-  >;
+  if (plan.kind !== 'put' || plan.preferences === undefined) {
+    throw new Error(`expected a preference PUT, got ${plan.kind}`);
+  }
+  return plan.preferences;
 };
 
 describe('freezePreferenceIntent', () => {
@@ -90,7 +88,12 @@ describe('freezePreferenceIntent', () => {
   it('detaches original and desired composite values from the caller objects', () => {
     const patch = {
       dailyGoal: 60,
-      llm: { thinking: { 'm-1': 'high' }, defaultModel: { ...OPENAI_PAIR } },
+      // Literal (not the const-asserted pair) so the post-freeze mutation
+      // below type-checks: the mutation is the point of the detachment check.
+      llm: {
+        thinking: { 'm-1': 'high' },
+        defaultModel: { provider: 'openai', model: 'gpt-6.1-sol' },
+      },
     };
     const baseline = {
       dailyGoal: 30,
@@ -393,6 +396,25 @@ describe('own-property semantics, arrays, and scalars (fix rounds 2-3)', () => {
     expect(tags.length).toBe(2);
     // A hole serializes as null (never the inherited value).
     expect(JSON.stringify(tags)).toBe('["own",null]');
+  });
+
+  it('clones a REAL array with an inherited numeric setter without invoking it', () => {
+    const setter = vi.fn();
+    const proto = Object.create(Array.prototype);
+    Object.defineProperty(proto, '1', { set: setter, configurable: true });
+    const source = Object.setPrototypeOf(['own', 'x'], proto) as unknown[];
+    // A prototype rooted in Array.prototype keeps this a genuine array, so
+    // the clone below exercises the real array branch of the deep clone.
+    expect(Array.isArray(source)).toBe(true);
+    const leaves = freezePreferenceIntent({ tags: source }, { tags: [] });
+    const plan = planRetry(planInput({ leaves, freshPreferences: { tags: [] } }));
+    const tags = putPreferences(plan)['tags'] as unknown[];
+    expect(Array.isArray(tags)).toBe(true);
+    expect(Object.hasOwn(tags, 0)).toBe(true);
+    expect(Object.hasOwn(tags, 1)).toBe(true);
+    expect(tags[1]).toBe('x');
+    expect(tags.length).toBe(2);
+    expect(setter).not.toHaveBeenCalled();
   });
 
   it('counts a submitted scalar as changed when its original exists only on the prototype', () => {
