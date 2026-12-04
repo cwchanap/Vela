@@ -3974,6 +3974,67 @@ describe('AIChatPage', () => {
       }
     });
 
+    it('preserves a saved pending reply when a later unsaved turn also fails its credential check', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const configured = credentialStatusFixture();
+        let resolveStuckStatus!: (_value: typeof configured) => void;
+        const stuckStatus = new Promise<typeof configured>((resolve) => {
+          resolveStuckStatus = resolve;
+        });
+        vi.mocked(llmModule.llmClient.credentialStatus)
+          .mockResolvedValueOnce(configured)
+          .mockResolvedValueOnce(configured)
+          .mockImplementationOnce(() => stuckStatus)
+          .mockResolvedValueOnce(configured)
+          .mockRejectedValueOnce(new Error('status read failed'))
+          .mockResolvedValue(configured);
+        vi.mocked(llmModule.llmClient.generate).mockResolvedValue({
+          text: 'recovered turn A reply',
+        } as LlmResponse);
+        mountComponent();
+        await flushPromises();
+
+        await sendMessage('saved turn A');
+        await flushPromises();
+        await vi.advanceTimersByTimeAsync(30_000);
+        await flushPromises();
+
+        const chatStore = useChatStore();
+        expect(chatStore.pendingCredentialReply?.turns[0]?.message).toBe('saved turn A');
+        expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+
+        resolveStuckStatus(configured);
+        await flushPromises();
+
+        saveFailures.user = true;
+        await sendMessage('unsaved turn B');
+        await flushPromises();
+
+        expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+        expect(chatStore.messages.some((m) => m.content === 'unsaved turn B')).toBe(true);
+        expect(chatStore.pendingCredentialReply?.turns[0]?.message).toBe('saved turn A');
+        expect(chatStore.pendingCredentialReply?.userSaved).toBe(true);
+
+        await wrapper.find('[data-testid="chat-retry-credential-status"]').trigger('click');
+        await flushPromises();
+
+        expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+        const retryPayload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
+        expect(
+          retryPayload.messages.filter((m) => m.role === 'user').map((m) => m.content),
+        ).toEqual(['saved turn A']);
+        expect(retryPayload.messages.some((m) => m.content === 'unsaved turn B')).toBe(false);
+        expect(
+          saveBodies.filter(
+            (body) => body.is_user === false && body.message === 'recovered turn A reply',
+          ),
+        ).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('blocks sending while a thread restore is in flight', async () => {
       threadRows = [createMockThread({ ThreadId: 'thread-1' })];
       messageRows = [createMockMessage('Saved history', true)];

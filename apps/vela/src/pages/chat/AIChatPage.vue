@@ -713,7 +713,13 @@ const generateSavedTurn = async (savedTurn: SavedTurnGeneration): Promise<void> 
   // session merely because the subject string matches again.
   if (isStale()) return;
   if (verifiedProviders === undefined) {
-    chat.setPendingCredentialReply(savedTurn);
+    const currentPending = chat.pendingCredentialReply;
+    const preserveSavedPending =
+      !savedTurn.userSaved &&
+      !!currentPending &&
+      currentPending.userSaved &&
+      pendingReplyIsLive(currentPending);
+    if (!preserveSavedPending) chat.setPendingCredentialReply(savedTurn);
     $q.notify({
       type: 'warning',
       message: 'API key status could not be checked. Retry the check before sending.',
