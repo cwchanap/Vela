@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createEmptyLlmPreferences } from './llmPreferences';
 import {
   LLM_RELOAD_REQUIRED_MESSAGE,
+  defineOwn,
   freezePreferenceIntent,
   planRetry,
   type FrozenLeaf,
+  type RetryPlan,
 } from './preferenceIntent';
 
 const GOOGLE_PAIR = { ...createEmptyLlmPreferences().defaultModel };
@@ -31,6 +33,16 @@ const planInput = (overrides: Partial<Parameters<typeof planRetry>[0]> = {}) => 
   freshMarked: true,
   ...overrides,
 });
+
+/** Asserts the put payload unconditionally before the call site inspects it. */
+const putPreferences = (plan: RetryPlan): Record<string, unknown> => {
+  expect(plan.kind).toBe('put');
+  expect(plan.preferences).toBeDefined();
+  return (plan as { kind: string; preferences?: Record<string, unknown> }).preferences as Record<
+    string,
+    unknown
+  >;
+};
 
 describe('freezePreferenceIntent', () => {
   it('treats an absent plain-object parent as {} so additions become leaves', () => {
@@ -323,38 +335,35 @@ describe('own-property semantics, arrays, and scalars (fix rounds 2-3)', () => {
     ) as Record<string, unknown>;
     expect(Object.hasOwn(freshPreferences, '__proto__')).toBe(true);
     const plan = planRetry(planInput({ leaves, freshPreferences }));
-    expect(plan.kind).toBe('put');
-    if (plan.kind === 'put' && plan.preferences) {
-      const prefs = plan.preferences;
-      expect(prefs['a']).toBe(1);
-      expect(prefs['dailyGoal']).toBe(30);
-      expect(Object.hasOwn(prefs, '__proto__')).toBe(true);
-      expect((prefs['__proto__'] as Record<string, unknown>)['remote']).toBe(1);
-      expect((prefs['__proto__'] as Record<string, unknown>)['polluted']).toBe(1);
-      expect(Object.getPrototypeOf(prefs)).toBe(Object.prototype);
-      // The composite desired leaf keeps its own __proto__ key after apply.
-      const meta = prefs['meta'] as Record<string, unknown>;
-      expect(Object.hasOwn(meta, '__proto__')).toBe(true);
-      expect((meta['__proto__'] as Record<string, unknown>)['deep']).toBe(true);
-      expect(Object.getPrototypeOf(meta)).toBe(Object.prototype);
-      expect(JSON.parse(JSON.stringify(prefs))).toEqual(
-        JSON.parse(
-          '{"__proto__":{"remote":1,"polluted":1},"meta":{"__proto__":{"deep":true}},"dailyGoal":30,"a":1}',
-        ),
-      );
-    }
+    const prefs = putPreferences(plan);
+    expect(prefs['a']).toBe(1);
+    expect(prefs['dailyGoal']).toBe(30);
+    expect(Object.hasOwn(prefs, '__proto__')).toBe(true);
+    expect((prefs['__proto__'] as Record<string, unknown>)['remote']).toBe(1);
+    expect((prefs['__proto__'] as Record<string, unknown>)['polluted']).toBe(1);
+    expect(Object.getPrototypeOf(prefs)).toBe(Object.prototype);
+    // The composite desired leaf keeps its own __proto__ key after apply.
+    const meta = prefs['meta'] as Record<string, unknown>;
+    expect(Object.hasOwn(meta, '__proto__')).toBe(true);
+    expect((meta['__proto__'] as Record<string, unknown>)['deep']).toBe(true);
+    expect(Object.getPrototypeOf(meta)).toBe(Object.prototype);
+    expect(JSON.parse(JSON.stringify(prefs))).toEqual(
+      JSON.parse(
+        '{"__proto__":{"remote":1,"polluted":1},"meta":{"__proto__":{"deep":true}},"dailyGoal":30,"a":1}',
+      ),
+    );
     // Neither freeze nor apply polluted Object.prototype.
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(({} as Record<string, unknown>).deep).toBeUndefined();
   });
 
   it('treats an inherited array index as absent when deciding satisfaction', () => {
-    // The desired array keeps a hole at index 1 while the fresh array has
-    // only an INHERITED value there; own-index comparison reads it as absent
-    // (undefined), so the leaf is already satisfied, not a third value.
-    const leaves: FrozenLeaf[] = [
-      { path: ['tags'], original: undefined, desired: ['own', undefined] },
-    ];
+    // The desired array keeps a real hole at index 1 while the fresh array
+    // has only an INHERITED value there; own-index comparison reads both as
+    // absent (undefined), so the leaf is already satisfied, not a third value.
+    const desiredTags = ['own'] as unknown[];
+    desiredTags.length = 2; // own index 0, a hole at index 1
+    const leaves: FrozenLeaf[] = [{ path: ['tags'], original: undefined, desired: desiredTags }];
     // A prototype ROOTED IN Array.prototype keeps methods intact, so the old
     // `.every`/`b[index]` compare actually visits the inherited index.
     const inheritedProto = Object.create(Array.prototype, {
@@ -377,16 +386,13 @@ describe('own-property semantics, arrays, and scalars (fix rounds 2-3)', () => {
     const plan = planRetry(
       planInput({ leaves, freshPreferences: { dailyGoal: 30, tags: freshTags } }),
     );
-    expect(plan.kind).toBe('put');
-    if (plan.kind === 'put' && plan.preferences) {
-      const tags = plan.preferences['tags'] as unknown[];
-      expect(tags[0]).toBe('own');
-      // The inherited index never became own data; the hole stays a hole.
-      expect(Object.hasOwn(tags, 1)).toBe(false);
-      expect(tags.length).toBe(2);
-      // A hole serializes as null (never the inherited value).
-      expect(JSON.stringify(tags)).toBe('["own",null]');
-    }
+    const tags = putPreferences(plan)['tags'] as unknown[];
+    expect(tags[0]).toBe('own');
+    // The inherited index never became own data; the hole stays a hole.
+    expect(Object.hasOwn(tags, 1)).toBe(false);
+    expect(tags.length).toBe(2);
+    // A hole serializes as null (never the inherited value).
+    expect(JSON.stringify(tags)).toBe('["own",null]');
   });
 
   it('counts a submitted scalar as changed when its original exists only on the prototype', () => {
@@ -419,15 +425,13 @@ describe('own-property semantics, arrays, and scalars (fix rounds 2-3)', () => {
     const freshPreferences = Object.create(proto) as Record<string, unknown>;
     freshPreferences['dailyGoal'] = 30;
     const plan = planRetry(planInput({ leaves, freshPreferences, freshMarked: true }));
-    expect(plan.kind).toBe('put');
-    if (plan.kind === 'put' && plan.preferences) {
-      expect(Object.hasOwn(plan.preferences, 'llm')).toBe(true);
-      expect(plan.preferences['llm']).toEqual({
-        thinking: { 'm-1': 'high' },
-        defaultModel: OPENAI_PAIR,
-      });
-      expect(plan.preferences['dailyGoal']).toBe(30);
-    }
+    const prefs = putPreferences(plan);
+    expect(Object.hasOwn(prefs, 'llm')).toBe(true);
+    expect(prefs['llm']).toEqual({
+      thinking: { 'm-1': 'high' },
+      defaultModel: OPENAI_PAIR,
+    });
+    expect(prefs['dailyGoal']).toBe(30);
   });
 
   it('does not follow an inherited-only parent during replay', () => {
@@ -439,10 +443,7 @@ describe('own-property semantics, arrays, and scalars (fix rounds 2-3)', () => {
     const plan = planRetry(planInput({ leaves, freshPreferences: inheritedFresh }));
     // The inherited parent is treated as absent: the leaf stays outstanding
     // and the parent is created INSIDE the private clone.
-    expect(plan.kind).toBe('put');
-    if (plan.kind === 'put' && plan.preferences) {
-      expect(plan.preferences).toEqual({ nested: { a: 1 } });
-    }
+    expect(putPreferences(plan)).toEqual({ nested: { a: 1 } });
     // Nothing was written through to the inherited object.
     expect(inheritedFresh.nested as Record<string, unknown>).toEqual({ remote: 'keep', a: 0 });
   });
@@ -492,16 +493,13 @@ describe('own-property semantics, arrays, and scalars (fix rounds 2-3)', () => {
     fresh.llm.thinking['m-1'] = 'rotated';
     fresh.llm.thinking['m-2'].note.x = 999;
     fresh.llm.thinking['m-2'].level = 'hacked';
-    expect(plan.kind).toBe('put');
-    if (plan.kind === 'put' && plan.preferences) {
-      expect(plan.preferences).toEqual({
-        dailyGoal: 30,
-        llm: {
-          thinking: { 'm-1': 'high', 'm-2': { level: 'mid', note: { x: 1 } } },
-          defaultModel: { provider: 'openai', model: 'gpt-6.1-sol' },
-        },
-      });
-    }
+    expect(putPreferences(plan)).toEqual({
+      dailyGoal: 30,
+      llm: {
+        thinking: { 'm-1': 'high', 'm-2': { level: 'mid', note: { x: 1 } } },
+        defaultModel: { provider: 'openai', model: 'gpt-6.1-sol' },
+      },
+    });
   });
 });
 
@@ -522,8 +520,55 @@ describe('planRetry purity', () => {
     const plan = planRetry(planInput({ leaves, freshPreferences: fresh }));
     expect(plan.kind).toBe('put');
     expect(fresh).toEqual(before);
-    if (plan.kind === 'put' && plan.preferences) {
-      expect(plan.preferences).not.toBe(fresh);
-    }
+    expect(putPreferences(plan)).not.toBe(fresh);
+  });
+});
+
+describe('defineOwn (own-write helper)', () => {
+  it('writes a record key as an own data property without invoking an inherited setter', () => {
+    const setter = vi.fn();
+    const proto: Record<string, unknown> = {};
+    Object.defineProperty(proto, 'llm', {
+      get: () => undefined,
+      set: setter,
+      enumerable: true,
+      configurable: true,
+    });
+    const target = Object.create(proto) as Record<string, unknown>;
+    defineOwn(target, 'llm', { data: true });
+    expect(setter).not.toHaveBeenCalled();
+    expect(Object.hasOwn(target, 'llm')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(target, 'llm')).toEqual({
+      value: { data: true },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  });
+
+  it('writes an array index as an own data property without invoking an inherited numeric setter', () => {
+    const setter = vi.fn();
+    const proto = Object.create(Array.prototype, {
+      1: {
+        get: () => undefined,
+        set: setter,
+        enumerable: true,
+        configurable: true,
+      },
+    });
+    const target = Object.create(proto) as unknown[];
+    target.length = 2;
+    defineOwn(target, String(1), 'own');
+    expect(setter).not.toHaveBeenCalled();
+    expect(Object.hasOwn(target, 1)).toBe(true);
+    expect(target[1]).toBe('own');
+    // defineProperty never disturbs length; the array clone pre-sizes it.
+    expect(target.length).toBe(2);
+    expect(Object.getOwnPropertyDescriptor(target, '1')).toEqual({
+      value: 'own',
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   });
 });
