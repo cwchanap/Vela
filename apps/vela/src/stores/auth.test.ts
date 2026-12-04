@@ -1222,6 +1222,13 @@ describe('useAuthStore', () => {
         // The pair is one atomic leaf: a half-moved remote pair is overlap.
         expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
         expect(updaterCalls).toBe(1);
+        // The sole PUT (the refused first attempt) ships the complete merged
+        // llm subtree, the stale baseline token and the contract marker.
+        expect(mockAuthService.updateUserProfile.mock.calls[0][1]).toEqual({
+          preferences: { llm: { thinking: {}, defaultModel: { ...OPENAI_PAIR } } },
+          expected_preferences_version: 'v5',
+          llm_write_contract: 'complete-llm-v1',
+        });
         expect(store.error).toBe(PREFERENCES_CONFLICT_MESSAGE);
         expect(store.user?.preferences.llm).toMatchObject({ defaultModel: freshPair });
       },

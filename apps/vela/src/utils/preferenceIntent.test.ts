@@ -246,6 +246,162 @@ describe('planRetry', () => {
   });
 });
 
+describe('own-property semantics and null-normalized thinking (fix round 2)', () => {
+  it('treats a fresh null thinking value as satisfying a frozen deletion', () => {
+    const leaves = freezePreferenceIntent(
+      { llm: { thinking: { 'm-1': null }, defaultModel: { ...GOOGLE_PAIR } } },
+      { llm: { thinking: { 'm-1': 'high' }, defaultModel: { ...GOOGLE_PAIR } } },
+    );
+    expect(leaves).toEqual([
+      { path: ['llm', 'thinking', 'm-1'], original: 'high', desired: undefined },
+    ]);
+    // The remote cleared the override to null (≡ absent): the deletion is
+    // satisfied, not a third-value conflict.
+    expect(
+      planRetry(
+        planInput({
+          leaves,
+          freshPreferences: {
+            llm: { thinking: { 'm-1': null }, defaultModel: { ...GOOGLE_PAIR } },
+          },
+        }),
+      ),
+    ).toEqual({ kind: 'skip' });
+  });
+
+  it('yields no leaf when the baseline thinking value is null and the patch clears it', () => {
+    expect(
+      freezePreferenceIntent(
+        { llm: { thinking: { 'm-1': null }, defaultModel: { ...GOOGLE_PAIR } } },
+        { llm: { thinking: { 'm-1': null }, defaultModel: { ...GOOGLE_PAIR } } },
+      ),
+    ).toEqual([]);
+  });
+
+  it('normalizes a null baseline thinking value to absent when freezing an override', () => {
+    const leaves = freezePreferenceIntent(
+      { llm: { thinking: { 'm-1': 'high' }, defaultModel: { ...GOOGLE_PAIR } } },
+      { llm: { thinking: { 'm-1': null }, defaultModel: { ...GOOGLE_PAIR } } },
+    );
+    expect(leaves).toEqual([
+      { path: ['llm', 'thinking', 'm-1'], original: undefined, desired: 'high' },
+    ]);
+    // A fresh null (≡ absent) still matches the normalized original, so the
+    // override applies instead of reporting a conflict.
+    expect(
+      planRetry(
+        planInput({
+          leaves,
+          freshPreferences: {
+            llm: { thinking: { 'm-1': null }, defaultModel: { ...GOOGLE_PAIR } },
+          },
+        }),
+      ),
+    ).toEqual({
+      kind: 'put',
+      preferences: { llm: { thinking: { 'm-1': 'high' }, defaultModel: GOOGLE_PAIR } },
+      expectedPreferencesVersion: 'v6',
+      llmWriteContract: true,
+      scalars: {},
+    });
+  });
+
+  it('keeps an own __proto__ JSON key as data through freeze and apply', () => {
+    const patch = JSON.parse('{"__proto__":{"polluted":1},"a":1}') as Record<string, unknown>;
+    expect(Object.hasOwn(patch, '__proto__')).toBe(true);
+    const leaves = freezePreferenceIntent(patch, {});
+    expect(leaves.map((leaf) => leaf.path)).toEqual([['__proto__', 'polluted'], ['a']]);
+    const plan = planRetry(planInput({ leaves, freshPreferences: {} }));
+    expect(plan.kind).toBe('put');
+    if (plan.kind === 'put' && plan.preferences) {
+      const prefs = plan.preferences;
+      expect(prefs['a']).toBe(1);
+      expect(Object.hasOwn(prefs, '__proto__')).toBe(true);
+      expect((prefs['__proto__'] as Record<string, unknown>)['polluted']).toBe(1);
+      expect(Object.getPrototypeOf(prefs)).toBe(Object.prototype);
+      expect(JSON.parse(JSON.stringify(prefs))).toEqual(
+        JSON.parse('{"a":1,"__proto__":{"polluted":1}}'),
+      );
+    }
+    // Neither freeze nor apply polluted Object.prototype.
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('does not follow an inherited-only parent during replay', () => {
+    const leaves = freezePreferenceIntent({ nested: { a: 1 } }, {});
+    const inheritedFresh = Object.create({ nested: { remote: 'keep', a: 0 } }) as Record<
+      string,
+      unknown
+    >;
+    const plan = planRetry(planInput({ leaves, freshPreferences: inheritedFresh }));
+    // The inherited parent is treated as absent: the leaf stays outstanding
+    // and the parent is created INSIDE the private clone.
+    expect(plan.kind).toBe('put');
+    if (plan.kind === 'put' && plan.preferences) {
+      expect(plan.preferences).toEqual({ nested: { a: 1 } });
+    }
+    // Nothing was written through to the inherited object.
+    expect(inheritedFresh.nested as Record<string, unknown>).toEqual({ remote: 'keep', a: 0 });
+  });
+
+  it('deep-clones composite llm baseline values into leaf originals', () => {
+    const baseline = {
+      llm: {
+        thinking: { 'm-1': { level: 'high', note: { deep: 1 } } },
+        defaultModel: { provider: 'google', model: 'gemini-3.8-flash', extra: { region: 'eu' } },
+      },
+    };
+    const patch = {
+      llm: { thinking: { 'm-1': 'low' }, defaultModel: { ...OPENAI_PAIR } },
+    };
+    const leaves = freezePreferenceIntent(patch, baseline);
+    baseline.llm.thinking['m-1'].level = 'max';
+    baseline.llm.thinking['m-1'].note.deep = 999;
+    baseline.llm.defaultModel.extra.region = 'hacked';
+    baseline.llm.defaultModel.model = 'rotated';
+    expect(leaves).toEqual([
+      {
+        path: ['llm', 'defaultModel'],
+        original: { provider: 'google', model: 'gemini-3.8-flash', extra: { region: 'eu' } },
+        desired: OPENAI_PAIR,
+      },
+      {
+        path: ['llm', 'thinking', 'm-1'],
+        original: { level: 'high', note: { deep: 1 } },
+        desired: 'low',
+      },
+    ]);
+  });
+
+  it('detaches the replayed llm seed from the fresh snapshot objects', () => {
+    const leaves = freezePreferenceIntent(
+      { llm: { thinking: { 'm-1': 'high' }, defaultModel: { ...OPENAI_PAIR } } },
+      { llm: { thinking: { 'm-1': 'low' }, defaultModel: { ...GOOGLE_PAIR } } },
+    );
+    const fresh = {
+      dailyGoal: 30,
+      llm: {
+        thinking: { 'm-1': 'low', 'm-2': { level: 'mid', note: { x: 1 } } },
+        defaultModel: { ...GOOGLE_PAIR },
+      },
+    };
+    const plan = planRetry(planInput({ leaves, freshPreferences: fresh }));
+    fresh.llm.thinking['m-1'] = 'rotated';
+    fresh.llm.thinking['m-2'].note.x = 999;
+    fresh.llm.thinking['m-2'].level = 'hacked';
+    expect(plan.kind).toBe('put');
+    if (plan.kind === 'put' && plan.preferences) {
+      expect(plan.preferences).toEqual({
+        dailyGoal: 30,
+        llm: {
+          thinking: { 'm-1': 'high', 'm-2': { level: 'mid', note: { x: 1 } } },
+          defaultModel: { provider: 'openai', model: 'gpt-6.1-sol' },
+        },
+      });
+    }
+  });
+});
+
 describe('planRetry purity', () => {
   it('never mutates its input objects, even deep-frozen ones', () => {
     const leaves = freezePreferenceIntent(

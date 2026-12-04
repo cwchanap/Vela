@@ -1,4 +1,4 @@
-import type { LlmEffort, LlmModelPair, LlmPreferences } from '@vela/common';
+import type { LlmModelPair, LlmPreferences } from '@vela/common';
 import { cloneLlm, createEmptyLlmPreferences, isLlmPreferences } from './llmPreferences';
 
 export const LLM_RELOAD_REQUIRED_MESSAGE = 'Reload the page before saving LLM settings.';
@@ -41,6 +41,28 @@ export type RetryPlan =
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** R19: existence is own-property only — inherited keys are invisible. */
+const readOwn = (record: Record<string, unknown>, key: string): unknown =>
+  Object.hasOwn(record, key) ? record[key] : undefined;
+
+/**
+ * R19: writes create own data properties even for `__proto__`/`constructor`
+ * keys — plain assignment would trigger the prototype's `__proto__` setter.
+ */
+const defineOwn = (target: Record<string, unknown>, key: string, value: unknown): void => {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+};
+
+/** Guarded delete: `delete` must never follow the prototype chain. */
+const deleteOwn = (target: Record<string, unknown>, key: string): void => {
+  if (Object.hasOwn(target, key)) delete target[key];
+};
+
 const isSameJsonValue = (a: unknown, b: unknown): boolean => {
   if (a === b) return true;
   if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
@@ -56,10 +78,10 @@ const isSameJsonValue = (a: unknown, b: unknown): boolean => {
   }
   const aRecord = a as Record<string, unknown>;
   const bRecord = b as Record<string, unknown>;
-  return (
-    Object.keys(aRecord).every((key) => isSameJsonValue(aRecord[key], bRecord[key])) &&
-    Object.keys(bRecord).every((key) => isSameJsonValue(aRecord[key], bRecord[key]))
-  );
+  for (const key of new Set([...Object.keys(aRecord), ...Object.keys(bRecord)])) {
+    if (!isSameJsonValue(readOwn(aRecord, key), readOwn(bRecord, key))) return false;
+  }
+  return true;
 };
 
 /** Deep clone for JSON values; `undefined` passes through unchanged. */
@@ -67,14 +89,16 @@ const cloneJsonValue = (value: unknown): unknown => {
   if (Array.isArray(value)) return value.map(cloneJsonValue);
   if (isPlainRecord(value)) {
     const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value)) out[key] = cloneJsonValue(value[key]);
+    for (const key of Object.keys(value)) defineOwn(out, key, cloneJsonValue(readOwn(value, key)));
     return out;
   }
   return value;
 };
 
 const isValidModelPair = (value: unknown): value is LlmModelPair =>
-  isPlainRecord(value) && typeof value.provider === 'string' && typeof value.model === 'string';
+  isPlainRecord(value) &&
+  typeof readOwn(value, 'provider') === 'string' &&
+  typeof readOwn(value, 'model') === 'string';
 
 const diffSubtreeLeaves = (
   baseline: unknown,
@@ -88,7 +112,7 @@ const diffSubtreeLeaves = (
     // additions become leaves instead of one wholesale replacement.
     const base = isPlainRecord(baseline) ? baseline : {};
     for (const key of new Set([...Object.keys(base), ...Object.keys(desired)])) {
-      diffSubtreeLeaves(base[key], desired[key], [...path, key], leaves);
+      diffSubtreeLeaves(readOwn(base, key), readOwn(desired, key), [...path, key], leaves);
     }
     return;
   }
@@ -118,49 +142,57 @@ export const freezePreferenceIntent = (
       if (!isPlainRecord(desired)) continue;
       // The effective baseline for an absent or invalid stored subtree is the
       // registry default, so a UI-materialized default pair never becomes
-      // false intent. Cloned: the leaves must not reference the snapshot.
-      const baselineLlm = isLlmPreferences(baseline.llm)
-        ? cloneLlm(baseline.llm)
+      // false intent. Deep-cloned BEYOND cloneLlm's shallow copy (R19): leaf
+      // originals must not share composites with the snapshot.
+      const baselineLlmRaw = readOwn(baseline, 'llm');
+      const baselineLlm: LlmPreferences = isLlmPreferences(baselineLlmRaw)
+        ? (cloneJsonValue(baselineLlmRaw) as LlmPreferences)
         : createEmptyLlmPreferences();
+      const desiredPair = readOwn(desired, 'defaultModel');
       if (
-        isValidModelPair(desired.defaultModel) &&
-        !isSameJsonValue(baselineLlm.defaultModel, desired.defaultModel)
+        isValidModelPair(desiredPair) &&
+        !isSameJsonValue(baselineLlm.defaultModel, desiredPair)
       ) {
         leaves.push({
           path: ['llm', 'defaultModel'],
           original: baselineLlm.defaultModel,
-          desired: cloneJsonValue(desired.defaultModel),
+          desired: cloneJsonValue(desiredPair),
         });
       }
-      const desiredThinking = isPlainRecord(desired.thinking) ? desired.thinking : {};
+      const desiredThinkingRaw = readOwn(desired, 'thinking');
+      const desiredThinking = isPlainRecord(desiredThinkingRaw) ? desiredThinkingRaw : {};
       for (const modelId of new Set([
         ...Object.keys(baselineLlm.thinking),
         ...Object.keys(desiredThinking),
       ])) {
-        const desiredEffort = desiredThinking[modelId];
-        const baselineEffort = baselineLlm.thinking[modelId];
-        if (desiredEffort === null || desiredEffort === undefined) {
+        // R19: thinking values normalize null → undefined on BOTH sides
+        // before comparison, so a null baseline value equals absent.
+        const desiredEffort = readOwn(desiredThinking, modelId);
+        const baselineEffort = readOwn(baselineLlm.thinking, modelId);
+        const desiredNorm = desiredEffort === null ? undefined : desiredEffort;
+        const baselineNorm = baselineEffort === null ? undefined : baselineEffort;
+        if (desiredNorm === undefined) {
           // null ≡ absent: deleting something already absent is no intent.
-          if (baselineEffort !== undefined && baselineEffort !== null) {
+          if (baselineNorm !== undefined) {
             leaves.push({
               path: ['llm', 'thinking', modelId],
-              original: baselineEffort,
+              original: baselineNorm,
               desired: undefined,
             });
           }
           continue;
         }
-        if (!isSameJsonValue(baselineEffort, desiredEffort)) {
+        if (!isSameJsonValue(baselineNorm, desiredNorm)) {
           leaves.push({
             path: ['llm', 'thinking', modelId],
-            original: baselineEffort,
-            desired: cloneJsonValue(desiredEffort),
+            original: baselineNorm,
+            desired: cloneJsonValue(desiredNorm),
           });
         }
       }
       continue;
     }
-    diffSubtreeLeaves(baseline[key], desired, [key], leaves);
+    diffSubtreeLeaves(readOwn(baseline, key), desired, [key], leaves);
   }
   return leaves;
 };
@@ -168,7 +200,9 @@ export const freezePreferenceIntent = (
 const readPath = (node: unknown, path: readonly string[]): unknown => {
   let current = node;
   for (const key of path) {
-    if (!isPlainRecord(current)) return undefined;
+    // Own-property descent: an inherited-only parent is absent, never a
+    // node to read through or write into.
+    if (!isPlainRecord(current) || !Object.hasOwn(current, key)) return undefined;
     current = current[key];
   }
   return current;
@@ -187,12 +221,12 @@ const applyLeaves = (target: Record<string, unknown>, leaves: readonly FrozenLea
     let failed = false;
     for (let depth = 0; depth < leaf.path.length - 1; depth += 1) {
       const key = leaf.path[depth] as string;
-      const child = node[key];
+      const child = readOwn(node, key);
       if (isPlainRecord(child)) {
         node = child;
       } else if (child === undefined && leaf.desired !== undefined) {
         const created: Record<string, unknown> = {};
-        node[key] = created;
+        defineOwn(node, key, created);
         node = created;
       } else {
         failed = true; // non-object in the way, or nothing to delete
@@ -201,8 +235,8 @@ const applyLeaves = (target: Record<string, unknown>, leaves: readonly FrozenLea
     }
     if (failed) return false;
     const lastKey = leaf.path[leaf.path.length - 1] as string;
-    if (leaf.desired === undefined) delete node[lastKey];
-    else node[lastKey] = leaf.desired;
+    if (leaf.desired === undefined) deleteOwn(node, lastKey);
+    else defineOwn(node, lastKey, leaf.desired);
   }
   return true;
 };
@@ -214,8 +248,8 @@ const applyLlmLeaves = (seed: LlmPreferences, leaves: readonly FrozenLeaf[]): vo
       seed.defaultModel = leaf.desired as LlmModelPair;
     } else if (leaf.path[1] === 'thinking') {
       const modelId = String(leaf.path[2]);
-      if (leaf.desired === undefined) delete seed.thinking[modelId];
-      else seed.thinking[modelId] = leaf.desired as LlmEffort;
+      if (leaf.desired === undefined) deleteOwn(seed.thinking, modelId);
+      else defineOwn(seed.thinking, modelId, leaf.desired);
     }
   }
 };
@@ -249,8 +283,11 @@ export const planRetry = (input: {
     // Never replay an LLM change derived from an incomplete read.
     return { kind: 'refuse', message: LLM_RELOAD_REQUIRED_MESSAGE };
   }
-  const freshEffectiveLlm = isLlmPreferences(freshPreferences?.llm)
-    ? freshPreferences.llm
+  const freshLlmRaw = freshPreferences === undefined ? undefined : readOwn(freshPreferences, 'llm');
+  // Deep-cloned BEYOND cloneLlm's shallow copy (R19): the replayed seed must
+  // not share composite entries with the input snapshot.
+  const freshEffectiveLlm: LlmPreferences = isLlmPreferences(freshLlmRaw)
+    ? (cloneJsonValue(freshLlmRaw) as LlmPreferences)
     : createEmptyLlmPreferences();
   const outstanding: FrozenLeaf[] = [];
   for (const leaf of leaves) {
@@ -258,8 +295,14 @@ export const planRetry = (input: {
       leaf.path[0] === 'llm'
         ? readPath(freshEffectiveLlm, leaf.path.slice(1))
         : readPath(freshPreferences, leaf.path);
-    if (isSameJsonValue(freshValue, leaf.desired)) continue; // already satisfied
-    if (!isSameJsonValue(freshValue, leaf.original)) {
+    // R19: thinking values normalize null → undefined before comparison, so
+    // a desired deletion is satisfied by an absent OR null remote value.
+    const isThinkingLeaf = leaf.path[0] === 'llm' && leaf.path[1] === 'thinking';
+    const normalizeThinking = (value: unknown): unknown =>
+      isThinkingLeaf && value === null ? undefined : value;
+    const freshNorm = normalizeThinking(freshValue);
+    if (isSameJsonValue(freshNorm, normalizeThinking(leaf.desired))) continue; // already satisfied
+    if (!isSameJsonValue(freshNorm, normalizeThinking(leaf.original))) {
       // The remote moved this leaf to a third value: refuse rather than
       // overwrite a concurrent edit.
       return { kind: 'refuse', message: PREFERENCES_CONFLICT_MESSAGE };
@@ -288,7 +331,7 @@ export const planRetry = (input: {
     preferences.llm = seed;
   } else {
     // Unrelated writes omit llm so the API keeps the raw stored subtree.
-    delete preferences.llm;
+    deleteOwn(preferences, 'llm');
   }
   if (!applyLeaves(preferences, outstanding)) {
     return { kind: 'refuse', message: PREFERENCES_CONFLICT_MESSAGE };
