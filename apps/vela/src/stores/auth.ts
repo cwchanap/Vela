@@ -1,10 +1,23 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import { authService, type ProfileData } from '../services/authService';
+import {
+  authService,
+  type AppSession,
+  type AuthResponse,
+  type ProfileData,
+} from '../services/authService';
 import type { UserPreferences, Profile } from '../types/shared';
-import type { AppSession } from '../services/authService';
 import { queryClient, QUERY_STALE_TIME } from '../boot/query';
-import { authKeys, llmKeys, PREFERENCES_READ_CONTRACT, ttsKeys } from '@vela/common';
+import {
+  authKeys,
+  llmKeys,
+  PREFERENCES_READ_CONTRACT,
+  ttsKeys,
+  type LlmEffort,
+  type LlmModelPair,
+  type LlmPreferences,
+} from '@vela/common';
+import { cloneLlm, createEmptyLlmPreferences, isLlmPreferences } from '../utils/llmPreferences';
 import { clearAudioUrlCache } from '../services/ttsService';
 
 export interface User {
@@ -102,6 +115,187 @@ type PreferencesPatch = Record<string, unknown> | PreferencesUpdater;
 
 type ProfilePatch = Omit<ProfileData, 'preferences'> & {
   preferences?: PreferencesPatch | undefined;
+};
+
+/**
+ * Worded for the negative Notify: reload to see the remote settings, or save
+ * again to overwrite them intentionally.
+ */
+const PREFERENCES_CONFLICT_MESSAGE =
+  'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.';
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isSameJsonValue = (a: unknown, b: unknown): boolean => {
+  if (a === b) return true;
+  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((item, index) => isSameJsonValue(item, b[index]))
+    );
+  }
+  const aRecord = a as Record<string, unknown>;
+  const bRecord = b as Record<string, unknown>;
+  return (
+    Object.keys(aRecord).every((key) => isSameJsonValue(aRecord[key], bRecord[key])) &&
+    Object.keys(bRecord).every((key) => isSameJsonValue(aRecord[key], bRecord[key]))
+  );
+};
+
+/**
+ * One frozen preference change. `desired === undefined` deletes the leaf;
+ * `original` is the value the first attempt was written against.
+ */
+interface PreferenceLeaf {
+  path: readonly string[];
+  original: unknown;
+  desired: unknown;
+}
+
+const diffSubtreeLeaves = (
+  baseline: unknown,
+  desired: unknown,
+  path: readonly string[],
+  leaves: PreferenceLeaf[],
+): void => {
+  if (isSameJsonValue(baseline, desired)) return;
+  if (isPlainRecord(baseline) && isPlainRecord(desired)) {
+    for (const key of new Set([...Object.keys(baseline), ...Object.keys(desired)])) {
+      diffSubtreeLeaves(baseline[key], desired[key], [...path, key], leaves);
+    }
+    return;
+  }
+  leaves.push({ path, original: baseline, desired });
+};
+
+/**
+ * Freeze the changed preference leaves between the first snapshot and the
+ * resolved patch. Omitting a top-level patch key is NOT deletion; within a
+ * submitted subtree a missing key IS (the subtree is replaced wholesale).
+ * `llm` is diffed only at its leaves, and its default provider/model pair is
+ * one atomic leaf. The baseline llm value is the effective default when the
+ * stored subtree is absent or invalid, so a UI-materialized default pair
+ * never becomes false intent.
+ */
+const diffPreferencesToLeaves = (
+  baselinePreferences: UserPreferences | undefined,
+  resolvedPreferences: Record<string, unknown>,
+): PreferenceLeaf[] => {
+  const baseline = (baselinePreferences ?? {}) as Record<string, unknown>;
+  const leaves: PreferenceLeaf[] = [];
+  for (const key of Object.keys(resolvedPreferences)) {
+    const desired = resolvedPreferences[key];
+    if (key === 'llm') {
+      const baselineLlm = isLlmPreferences(baseline.llm)
+        ? baseline.llm
+        : createEmptyLlmPreferences();
+      if (!isPlainRecord(desired)) {
+        diffSubtreeLeaves(baseline.llm, desired, ['llm'], leaves);
+        continue;
+      }
+      // The provider+model pair is one atomic leaf: never diffed, covered,
+      // or applied as separate provider/model halves.
+      if (!isSameJsonValue(baselineLlm.defaultModel, desired.defaultModel)) {
+        leaves.push({
+          path: ['llm', 'defaultModel'],
+          original: baselineLlm.defaultModel,
+          desired: desired.defaultModel,
+        });
+      }
+      const desiredThinking = isPlainRecord(desired.thinking) ? desired.thinking : {};
+      for (const modelId of new Set([
+        ...Object.keys(baselineLlm.thinking),
+        ...Object.keys(desiredThinking),
+      ])) {
+        diffSubtreeLeaves(
+          baselineLlm.thinking[modelId],
+          desiredThinking[modelId],
+          ['llm', 'thinking', modelId],
+          leaves,
+        );
+      }
+      continue;
+    }
+    diffSubtreeLeaves(baseline[key], desired, [key], leaves);
+  }
+  return leaves;
+};
+
+const readPreferenceLeaf = (node: unknown, path: readonly string[]): unknown => {
+  let current = node;
+  for (const key of path) {
+    if (!isPlainRecord(current)) return undefined;
+    current = current[key];
+  }
+  return current;
+};
+
+const applyPreferenceLeaf = (target: Record<string, unknown>, leaf: PreferenceLeaf): void => {
+  const [root, ...rest] = leaf.path;
+  if (root === undefined) return;
+  if (rest.length === 0) {
+    if (leaf.desired === undefined) delete target[root];
+    else target[root] = leaf.desired;
+    return;
+  }
+  let node = target;
+  for (const key of rest.slice(0, -1)) {
+    const child = node[key];
+    if (!isPlainRecord(child)) return; // parent vanished; nothing to apply
+    node = child;
+  }
+  const lastKey = rest[rest.length - 1];
+  if (lastKey === undefined) return;
+  if (leaf.desired === undefined) delete node[lastKey];
+  else node[lastKey] = leaf.desired;
+};
+
+/**
+ * Apply outstanding frozen leaves to the fresh snapshot's preferences. LLM
+ * leaves land in a seeded complete llm subtree so a fresh snapshot without a
+ * stored llm still emits a valid object; unrelated saves never ship the
+ * stored llm view.
+ */
+const buildReplayPreferences = (
+  freshPreferences: Record<string, unknown>,
+  freshLlm: LlmPreferences,
+  appliedLeaves: readonly PreferenceLeaf[],
+): Record<string, unknown> => {
+  const replayPreferences = { ...freshPreferences };
+  let llmSeed: LlmPreferences | null = null;
+  let touchesLlm = false;
+  for (const leaf of appliedLeaves) {
+    if (leaf.path[0] !== 'llm') {
+      applyPreferenceLeaf(replayPreferences, leaf);
+      continue;
+    }
+    touchesLlm = true;
+    if (leaf.path.length === 1) {
+      // Degenerate whole-subtree patch: apply exactly as sent.
+      applyPreferenceLeaf(replayPreferences, leaf);
+      continue;
+    }
+    if (llmSeed === null) llmSeed = cloneLlm(freshLlm);
+    if (leaf.path[1] === 'defaultModel') {
+      llmSeed.defaultModel = leaf.desired as LlmModelPair;
+    } else {
+      const modelId = String(leaf.path[2]);
+      if (leaf.desired === undefined) delete llmSeed.thinking[modelId];
+      else llmSeed.thinking[modelId] = leaf.desired as LlmEffort;
+    }
+  }
+  if (llmSeed !== null) {
+    replayPreferences.llm = llmSeed;
+  } else if (!touchesLlm) {
+    delete replayPreferences.llm;
+  }
+  return replayPreferences;
 };
 
 export const useAuthStore = defineStore('auth', () => {
@@ -567,56 +761,57 @@ export const useAuthStore = defineStore('auth', () => {
 
       try {
         const { preferences: preferencesPatch, ...profileFields } = profileData;
-        let resolvedProfileData: ProfileData = profileFields;
-        let mergedProfileData: ProfileData = profileFields;
-        let lastReplacesLlm = false;
-        let response;
-        let preWriteTracked: typeof lastAcknowledgedProfile = null;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const resolvedPreferences: Record<string, unknown> | undefined =
-            typeof preferencesPatch === 'function'
-              ? { ...preferencesPatch(current.preferences) }
-              : preferencesPatch;
-          resolvedProfileData =
-            resolvedPreferences === undefined
-              ? profileFields
-              : { ...profileFields, preferences: resolvedPreferences };
-          const snapshotComplete = current.preferences_read_contract === PREFERENCES_READ_CONTRACT;
-          const replacesLlm =
-            resolvedPreferences !== undefined && Object.hasOwn(resolvedPreferences, 'llm');
-          lastReplacesLlm = replacesLlm;
-          if (replacesLlm && !snapshotComplete) {
-            // Never send an LLM replacement derived from a possibly incomplete
-            // read, including a 409 replay after an unsafe refetch.
-            setError(LLM_RELOAD_REQUIRED_MESSAGE);
-            return false;
-          }
-          const mergedPreferences: Record<string, unknown> | undefined =
-            resolvedPreferences === undefined
-              ? undefined
-              : { ...current.preferences, ...resolvedPreferences };
-          if (mergedPreferences && !replacesLlm) {
-            // An unrelated save must never ship the stored llm view — even a
-            // complete one, which is a sanitized copy whose fallback defaults
-            // would overwrite the raw stored subtree. Omitting it makes the
-            // API keep the raw stored subtree.
-            delete mergedPreferences.llm;
-          }
-          mergedProfileData =
-            mergedPreferences === undefined
-              ? resolvedProfileData
-              : {
-                  ...resolvedProfileData,
-                  preferences: mergedPreferences,
-                  expected_preferences_version: current.preferences_version ?? null,
-                  ...(snapshotComplete && Object.hasOwn(mergedPreferences, 'llm')
-                    ? { llm_write_contract: PREFERENCES_READ_CONTRACT }
-                    : {}),
-                };
-          preWriteTracked = lastAcknowledgedProfile;
-          response = await authService.updateUserProfile(userId, mergedProfileData);
-          if (response.status !== 409 || attempt !== 0 || resolvedPreferences === undefined) break;
+        // The patch is evaluated exactly once, against this first snapshot;
+        // a 409 replay applies the frozen intent and never re-runs it.
+        const resolvedPreferences: Record<string, unknown> | undefined =
+          typeof preferencesPatch === 'function'
+            ? { ...preferencesPatch(current.preferences) }
+            : preferencesPatch;
+        const snapshotComplete = current.preferences_read_contract === PREFERENCES_READ_CONTRACT;
+        const replacesLlm =
+          resolvedPreferences !== undefined && Object.hasOwn(resolvedPreferences, 'llm');
+        if (replacesLlm && !snapshotComplete) {
+          // Never send an LLM replacement derived from a possibly incomplete
+          // read, including a 409 replay after an unsafe refetch.
+          setError(LLM_RELOAD_REQUIRED_MESSAGE);
+          return false;
+        }
+        // Freeze the intent: the changed preference leaves and the accompanying
+        // scalar fields, with this snapshot as the "original" side of every leaf.
+        const frozenLeaves: PreferenceLeaf[] =
+          resolvedPreferences === undefined
+            ? []
+            : diffPreferencesToLeaves(current.preferences, resolvedPreferences);
+        const mergedPreferences: Record<string, unknown> | undefined =
+          resolvedPreferences === undefined
+            ? undefined
+            : { ...current.preferences, ...resolvedPreferences };
+        if (mergedPreferences && !replacesLlm) {
+          // An unrelated save must never ship the stored llm view — even a
+          // complete one, which is a sanitized copy whose fallback defaults
+          // would overwrite the raw stored subtree. Omitting it makes the
+          // API keep the raw stored subtree.
+          delete mergedPreferences.llm;
+        }
+        let payload: ProfileData =
+          mergedPreferences === undefined
+            ? profileFields
+            : {
+                ...profileFields,
+                preferences: mergedPreferences,
+                expected_preferences_version: current.preferences_version ?? null,
+                ...(snapshotComplete && Object.hasOwn(mergedPreferences, 'llm')
+                  ? { llm_write_contract: PREFERENCES_READ_CONTRACT }
+                  : {}),
+              };
+        let lastPayloadHadLlm =
+          payload.preferences !== undefined && Object.hasOwn(payload.preferences, 'llm');
+        let preWriteTracked: typeof lastAcknowledgedProfile = lastAcknowledgedProfile;
+        let fallbackSentPayload: ProfileData = payload;
+        let currentForAck = current;
+        let response: AuthResponse = await authService.updateUserProfile(userId, payload);
 
+        if (response.status === 409 && resolvedPreferences !== undefined) {
           let fresh: Profile | null = null;
           try {
             fresh = await authService.getUserProfile(userId);
@@ -687,9 +882,70 @@ export const useAuthStore = defineStore('auth', () => {
               return false;
             }
           }
+
+          // Spec §3: replay from the frozen intent against the fresh baseline.
+          const baseline = current;
+          const freshPreferences = { ...(baseline.preferences ?? {}) } as Record<string, unknown>;
+          const freshLlm = isLlmPreferences(baseline.preferences?.llm)
+            ? baseline.preferences.llm
+            : createEmptyLlmPreferences();
+          const appliedLeaves: PreferenceLeaf[] = [];
+          for (const leaf of frozenLeaves) {
+            const freshValue =
+              leaf.path[0] === 'llm'
+                ? readPreferenceLeaf(freshLlm, leaf.path.slice(1))
+                : readPreferenceLeaf(freshPreferences, leaf.path);
+            if (isSameJsonValue(freshValue, leaf.desired)) continue; // already satisfied
+            if (!isSameJsonValue(freshValue, leaf.original)) {
+              // The remote moved this leaf to a third value: refuse rather
+              // than overwrite a concurrent edit. The fresh snapshot stays
+              // displayed; form drafts are untouched.
+              setError(PREFERENCES_CONFLICT_MESSAGE);
+              return false;
+            }
+            appliedLeaves.push(leaf);
+          }
+          const replayComplete = baseline.preferences_read_contract === PREFERENCES_READ_CONTRACT;
+          if (appliedLeaves.some((leaf) => leaf.path[0] === 'llm') && !replayComplete) {
+            // Never replay an LLM change derived from an incomplete read.
+            setError(LLM_RELOAD_REQUIRED_MESSAGE);
+            return false;
+          }
+          currentForAck = baseline;
+          if (appliedLeaves.length > 0) {
+            const replayPreferences = buildReplayPreferences(
+              freshPreferences,
+              freshLlm,
+              appliedLeaves,
+            );
+            payload = {
+              ...profileFields,
+              preferences: replayPreferences,
+              expected_preferences_version: baseline.preferences_version ?? null,
+              ...(replayComplete && Object.hasOwn(replayPreferences, 'llm')
+                ? { llm_write_contract: PREFERENCES_READ_CONTRACT }
+                : {}),
+            };
+            lastPayloadHadLlm = Object.hasOwn(replayPreferences, 'llm');
+            preWriteTracked = lastAcknowledgedProfile;
+            fallbackSentPayload = payload;
+            response = await authService.updateUserProfile(userId, payload);
+          } else if (Object.keys(profileFields).length > 0) {
+            // Scalar-only retry keeps non-CAS semantics: no preferences, no
+            // CAS token, no write contract.
+            payload = { ...profileFields };
+            lastPayloadHadLlm = false;
+            preWriteTracked = lastAcknowledgedProfile;
+            fallbackSentPayload = payload;
+            response = await authService.updateUserProfile(userId, payload);
+          } else {
+            // Nothing remains to write: the fresh snapshot already reflects
+            // the intent. Acknowledge it and skip the second PUT.
+            response = { success: true, profile: profileFromUser(baseline) };
+          }
         }
 
-        if (!response?.success) {
+        if (!response.success) {
           if (sessionGeneration.value === generation && user.value?.id === userId) {
             console.warn('Profile save failed', { status: response?.status ?? 'network' });
             setError(
@@ -698,7 +954,7 @@ export const useAuthStore = defineStore('auth', () => {
                 : response?.status === 400
                   ? 'Some settings are invalid. Check your entries and try again.'
                   : response?.status === 428
-                    ? lastReplacesLlm
+                    ? lastPayloadHadLlm
                       ? LLM_RELOAD_REQUIRED_MESSAGE
                       : PREFERENCES_RELOAD_REQUIRED_MESSAGE
                     : response?.status === 401 || response?.status === 403
@@ -713,29 +969,29 @@ export const useAuthStore = defineStore('auth', () => {
 
         try {
           if (sessionGeneration.value === generation && user.value?.id === userId) {
-            // Unrelated preference saves delete llm from mergedProfileData before
-            // sending; restore current.preferences.llm in the fallback profile so
-            // a missing response.profile plus failed refresh cannot leave a
-            // marked profile without its non-secret llm preferences.
+            // Unrelated preference saves delete llm from the sent payload before
+            // sending; restore the acknowledged snapshot's llm in the fallback
+            // profile so a missing response.profile plus failed refresh cannot
+            // leave a marked profile without its non-secret llm preferences.
             const fallbackProfileData: ProfileData =
-              mergedProfileData.preferences &&
-              !Object.hasOwn(mergedProfileData.preferences, 'llm') &&
-              current.preferences?.llm !== undefined
+              fallbackSentPayload.preferences &&
+              !Object.hasOwn(fallbackSentPayload.preferences, 'llm') &&
+              currentForAck.preferences?.llm !== undefined
                 ? {
-                    ...mergedProfileData,
+                    ...fallbackSentPayload,
                     preferences: {
-                      ...mergedProfileData.preferences,
-                      llm: current.preferences.llm,
+                      ...fallbackSentPayload.preferences,
+                      llm: currentForAck.preferences.llm,
                     },
                   }
-                : mergedProfileData;
+                : fallbackSentPayload;
             if (response.profile != null) {
               // Returned valid-revision profile (possibly without preferences):
               // the revision rule decides against the tracked snapshot.
               const acknowledged: Profile = response.preferencesOmitted
                 ? {
                     ...response.profile,
-                    preferences: current.preferences,
+                    preferences: currentForAck.preferences,
                     preferences_read_contract: null,
                   }
                 : response.profile;
@@ -752,7 +1008,9 @@ export const useAuthStore = defineStore('auth', () => {
               // conflicts and refetches before replaying.
               if (lastAcknowledgedProfile === preWriteTracked) {
                 setUser(
-                  userFromProfile(applyProfileData(profileFromUser(current), fallbackProfileData)),
+                  userFromProfile(
+                    applyProfileData(profileFromUser(currentForAck), fallbackProfileData),
+                  ),
                 );
               }
             }
