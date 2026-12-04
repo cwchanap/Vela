@@ -322,6 +322,17 @@ export const useAuthStore = defineStore('auth', () => {
   };
 
   /**
+   * Whether the omitted-preferences write lock is pending for this session
+   * generation and user RIGHT NOW. Recovery-sensitive decisions (cache
+   * bypass, error re-assertion, cache writes) consult this at the moment
+   * they act — R15: never from a value captured before an await.
+   */
+  const isOmittedLockPending = (gen: number, userId: string) =>
+    lastAcknowledgedProfile?.preferencesOmitted === true &&
+    lastAcknowledgedProfile.generation === gen &&
+    lastAcknowledgedProfile.profile.id === userId;
+
+  /**
    * Initialize authentication state
    */
   const initialize = async () => {
@@ -389,10 +400,7 @@ export const useAuthStore = defineStore('auth', () => {
       // A display-only acknowledgement is recovery state, not an authoritative
       // profile snapshot. While it is pending, even a fresh-looking cache entry
       // can be that same object; only a network GET can clear it.
-      const recoveryPending =
-        lastAcknowledgedProfile?.preferencesOmitted === true &&
-        lastAcknowledgedProfile.generation === generation &&
-        lastAcknowledgedProfile.profile.id === userId;
+      const recoveryPending = isOmittedLockPending(generation, userId);
       const isFresh = !recoveryPending && !isInvalidated && !isStale && queryState?.data;
       const cachedProfile = isFresh ? queryClient.getQueryData<Profile>(queryKey) : null;
 
@@ -411,9 +419,13 @@ export const useAuthStore = defineStore('auth', () => {
           }
         } else if (acceptNetworkRead(profile, generation, userId) !== null) {
           // Accepted network read (the lock rules live in acceptNetworkRead).
-        } else if (recoveryPending) {
+        } else if (recoveryPending || isOmittedLockPending(generation, userId)) {
           // A late equal/lower read cannot satisfy recovery; the displayed
           // snapshot stands and the next retry must hit the network again.
+          // R15: `recoveryPending` is the pre-await capture — an omitted PUT
+          // acknowledgment can set the lock while this GET is in flight, so
+          // an ignored read is also judged by the lock at completion and the
+          // locked display fallback never reaches the cache write below.
           setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
         } else if (
           trackedApplies &&
@@ -429,10 +441,7 @@ export const useAuthStore = defineStore('auth', () => {
     } catch (err) {
       console.error('Error loading user profile:', err);
       if (sessionGeneration.value === generation) {
-        const incomplete =
-          lastAcknowledgedProfile?.preferencesOmitted === true &&
-          lastAcknowledgedProfile.generation === generation &&
-          lastAcknowledgedProfile.profile.id === userId;
+        const incomplete = isOmittedLockPending(generation, userId);
         setError(incomplete ? PREFERENCES_RELOAD_REQUIRED_MESSAGE : 'Failed to load user profile');
       }
     } finally {
@@ -609,13 +618,20 @@ export const useAuthStore = defineStore('auth', () => {
           response = await authService.updateUserProfile(userId, mergedProfileData);
           if (response.status !== 409 || attempt !== 0 || resolvedPreferences === undefined) break;
 
-          const fresh = await authService.getUserProfile(userId);
+          let fresh: Profile | null = null;
+          try {
+            fresh = await authService.getUserProfile(userId);
+          } catch {
+            // R14: a rejected conflict refetch is handled exactly like an
+            // empty one below; the session checks decide whether it may
+            // surface.
+          }
           if (sessionGeneration.value !== generation || user.value?.id !== userId) {
             return false;
           }
           if (!fresh) {
-            // R14: a failed conflict refetch while the session is still
-            // active must explain the dropped save instead of failing
+            // R14: a null or rejected conflict refetch while the session is
+            // still active must explain the dropped save instead of failing
             // silently.
             setError('Settings changed elsewhere. Please try saving again.');
             return false;

@@ -1594,6 +1594,103 @@ describe('useAuthStore', () => {
       expect(mockQueryClient.setQueryData.mock.calls.length).toBe(cacheWritesAfterLoad);
     });
 
+    it('judges a held read by the lock a mid-flight omitted acknowledgment sets', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { darkMode: true },
+          preferences_version: 'v5',
+          profile_revision: 5,
+        }),
+      );
+
+      // A GET is in flight when an omitted PUT acknowledgment (revision 6)
+      // sets the omitted-preferences lock.
+      let resolveHeldGet!: (_v: unknown) => void;
+      mockAuthService.getUserProfile.mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolveHeldGet = res;
+          }),
+      );
+      const heldLoad = store.loadUserProfile('user-123');
+
+      const { preferences: _omitted, ...omittedProjection } = mockProfile;
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...omittedProjection,
+          username: 'locked-name',
+          preferences_version: 'v6',
+          profile_revision: 6,
+        },
+        preferencesOmitted: true,
+      });
+      // The save's own refresh keeps the lock (equal revision, unmarked).
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: {},
+        preferences_version: 'v6',
+        profile_revision: 6,
+        preferences_read_contract: null,
+      });
+      expect(await store.updateProfile({ username: 'locked-name' })).toBe(true);
+      expect(store.user?.preferences).toMatchObject({ darkMode: true });
+      expect(store.user?.preferences_read_contract).toBeNull();
+      expect(store.user?.profile_revision).toBe(6);
+
+      // R15: the held read settles AFTER the lock was set — the lock state
+      // captured before its await is stale. The equal-revision unmarked
+      // payload is ignored and must be judged by the CURRENT lock: no cache
+      // write, the display fallback stands, the lock holds.
+      const cacheWritesBeforeResolve = mockQueryClient.setQueryData.mock.calls.length;
+      resolveHeldGet({
+        ...mockProfile,
+        preferences: {},
+        preferences_version: 'v6',
+        profile_revision: 6,
+        preferences_read_contract: null,
+      });
+      await heldLoad;
+      expect(mockQueryClient.setQueryData.mock.calls.length).toBe(cacheWritesBeforeResolve);
+      expect(store.error).toBe('Reload the page before saving preferences.');
+      expect(store.user?.preferences).toMatchObject({ darkMode: true });
+
+      // The lock still holds: a preference write is refused without a PUT.
+      const putCallsAfterAck = mockAuthService.updateUserProfile.mock.calls.length;
+      expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(false);
+      expect(store.error).toBe('Reload the page before saving preferences.');
+      expect(mockAuthService.updateUserProfile.mock.calls.length).toBe(putCallsAfterAck);
+
+      // An accepted unmarked higher revision is also NOT cached; lock stays.
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: {},
+        preferences_version: 'v7',
+        profile_revision: 7,
+        preferences_read_contract: null,
+      });
+      await store.loadUserProfile('user-123');
+      expect(store.user?.profile_revision).toBe(7);
+      expect(store.user?.preferences).toMatchObject({ darkMode: true });
+      expect(mockQueryClient.setQueryData.mock.calls.length).toBe(cacheWritesBeforeResolve);
+
+      // Sanity: a marked higher revision is accepted, cached, and unlocks.
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { darkMode: true, dailyGoal: 60 },
+        preferences_version: 'v8',
+        profile_revision: 8,
+      });
+      await store.loadUserProfile('user-123');
+      expect(mockQueryClient.setQueryData.mock.calls.length).toBe(cacheWritesBeforeResolve + 1);
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 60 });
+      expect(store.user?.preferences_read_contract).toBe('complete-llm-v1');
+      expect(store.error).toBeNull();
+    });
+
     it('replays from the tracked snapshot when an equal-revision conflict refetch confirms it', async () => {
       const { useAuthStore } = await import('./auth');
       const store = useAuthStore();
@@ -1687,6 +1784,30 @@ describe('useAuthStore', () => {
 
       expect(await store.updatePreferences({ darkMode: true })).toBe(false);
       expect(store.error).toBe('Settings changed elsewhere. Please try saving again.');
+      // No silent drop: exactly one PUT, no replay.
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
+    });
+
+    it('surfaces an error when the conflict refetch rejects in an active session', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { darkMode: false },
+          preferences_version: 'v5',
+          profile_revision: 5,
+        }),
+      );
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
+      // The direct conflict GET REJECTS instead of resolving to null.
+      mockAuthService.getUserProfile.mockRejectedValueOnce(new Error('offline'));
+
+      expect(await store.updatePreferences({ darkMode: true })).toBe(false);
+      // R14: a rejected refetch in an active session is explained like an
+      // empty one — never as the generic unexpected-error message.
+      expect(store.error).toBe('Settings changed elsewhere. Please try saving again.');
+      expect(store.error).not.toBe('An unexpected error occurred during profile update');
       // No silent drop: exactly one PUT, no replay.
       expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
     });
