@@ -1,68 +1,79 @@
 # HPA-824 — Single-PR implementation plan
 
-**Revised:** 2026-12-03, after [design review](https://github.com/cwchanap/Vela/pull/103#pullrequestreview-6183669882)  
+**Revised:** 2026-12-03, after [follow-up design review](https://github.com/cwchanap/Vela/pull/103#pullrequestreview-6183899335)  
 **Linear:** https://linear.app/cwchanap/issue/HPA-824  
 **Design:** [Cross-client preference reconciliation](../specs/2026-11-21-hpa824-cross-client-profile-reconciliation-design.md)  
 **Reviewed main:** [a9380b78](https://github.com/cwchanap/Vela/commit/a9380b78fe7284938685a6eb27a0b0f0ae6dc98e)  
 **Delivery:** PR #103 is the only PR for design, implementation and verification.
 
-## Summary
-
-Add one server-owned integer `profile_revision` to order committed profile snapshots; keep the existing UUID preference CAS, 409/428, queue and one retry. Replace the client's timestamp/superseded-token/fingerprint ordering machinery with a revision comparison. Freeze and apply only the first attempt's changed paths on a 409 instead of re-running an updater. Retain same-field conflict refusal per Linear; keep BYOK credential operations entirely separate.
-
 ## Task 0 — Sync and reproduce
 
-1. Sync this docs-only branch onto current main before implementation. Verify no unrelated diffs. Read the design and current profile persistence, auth store, Settings and tests.
-2. Add focused failing tests for a newer remote override clear with equal/earlier timestamp, delayed read/ack ordering and overlapping preference changes. Use controlled promises, not timers. Do not claim a separate stale-cache regression unless a production-path test reproduces it; ordinary reads can be cached and post-save/conflict/recovery reads already bypass or invalidate cache.
-3. Inspect all profile writers: `profiles.update` (including progress route), `claimUsername`, conditional creation and the direct retired-profile-key removal in the existing cleanup script. Read-only methods and credential/TTS rows do not participate.
+1. Sync this docs-only branch with current main before coding. Verify no unrelated diffs.
+2. Add focused failing tests for newer remote override clear with equal/earlier timestamp, delayed read/ack ordering and overlapping preference changes. Use controlled promises. No separate stale-cache redesign without reproduction.
+3. Review `profiles.update` (including progress), conditional create, `claimUsername`, current auth normalization and save/recovery paths. The retired-key cleanup changes no client-visible profile data; leave it and its fixtures unchanged.
 
 ## Task 1 — Atomic profile revision
 
-**Files:** `apps/vela-api/src/dynamodb.ts`, `apps/vela-api/src/routes/profiles.ts`, corresponding API tests; `apps/vela-api/scripts/remove-legacy-api-keys.ts` and its existing tests for the direct profile writer.
+**Files:** `apps/vela-api/src/dynamodb.ts`, `src/routes/profiles.ts`, corresponding API tests; one opt-in local API test below.
 
-- Start at 0 for new rows and normalize missing stored revisions to 0. No migration/backfill. Append `ADD #profileRevision :one` to the same conditional update in `profiles.update` and `claimUsername`, with expression names/values and unchanged `ALL_NEW`. No increment on failed condition. UUID preference CAS remains unchanged and only preference updates rotate it. Progress goes through the same helper. Do not trust client revision fields.
-- Add the same atomic increment to successful conditional legacy **profile** field removals; do not alter TTS cleanup, deployment or dry-run behavior.
-- Include the revision in GET and successful PUT responses, including the existing safe projection when preferences are omitted. Normalize absent to 0; validate metadata. GET does not write except existing conditional create behavior.
-- Add command/route tests covering missing revision, successful updates, stale CAS, non-preference write, username claim, cleanup, omitted-preferences response and client-supplied revision. Reuse existing DynamoDB Local tooling for one API end-to-end test against actual route + database: first read 0, preference PUT, stale PUT 409 without increment, fresh retry, non-preference update, GET confirming final revision/value. Exercise actual atomic update conditions, not only mocked command shapes. Verify result through MCP; no AWS/provider requirement.
+- Add optional stored revision, initialize new profiles to 0, normalize absent stored revision to 0 on read, validate non-negative safe integers. Append atomic `ADD #profileRevision :one` to `profiles.update` and `claimUsername` with the existing conditions and `ALL_NEW`; failed writes do not increment. Keep preference UUID CAS and 409/428 unchanged. Narrow the update type to omit `profile_revision` and defensively exclude the reserved field before generating SET expressions. Reject client-supplied revision with safe 400 validation (`z.never().optional()`).
+- Emit revision on GET and successful PUT, including a valid omitted-preferences projection. Invalid stored revision on GET returns sanitized 500; invalid committed PUT metadata returns HTTP 200 `{ success: true }` without profile and a fixed safe diagnostic. ADD failures before commit use the current error handling. Do not expose raw data or report a committed write as failed.
+- Command/route tests: initial/legacy revision 0, successful preference/non-preference updates, unchanged UUID on non-preference updates, rejected CAS, conditional username claim success/failure, reserved field exclusion and request rejection, invalid revision on GET versus committed PUT success, and valid revision on omitted-preferences projection. No cleanup changes.
 
-**Gate:** All profile writers have coherent revision semantics and the real API/database regression passes. No new table, resource, endpoint or version migration.
+**Real API/DynamoDB Local E2E (explicit run, not a new CI service):**
+
+- Add a focused `apps/vela-api/test/fixtures/profile-revision.local.test.ts` with opt-in `RUN_PROFILE_REVISION_LOCAL=1`; skip by default in the normal isolated unit suite. Reuse the existing loopback fixture/table-lifecycle conventions and `packages/cdk/docker-compose.yml`. No change to the legacy cleanup fixture.
+- Require an explicit loopback endpoint and dummy AWS credentials; use a unique disposable profile table, never deployed tables. Set `PROFILES_TABLE_NAME`, `DDB_ENDPOINT` and region before loading the real DynamoDB module/route. In an isolated test process use the existing route-test auth seam with a synthetic user, but real Hono requests and real AWS SDK against Local. Create/seed a legacy row and clean up the temporary table in finally.
+- Run from repo root:
+  ```sh
+  docker compose -f packages/cdk/docker-compose.yml up -d dynamodb
+  cd apps/vela-api
+  RUN_PROFILE_REVISION_LOCAL=1 DDB_ENDPOINT=http://127.0.0.1:8000 DDB_REGION=us-east-1 AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local bun test --isolate test/fixtures/profile-revision.local.test.ts
+  ```
+  Wait for the existing local database to be ready before running. Test first GET=0 without mutation, preference PUT advances revision/UUID, stale UUID PUT=409 with unchanged stored revision, fresh retry advances once, scalar-only PUT advances revision but preserves preference UUID, final GET matches committed state. Record command and actual results through available MCP execution/evidence tooling; do not make it a human sign-off or substitute mocked SDK assertions.
+- Normal API CI remains `bun test --isolate`/coverage; no Docker service added to unit-test.yml. Its jobs skip draft PRs, so run the affected suites explicitly on the implementation head while draft and verify normal jobs when ready. The existing mocked-settings workflow does run on draft pushes.
+
+**Gate:** Atomic revision and actual standalone API/database test pass; no extra infrastructure or migration.
 
 ## Task 2 — Replace client ordering machinery
 
-**Files:** web `src/services/authService.ts`, `src/types/shared.ts`, `src/stores/auth.ts`, relevant service/store tests and `e2e/fixtures/syntheticAuth.ts`.
+**Files:** web `src/services/authService.ts`, `src/types/shared.ts`, `src/stores/auth.ts`, service/store tests, `e2e/fixtures/syntheticAuth.ts`.
 
-1. Propagate the server-owned revision through normalization and the session's accepted profile snapshot; mock successful PUT increments it, failures do not. Do not send it as a client write condition.
-2. Route network GET, PUT acknowledgment and 409 refetch through the same small acceptance rule: lower revision ignored, higher accepted as the actual snapshot, equal represents the same committed row. Retain identity and completeness checks. Update store and cache from the accepted result. Preserve current cache invalidation, conflict GET and recovery bypass; no separate cache subsystem.
-3. Preserve BYOK omitted-preferences behavior. For a newer omitted projection, record its actual revision but keep preferences display-only and remove the write-enabling marker. Only a complete accepted network GET at the same/higher revision unlocks edits. A late lower or equal incomplete acknowledgment cannot degrade a newer/equal complete snapshot. A successful PUT with no profile has no known new revision: require direct refresh; on failure retain display-only state, block subsequent preference saves until refresh succeeds, and do not falsely fail a committed save. Update obsolete no-profile fixtures accordingly; do not fabricate revisions or authorize writes from cache.
-4. Remove `supersededPreferencesVersions`, timestamp-based acceptance, direct-successor inference, and acknowledgment reconcile/retain/merge helpers once no longer used. Keep small reusable equality, diff, deletion/coverage code for Task 3. Preserve `sessionGeneration`/account guard and optimistic local XP/streak display behavior, not as server ordering evidence.
-5. Tests: newer override removal despite equal/earlier timestamps; lower revision with newer timestamp; late GET and late PUT acknowledgment; overlapping read completions; stale conflict refresh; complete versus omitted at equal revision; failed refresh after omitted/no-profile PUT; authoritative complete recovery; account switch; current read/write contract protection. Use deterministic controlled responses.
+1. Propagate server revision through normalized profile, store and mock. Require a non-negative safe integer in an actual API profile; only backend normalizes missing stored revision to 0. Invalid GET metadata fails normalization; for an HTTP-successful PUT, catch invalid-profile normalization separately and return successful no-profile result. Never synthesize revisions from timestamps or send revision in write payloads.
+2. Apply one session-scoped revision comparison across GET, PUT acknowledgment and conflict GET: higher accepted, lower ignored, equal prefers complete marked projection over incomplete. Update cache only from accepted server snapshots; keep existing post-save invalidation, direct conflict refresh and recovery bypass.
+3. Preserve the two distinct recovery cases:
+   - Returned valid-revision profile without preferences: keep `preferencesOmitted` write lock, display fallback, no write marker; only a complete accepted network GET at same/higher revision unlocks. Late omitted equal/lower response cannot degrade complete state.
+   - Successful PUT without a profile (including invalid returned revision): preserve current optimistic fallback and the previous revision/UUID, never advance authoritative state or overwrite a newer accepted snapshot; attempt the current network refresh. A failed refresh does **not** create the omitted-preferences write lock, and must not upgrade prior incomplete permissions. Preserve old-token CAS recovery on the next preference write. Do not cache fallback as authoritative or report a committed write as failed. Keep the existing browser no-profile regression (`llm-settings.spec.ts:983-1060`) rather than change its expected 409/refetch/retry.
+4. Delete superseded UUID tracking, timestamp ordering, direct-successor inference and obsolete post-ack merge helpers. Keep equality/diff/removal code for intent. Preserve session guards, ordinary cache behavior and local XP/streak display without treating it as authoritative revision evidence.
+5. Tests: newer clear despite timestamp skew, lower revision despite greater timestamp, delayed/overlapping GET/ack/409, equal-revision complete/omitted projections, incomplete recovery blocked, complete recovery succeeds, successful no-profile + failed refresh preserves old token and next CAS retry, invalid revision GET/PUT handling, account switches. Update existing route-shaped fixtures to carry revision, not an old-protocol compatibility branch.
 
-**Gate:** One revision rule orders all accepted server snapshots; no timestamp/order heuristic or regression of write safety.
+**Gate:** One revision rule for real snapshots, no lost recovery behavior.
 
 ## Task 3 — Apply frozen intent on the existing 409 retry
 
-**Files:** `apps/vela/src/stores/auth.ts`, `apps/vela/src/stores/auth.test.ts`.
+**Files:** web `src/stores/auth.ts`, `src/stores/auth.test.ts`, `src/stores/llmSettings.ts`, existing LLM store tests, small shared app-local LLM default factory (e.g. `src/utils/llmPreferences.ts`).
 
-1. Evaluate the first attempt once, diff only submitted preference subtrees (or their merged outcome) against the captured baseline, and freeze changed paths with desired and original values. Use existing equality and removal semantics. Keep `llm.defaultModel` atomic in the diff, coverage and apply operations (an object leaf cannot be mistaken for a branch). Track changed accompanying scalar profile fields; do not interpret missing patch fields as deletions.
-2. On 409, direct GET through Task 2's acceptance rule, preserving the actual latest safe snapshot. If a touched leaf differs from both original and desired value, refuse auto-retry, return false and show existing negative notification with an explicit message: another session changed settings; reload to view saved values or Save again to intentionally overwrite. Keep the form's draft. This is the existing ticket requirement, not a new modal.
-3. Otherwise use a small intent walk to apply only frozen leaves to fresh preferences; never invoke the original updater again. A no-op Default cannot delete a remotely added override; stale snapshot patches cannot restore untouched siblings. Skip retry if all submitted changes already satisfied, including scalar fields. Preserve omitted-`llm` behavior for unrelated writes, complete-snapshot marker when replacing LLM, current UUID CAS, one retry only, session guard and serialized queue. Do not reuse post-ack reconcile semantics for this operation.
-4. Regression tests: same-field edit/edit and edit/delete refused; disjoint edits retained; stale sibling in object patch; no-op Default with remote override; atomic provider/model pair; already satisfied no-op; accompanying scalar fields; incomplete recovery/refetch and account switch cannot replay; retry 409 stops. Assert updater invoked once and exact outgoing paths.
+1. Extract the existing `emptyLlm()` factory once, preserving registry-backed Google default pair and empty thinking map. Both stores use it; no circular store imports. When first resolved patch includes LLM, normalize absent complete baseline LLM to that effective default for intent comparison; likewise use the effective default on fresh conflict reads. Seed a full LLM subtree when applying actual LLM intent to a still-absent fresh subtree, never for unrelated writes.
+2. Evaluate first patch/updater once. Diff only its submitted subtrees or merged outcome, record original and desired changed values; treat the default pair atomically in diff, coverage, overlap and apply. Preserve changed accompanying scalar fields; omit untouched siblings and distinguish real deletion from absent patch field.
+3. On first 409, use direct GET plus Task 2's accepted safe snapshot. If a touched leaf changed remotely to a third value, refuse retry with existing negative Notify (reload to see remote settings or Save again to overwrite), retaining dirty draft. Do not replay an incomplete LLM snapshot.
+4. Otherwise apply outstanding frozen changes to fresh values; never re-run updater. Skip satisfied changes. If no preference changes remain but a scalar change does, retry only scalar fields with **no preferences, expected_preferences_version or llm_write_contract**. If nothing remains, skip PUT. For actual preference changes, send complete merged preferences with fresh UUID, omit unrelated LLM or include complete marked LLM replacement only as needed. One retry maximum; keep session/queue. Scalar-only writes keep existing non-CAS semantics.
+5. Tests: absent-LLM disjoint thinking/default races in both orders; absent fresh LLM after a dark-mode conflict (complete valid LLM on retry); no-op Default with remote override; stale snapshot sibling; atomic model pair; same-field edit/edit and edit/delete; already-satisfied/no-op; mixed form submission with scalar-only retry (no UUID rotation); incomplete/account-change refusal; second 409 stops. Assert updater called once and inspect exact outbound payload. Preserve existing passing disjoint tests.
 
-**Gate:** No unintended remote-field overwrite, existing disjoint retry remains valid, and overlapping edit is not silently retried.
+**Gate:** Frozen retry is safe by construction for non-secret preference changes, including new profiles, without a second merge framework.
 
-## Task 4 — Browser E2E and final acceptance
+## Task 4 — Browser and final acceptance
 
-- Extend existing `apps/vela/e2e/llm-settings.spec.ts` non-secret two-tab Settings block. Use thinking override controls, not the independent credential key controls. Add one same-override case: A saves, B's stale different choice gets 409, no automatic second profile PUT, stored A value remains, B sees conflict feedback and keeps the dirty dropdown, B explicitly saves again and reload verifies its choice. Keep the disjoint two-tab and clear-to-Default scenarios. Use synthetic status metadata only.
-- Run real mocked Settings Playwright suite (`cd apps/vela && bun run test:e2e:mocked -- e2e/llm-settings.spec.ts`). Verify actual CI results through MCP; no duplicate browser driver. Capture one ~375px screenshot during the existing run, inspect conflict feedback and selection for legibility and no clipping/overflow. No mockup attached. Use the existing artifact directory; no committed screenshots.
-- Run affected app unit tests and existing root lint/typecheck/build; API `bun --cwd=apps/vela-api run test:unit` (isolated runner), compile, plus the actual API/DynamoDB Local E2E from Task 1. Verify automated test outcomes and visual evidence through available MCP tooling. If artifact inspection is unavailable in a particular environment, use available MCP artifact/runtime viewer; report any unverified gate rather than claiming acceptance.
-- Review code and address feedback within PR #103; keep HPA-824 open until acceptance passes. One web platform suffices, no native/live-provider/human acceptance.
+- Reuse existing `llm-settings.spec.ts` non-secret Settings suite: disjoint thinking, clear-to-Default, and no-profile failed-refresh recovery stay green. Add one same-override two-tab case: A saves, stale B gets 409 without automatic second PUT, A persists, negative feedback and B's draft remain, explicit resave succeeds. No credential changes.
+- Run `cd apps/vela && bun run test:e2e:mocked -- e2e/llm-settings.spec.ts`; require green existing `mocked-settings` CI on implementation head. Capture one ~375px screenshot in the new test/evidence run with existing Playwright `page.screenshot` and `testInfo.outputPath` in the uploaded artifact folder. Inspect conflict text/draft and clipping against existing layout; no mockup or new visual harness.
+- Run affected app/API unit tests, API compile, root lint/typecheck/build, and Task 1's explicitly invoked real API E2E. Check actual results and screenshot via available MCP execution/artifact tools (GitHub MCP where available, not tied to one provider); keep the green test gates. If an environment cannot execute/inspect them, disclose outstanding acceptance rather than claim it. No native/human/live-provider acceptance.
+- Address review comments and record final evidence in PR #103. Keep ticket open until implementation and automated/MCP acceptance pass.
 
-## End-to-end acceptance checklist
+## Acceptance checklist
 
-- [ ] API/DynamoDB Local E2E proves atomic revision increments, 0 baseline, unchanged preference CAS, rejected stale write without increment, and non-preference writes ordered. Existing API/cleanup tests and strict secret-free profile contract pass.
-- [ ] Unit/store regressions prove revision ordering, omitted/no-profile recovery and account isolation; old timestamp/UUID ordering code removed; ordinary cache behavior preserved.
-- [ ] Frozen intent rebase preserves untouched remote preferences, deletes only intended paths, treats default model as atomic and refuses overlap; maximum one retry.
-- [ ] Existing disjoint and clear Settings E2E plus same-override conflict scenario pass; one ~375px screenshot visually checked against existing layout; API/browser test evidence and screenshot verified through MCP.
-- [ ] Unit/compile/lint/typecheck/build gates pass; no credential changes, migration, new endpoints or generalized reconciliation framework. All implementation and evidence in PR #103.
+- [ ] Atomic server revision, unchanged UUID CAS, successful/failed writes and safe projection behavior verified by API tests and standalone real API E2E.
+- [ ] Revision-only ordering and unchanged omitted/no-profile recovery, including invalid metadata and account isolation.
+- [ ] Frozen-intent retry handles absent LLM defaults, disjoint and overlapping edits, no-op/deletion, atomic model pair and scalar-only retry.
+- [ ] Existing disjoint/clear/no-profile browser regressions plus same-field conflict E2E pass; one narrow screenshot inspected; API/browser evidence verified through MCP.
+- [ ] Unit/compile/lint/typecheck/build and normal CI gates pass. All work in one PR; no new database CI service, cleanup script edits, migration, endpoint, credential or layout work.
 
-**Status:** docs only. The revised design accepts a small backend change to reduce client complexity. Same-field refusal and MCP visual/E2E gates remain deliberate requirements; no implementation or test pass is claimed.
+**Status:** planning docs only; no implementation or test pass claimed.
