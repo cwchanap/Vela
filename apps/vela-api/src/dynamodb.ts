@@ -40,26 +40,11 @@ export const isValidProfileRevision = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 /** Returned by profiles.update/claimUsername when the write itself committed
- *  but the SDK failed to decode the returned ALL_NEW projection (e.g. a stored
- *  corrupt numeric revision). The write is durable: callers must report
- *  success with unusable metadata, never a failed save. */
-export const PROFILE_PROJECTION_UNREADABLE = Symbol('PROFILE_PROJECTION_UNREADABLE');
-
-// The plain profiles docClient (no wrapNumbers) throws client-side while
-// unmarshalling ALL_NEW when a stored number is not representable as a JS
-// number (@aws-sdk/util-dynamodb 3.1178.0 convertNumber: "<n> can't be
-// converted to BigInt" / "is outside SAFE_INTEGER bounds"). DynamoDB already
-// returned 2xx for the UpdateItem, so the write committed. A plain Error name
-// excludes service exceptions (ValidationException, ConditionalCheckFailed)
-// and transport failures, which keep their existing handling.
-const isPostCommitDecodingError = (error: unknown): boolean => {
-  if (!(error instanceof Error) || error.name !== 'Error') return false;
-  const message = error.message;
-  return (
-    message.includes("can't be converted to BigInt") ||
-    message.includes('is outside SAFE_INTEGER bounds')
-  );
-};
+ *  but the post-commit consistent read could not produce a usable projection
+ *  (missing row, invalid revision metadata, or a read-side decode failure).
+ *  The write is durable: callers must report success with unusable metadata,
+ *  never a failed save. */
+export const COMMITTED_WITHOUT_PROJECTION = Symbol('committed-without-profile');
 
 export interface GameSession {
   session_id?: string;
@@ -421,6 +406,38 @@ async function scanByJlptLevel(tableName: string, jlptLevels: number[], limit: n
   return shuffleArray(allItems).slice(0, limit);
 }
 
+/**
+ * Rebuild the projection after a committed profile write. Acknowledgment and
+ * decoding are structurally separated: the committed UpdateItem uses
+ * ReturnValues 'NONE' (send resolving ⇒ durable), and this strongly consistent
+ * read is the only place the stored revision is decoded. Any unusable outcome
+ * — missing row, invalid revision metadata, or a thrown decode error — becomes
+ * the sentinel instead of a failed write. The raw error is never logged:
+ * DynamoDB decode failures can echo stored attribute values.
+ */
+async function readCommittedProfile(
+  userId: string,
+): Promise<Profile | typeof COMMITTED_WITHOUT_PROJECTION> {
+  let item: Profile | undefined;
+  try {
+    const response = await docClient.send(
+      new GetCommand({
+        TableName: TABLE_NAMES.PROFILES,
+        Key: { user_id: userId },
+        ConsistentRead: true,
+      }),
+    );
+    item = response.Item as Profile | undefined;
+  } catch {
+    console.error('Profile projection unreadable after committed update');
+    return COMMITTED_WITHOUT_PROJECTION;
+  }
+  if (!item || !isValidProfileRevision(item.profile_revision)) {
+    return COMMITTED_WITHOUT_PROJECTION;
+  }
+  return item;
+}
+
 // Profiles operations
 export const profiles = {
   async get(userId: string) {
@@ -456,7 +473,7 @@ export const profiles = {
     userId: string,
     updates: Partial<Omit<Profile, 'user_id' | 'profile_revision'>>,
     expectedPreferencesVersion?: string | null,
-  ) {
+  ): Promise<Profile | typeof COMMITTED_WITHOUT_PROJECTION> {
     try {
       if (expectedPreferencesVersion !== undefined) {
         updates = { ...updates, preferences_version: randomUUID() };
@@ -506,22 +523,30 @@ export const profiles = {
               ? 'attribute_not_exists(#preferencesVersion)'
               : '#preferencesVersion = :expectedPreferencesVersion',
         }),
-        ReturnValues: 'ALL_NEW',
+        ReturnValues: 'NONE',
       });
-      const response = await docClient.send(command);
-      return response.Attributes;
+      // Resolving ⇒ the write committed. The projection is rebuilt by the
+      // consistent read below, so a corrupt stored revision can never make a
+      // committed write look failed (an ALL_NEW decode error would otherwise
+      // throw out of send() after DynamoDB accepted the update).
+      await docClient.send(command);
+      return await readCommittedProfile(userId);
     } catch (error) {
       if (expectedPreferencesVersion !== undefined && isConditionalCheckFailedError(error)) {
         throw error;
       }
-      if (isPostCommitDecodingError(error)) return PROFILE_PROJECTION_UNREADABLE;
       handleDynamoError(error);
     }
   },
 
-  // Fills an unset username atomically. Returns the updated profile, or null
-  // when a concurrent write already set one — the existing value always wins.
-  async claimUsername(userId: string, username: string) {
+  // Fills an unset username atomically. Returns the re-read committed profile,
+  // the COMMITTED_WITHOUT_PROJECTION sentinel when that read is unusable, or
+  // null when a concurrent write already set one — null stays reserved for the
+  // lost claim; the existing value always wins.
+  async claimUsername(
+    userId: string,
+    username: string,
+  ): Promise<Profile | typeof COMMITTED_WITHOUT_PROJECTION | null> {
     try {
       const command = new UpdateCommand({
         TableName: TABLE_NAMES.PROFILES,
@@ -542,13 +567,12 @@ export const profiles = {
           ':empty': '',
           ':one': 1,
         },
-        ReturnValues: 'ALL_NEW',
+        ReturnValues: 'NONE',
       });
-      const response = await docClient.send(command);
-      return response.Attributes;
+      await docClient.send(command);
+      return await readCommittedProfile(userId);
     } catch (error) {
       if (isConditionalCheckFailedError(error)) return null;
-      if (isPostCommitDecodingError(error)) return PROFILE_PROJECTION_UNREADABLE;
       handleDynamoError(error);
     }
   },

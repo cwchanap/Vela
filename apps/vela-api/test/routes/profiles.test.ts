@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { LLM_PROVIDER_REGISTRY, PREFERENCES_READ_CONTRACT } from '@vela/common/contracts/llm';
 import type { Env } from '../../src/types';
 import { profiles } from '../../src/routes/profiles';
-import { PROFILE_PROJECTION_UNREADABLE } from '../../src/dynamodb';
+import { COMMITTED_WITHOUT_PROJECTION } from '../../src/dynamodb';
 import { PreferencesReadSchema } from '../../src/profile-preferences';
 
 const mockProfilesDb = {
@@ -728,16 +728,25 @@ describe('Profiles Route', () => {
     expect(mockProfilesDb.update).not.toHaveBeenCalled();
   });
 
-  test('PUT /update reports committed success when the ALL_NEW projection is missing', async () => {
-    const { result: res, logged } = await withConsoleCapture(async () => {
-      mockProfilesDb.update.mockResolvedValueOnce(undefined);
-      return putUpdate({ user_id: 'test-user', username: 'new-name' });
+  test('PUT /update reports committed success when the update resolves undefined', async () => {
+    // Spy on console.error only: the route factory's own console.log noise is
+    // not part of this contract. The captured calls must be exactly one fixed
+    // diagnostic — no raw payload, nothing else.
+    const errorCalls: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errorCalls.push(args.map(serializeLogArg).join(' '));
     });
+    let res: Response;
+    try {
+      mockProfilesDb.update.mockResolvedValueOnce(undefined);
+      res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    } finally {
+      spy.mockRestore();
+    }
     expect(res.status).toBe(200);
     // Exact body: a committed write is never reported as failed.
     expect(await res.json()).toEqual({ success: true });
-    // Exactly one fixed diagnostic, no raw payload.
-    expect(logged.split('Committed profile revision is invalid')).toHaveLength(2);
+    expect(errorCalls).toEqual(['Committed profile revision is invalid']);
   });
 
   test('PUT /update treats a projection without a revision attribute as unusable metadata', async () => {
@@ -749,16 +758,26 @@ describe('Profiles Route', () => {
     expect(await res.json()).toEqual({ success: true });
   });
 
-  test('PUT /update reports committed success on the unreadable-projection sentinel', async () => {
+  test('PUT /update reports committed success on the committed-without-projection sentinel', async () => {
     // Guard against a vacuous pass: the sentinel must be the real module symbol.
-    expect(typeof PROFILE_PROJECTION_UNREADABLE).toBe('symbol');
-    const { result: res, logged } = await withConsoleCapture(async () => {
-      mockProfilesDb.update.mockResolvedValueOnce(PROFILE_PROJECTION_UNREADABLE);
-      return putUpdate({ user_id: 'test-user', username: 'new-name' });
+    expect(typeof COMMITTED_WITHOUT_PROJECTION).toBe('symbol');
+    // console.error only, so the route factory's console.log noise is excluded:
+    // the sentinel must produce exactly one fixed diagnostic.
+    const errorCalls: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errorCalls.push(args.map(serializeLogArg).join(' '));
     });
+    let res: Response;
+    try {
+      mockProfilesDb.update.mockResolvedValueOnce(COMMITTED_WITHOUT_PROJECTION);
+      res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    } finally {
+      spy.mockRestore();
+    }
     expect(res.status).toBe(200);
+    // Exactly { success: true }: no profile key, no raw projection data.
     expect(await res.json()).toEqual({ success: true });
-    expect(logged).toContain('Committed profile revision is invalid');
+    expect(errorCalls).toEqual(['Committed profile revision is invalid']);
   });
 
   test('PUT /update keeps a valid revision on the omitted-preferences projection', async () => {

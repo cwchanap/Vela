@@ -15,8 +15,8 @@ import {
 import { PREFERENCES_READ_CONTRACT } from '@vela/common/contracts/llm';
 import type { Env } from '../types';
 import {
+  COMMITTED_WITHOUT_PROJECTION,
   isValidProfileRevision,
-  PROFILE_PROJECTION_UNREADABLE,
   profiles as profilesDB,
   type Profile,
 } from '../dynamodb';
@@ -195,14 +195,15 @@ const createProfilesRoute = (env: Env) => {
           ? await profilesDB.update(user_id, timestampedUpdates, expected_preferences_version)
           : await profilesDB.update(user_id, timestampedUpdates);
 
-        // Everything past the db call is post-commit. A decode-failure
-        // sentinel, a missing ALL_NEW projection, or invalid revision metadata
-        // all mean the write is durable but the projection is unusable:
-        // report success without a profile rather than a failed save or raw
-        // data. (A legitimately empty object falls through to the revision
-        // check, which rejects it.)
+        // Everything past the db call is post-commit. The db layer reports a
+        // committed write whose projection could not be rebuilt as the
+        // COMMITTED_WITHOUT_PROJECTION sentinel; a missing projection or
+        // invalid revision metadata is equally unusable. All mean the write is
+        // durable: report success without a profile rather than a failed save
+        // or raw data. (A legitimately empty object falls through to the
+        // revision check, which rejects it.)
         if (
-          updatedProfile === PROFILE_PROJECTION_UNREADABLE ||
+          updatedProfile === COMMITTED_WITHOUT_PROJECTION ||
           updatedProfile == null ||
           !isValidProfileRevision(updatedProfile.profile_revision)
         ) {
