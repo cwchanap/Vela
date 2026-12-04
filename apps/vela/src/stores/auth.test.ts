@@ -1691,6 +1691,103 @@ describe('useAuthStore', () => {
       expect(store.error).toBeNull();
     });
 
+    it('judges a held read by the completion-time lock when a marked read cleared it mid-flight', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { darkMode: true },
+          preferences_version: 'v5',
+          profile_revision: 5,
+        }),
+      );
+
+      // An omitted PUT acknowledgment (revision 6) sets the omitted lock;
+      // the save's own refresh fails, so the lock stands.
+      const { preferences: _omitted, ...omittedProjection } = mockProfile;
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...omittedProjection,
+          username: 'locked-name',
+          preferences_version: 'v6',
+          profile_revision: 6,
+        },
+        preferencesOmitted: true,
+      });
+      mockAuthService.getUserProfile.mockRejectedValueOnce(new Error('offline'));
+      expect(await store.updateProfile({ username: 'locked-name' })).toBe(true);
+      expect(store.error).toBe('Reload the page before saving preferences.');
+
+      // A GET is held in flight while the lock is pending, so its pre-await
+      // capture says the lock is set.
+      let resolveHeldGet!: (_v: unknown) => void;
+      mockAuthService.getUserProfile.mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolveHeldGet = res;
+          }),
+      );
+      const heldLoad = store.loadUserProfile('user-123');
+
+      // While it is held, a marked network GET at the SAME revision clears
+      // the lock and installs the authoritative snapshot.
+      const markedUnlock = {
+        ...mockProfile,
+        username: 'locked-name',
+        preferences: { darkMode: true, dailyGoal: 30 },
+        preferences_version: 'v6',
+        profile_revision: 6,
+        preferences_read_contract: 'complete-llm-v1',
+      };
+      mockAuthService.getUserProfile.mockResolvedValueOnce(markedUnlock);
+      await store.loadUserProfile('user-123');
+      expect(store.error).toBeNull();
+      expect(store.user?.preferences).toMatchObject({ darkMode: true, dailyGoal: 30 });
+      const cacheWritesBeforeResolve = mockQueryClient.setQueryData.mock.calls.length;
+      expect(cacheWritesBeforeResolve).toBe(1);
+
+      // R15: the held GET settles AFTER the lock was cleared with an
+      // equal-revision unmarked payload. Judged by the CURRENT lock state —
+      // no reload-required error, and the tracked marked snapshot is
+      // re-cached by identity (not the late GET payload copy).
+      resolveHeldGet({
+        ...mockProfile,
+        preferences: {},
+        preferences_version: 'v6',
+        profile_revision: 6,
+        preferences_read_contract: null,
+      });
+      await heldLoad;
+      expect(store.error).toBeNull();
+      expect(mockQueryClient.setQueryData.mock.calls.length).toBe(cacheWritesBeforeResolve + 1);
+      expect(mockQueryClient.setQueryData.mock.calls[1]?.[1]).toBe(markedUnlock);
+      expect(store.user?.preferences).toMatchObject({ darkMode: true, dailyGoal: 30 });
+
+      // The lock is gone: a preference write goes through and commits.
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...mockProfile,
+          username: 'locked-name',
+          preferences: { darkMode: true, dailyGoal: 60 },
+          preferences_version: 'v7',
+          profile_revision: 7,
+        },
+      });
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        username: 'locked-name',
+        preferences: { darkMode: true, dailyGoal: 60 },
+        preferences_version: 'v7',
+        profile_revision: 7,
+      });
+      expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(true);
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
+      expect(store.user?.profile_revision).toBe(7);
+    });
+
     it('replays from the tracked snapshot when an equal-revision conflict refetch confirms it', async () => {
       const { useAuthStore } = await import('./auth');
       const store = useAuthStore();
