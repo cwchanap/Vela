@@ -308,7 +308,12 @@ export const useAuthStore = defineStore('auth', () => {
         }
       : profile;
     lastAcknowledgedProfile = { profile: stored, generation, preferencesOmitted: stillLocked };
-    queryClient.setQueryData(authKeys.profile(userId), stored);
+    if (!stillLocked) {
+      // R15: a read that leaves the omitted lock pending carries only the
+      // display fallback — it must never enter the query cache. Reads that
+      // accept or release the lock install authoritative snapshots.
+      queryClient.setQueryData(authKeys.profile(userId), stored);
+    }
     setUser(userFromProfile(stored));
     if (stillLocked) {
       setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
@@ -605,28 +610,55 @@ export const useAuthStore = defineStore('auth', () => {
           if (response.status !== 409 || attempt !== 0 || resolvedPreferences === undefined) break;
 
           const fresh = await authService.getUserProfile(userId);
-          if (!fresh || sessionGeneration.value !== generation || user.value?.id !== userId) {
+          if (sessionGeneration.value !== generation || user.value?.id !== userId) {
+            return false;
+          }
+          if (!fresh) {
+            // R14: a failed conflict refetch while the session is still
+            // active must explain the dropped save instead of failing
+            // silently.
+            setError('Settings changed elsewhere. Please try saving again.');
             return false;
           }
           const installed = acceptNetworkRead(fresh, generation, userId);
           if (installed !== null) {
-            current = userFromProfile(installed);
-          } else {
-            // The refetch confirms no snapshot newer than the tracked one, so
-            // "ignore" means no snapshot replacement, not staleness. Replay
-            // from a complete unlocked tracked snapshot — it is at least as
-            // current as the server's consistent read — otherwise surface the
-            // conflict instead of silently dropping the save.
             const tracked = lastAcknowledgedProfile;
-            const trackedLocked =
+            const stillRecovering =
               tracked !== null &&
               tracked.generation === generation &&
               tracked.profile.id === userId &&
               tracked.preferencesOmitted === true;
-            const trackedComplete =
+            if (stillRecovering) {
+              // R14: the accepted read kept the omitted lock, so the stored
+              // preferences are a display fallback and must never seed a
+              // write — refuse the replay even for a non-LLM patch.
+              setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
+              return false;
+            }
+            current = userFromProfile(installed);
+          } else {
+            // The refetch confirms no snapshot newer than the tracked one, so
+            // "ignore" means no snapshot replacement, not staleness. An equal
+            // confirmation re-caches the tracked snapshot when unlocked
+            // (R13) — never while the lock is pending (R15). Replay from a
+            // complete unlocked tracked snapshot — it is at least as current
+            // as the server's consistent read — otherwise surface the
+            // conflict instead of silently dropping the save.
+            const tracked = lastAcknowledgedProfile;
+            const trackedApplies =
               tracked !== null &&
               tracked.generation === generation &&
-              tracked.profile.id === userId &&
+              tracked.profile.id === userId;
+            const trackedLocked = trackedApplies && tracked.preferencesOmitted === true;
+            if (
+              trackedApplies &&
+              !trackedLocked &&
+              fresh.profile_revision === tracked.profile.profile_revision
+            ) {
+              queryClient.setQueryData(authKeys.profile(userId), tracked.profile);
+            }
+            const trackedComplete =
+              trackedApplies &&
               !trackedLocked &&
               tracked.profile.preferences_read_contract === PREFERENCES_READ_CONTRACT;
             if (trackedComplete) {

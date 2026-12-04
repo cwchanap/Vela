@@ -463,6 +463,34 @@ describe('AuthService', () => {
       expect(result?.profile_revision).toBe(3);
     });
 
+    it('treats a null or non-object preferences value as absent when stripping the marker', async () => {
+      vi.mocked(fetchAuthSession).mockResolvedValue({
+        tokens: {
+          idToken: { toString: () => 'id-token' } as any,
+          accessToken: { toString: () => 'token' } as any,
+        },
+      } as any);
+      for (const malformedPreferences of [null, ['dailyGoal', 30], 'dailyGoal=30']) {
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: vi.fn().mockResolvedValue({
+            profile: {
+              user_id: 'user-123',
+              preferences: malformedPreferences,
+              preferences_read_contract: 'complete-llm-v1',
+              profile_revision: 4,
+            },
+          }),
+        });
+        const result = await authService.getUserProfile('user-123');
+        // An explicit JSON null (or array/scalar) is as value-less as an
+        // absent key: the marker must not survive normalization.
+        expect(result?.preferences_read_contract).toBeNull();
+        expect(result?.preferences).toEqual({});
+        expect(result?.profile_revision).toBe(4);
+      }
+    });
+
     it('propagates a failed profile fetch so the session can offer a retry', async () => {
       vi.mocked(fetchAuthSession).mockResolvedValue({
         tokens: {
@@ -634,6 +662,37 @@ describe('AuthService', () => {
 
       expect(result.success).toBe(true);
       expect(result.preferencesOmitted).not.toBe(true);
+    });
+
+    it('marks a successful PUT response whose preferences are null as incomplete', async () => {
+      vi.mocked(fetchAuthSession).mockResolvedValue({
+        tokens: {
+          idToken: { toString: () => 'id-token', payload: { sub: 'user-123' } } as any,
+          accessToken: { toString: () => 'token' } as any,
+        },
+      } as any);
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: vi.fn().mockResolvedValue({
+          success: true,
+          profile: {
+            user_id: 'user-123',
+            preferences: null,
+            preferences_read_contract: 'complete-llm-v1',
+            profile_revision: 2,
+            updated_at: '2024-01-03T00:00:00Z',
+          },
+        }),
+      });
+
+      const result = await authService.updateUserProfile('user-123', { username: 'newusername' });
+
+      // A null preferences value proves nothing about the stored subtree, so
+      // the save is reported as an incomplete projection, marker stripped.
+      expect(result.success).toBe(true);
+      expect(result.preferencesOmitted).toBe(true);
+      expect(result.profile?.preferences).toEqual({});
+      expect(result.profile?.preferences_read_contract).toBeNull();
     });
 
     it('should return a null profile when the PUT response omits one', async () => {
