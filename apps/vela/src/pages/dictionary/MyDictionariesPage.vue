@@ -279,6 +279,8 @@ import {
   useAddFlashcardMutation,
 } from '@/composables/queries/useVocabularyQueries';
 import { useLLMSettingsStore } from '@/stores/llmSettings';
+import { useConfiguredLlmProviders } from '@/composables/queries/useConfiguredLlmProviders';
+import { buildLlmModelOptions, isPairAvailable } from '@/utils/llmModelOptions';
 import { useAuthStore } from '@/stores/auth';
 import { generatePronunciation, playAudio } from '@/services/ttsService';
 
@@ -286,6 +288,11 @@ const $q = useQuasar();
 const queryClient = useQueryClient();
 const addFlashcardMutation = useAddFlashcardMutation();
 const llmSettings = useLLMSettingsStore();
+const {
+  ensureProviderConfigured,
+  isPending: credentialsPending,
+  isError: credentialsError,
+} = useConfiguredLlmProviders();
 const authStore = useAuthStore();
 const { selection } = storeToRefs(llmSettings);
 const { user } = storeToRefs(authStore);
@@ -624,6 +631,59 @@ async function handleAskAI(entry: MyDictionaryEntry) {
   analysisAbort?.abort();
   const controller = new AbortController();
   analysisAbort = controller;
+  const initiatingUserId = user.value?.id ?? authStore.session?.user?.id ?? null;
+  const initiatingGeneration = authStore.sessionGeneration;
+  const isInitiatingSession = () =>
+    authStore.sessionGeneration === initiatingGeneration &&
+    (user.value?.id ?? authStore.session?.user?.id ?? null) === initiatingUserId;
+
+  if (!initiatingUserId) {
+    $q.notify({
+      type: 'warning',
+      message: 'Please sign in to use AI analysis',
+      position: 'top',
+    });
+    return;
+  }
+
+  if (credentialsPending.value) {
+    $q.notify({
+      type: 'info',
+      message: 'Checking saved API keys. Try again in a moment.',
+      position: 'top',
+    });
+    return;
+  }
+  // Snapshot the selection before the credential refresh await below so the
+  // availability check and the streamed request use the same pair.
+  const activeSelection = selection.value;
+  const pair = { provider: activeSelection.provider, model: activeSelection.model };
+  // A missing provider on an otherwise successful snapshot gets one fresh
+  // read before declining — the key may postdate the cached status.
+  const providerCheck = await ensureProviderConfigured(pair.provider);
+  // A newer ask or a closed dialog aborts this controller while the refresh
+  // awaits; the session check alone cannot see that supersession.
+  if (controller.signal.aborted || !isInitiatingSession()) return;
+  if (providerCheck !== 'configured') {
+    $q.notify({
+      type: 'warning',
+      message:
+        providerCheck === 'unknown' || credentialsError.value
+          ? 'API key status could not be checked. Retry the check in Settings or Chat before analyzing.'
+          : 'No API key saved for this provider. Add one in Settings.',
+      position: 'top',
+    });
+    return;
+  }
+  if (!isPairAvailable(buildLlmModelOptions([pair.provider]), pair)) {
+    $q.notify({
+      type: 'warning',
+      message:
+        'The selected model is retired or unsupported. Pick another model in Settings or Chat.',
+      position: 'top',
+    });
+    return;
+  }
 
   analyzingSentence.value = entry;
   analysisResult.value = null;
@@ -637,16 +697,16 @@ async function handleAskAI(entry: MyDictionaryEntry) {
     await llmClient.analyzeSentenceStream(
       {
         sentence: entry.sentence,
-        provider: selection.value.provider,
-        model: selection.value.model,
-        apiKey: selection.value.apiKey,
-        ...(selection.value.thinking ? { thinking: selection.value.thinking } : {}),
+        provider: activeSelection.provider,
+        model: activeSelection.model,
+        ...(activeSelection.thinking ? { thinking: activeSelection.thinking } : {}),
         signal: controller.signal,
       },
       (frame) => {
         // Frames already buffered when a newer ask aborted this stream must
-        // not bleed into the new request's output.
-        if (controller.signal.aborted) return;
+        // not bleed into the new request's output. Frames from a prior account
+        // are likewise discarded even if the abort watcher has not run yet.
+        if (controller.signal.aborted || !isInitiatingSession()) return;
         if (frame.type === 'metadata') {
           analysisResult.value = {
             sentence: frame.sentence,
@@ -658,8 +718,9 @@ async function handleAskAI(entry: MyDictionaryEntry) {
           streamingText.value += frame.text;
         }
       },
+      initiatingUserId,
     );
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || !isInitiatingSession()) return;
     // The metadata frame assigned the ref inside the callback; the cast undoes
     // control-flow narrowing that cannot see the closure assignment.
     const result = analysisResult.value as SentenceAnalysis | null;
@@ -668,7 +729,7 @@ async function handleAskAI(entry: MyDictionaryEntry) {
       analysisResult.value = result;
     }
   } catch (err) {
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || !isInitiatingSession()) return;
     analysisError.value = describeLlmError(err, 'Failed to analyze sentence');
     $q.notify({
       type: 'negative',
@@ -689,6 +750,20 @@ async function handleAskAI(entry: MyDictionaryEntry) {
 watch(aiDialog, (open) => {
   if (!open) analysisAbort?.abort();
 });
+// Identity changes invalidate any in-flight analysis immediately; the stream
+// must not continue spending the replacement account's credential unseen.
+watch(
+  () => authStore.sessionGeneration,
+  () => {
+    analysisAbort?.abort();
+    aiDialog.value = false;
+    analyzing.value = false;
+    analyzingSentence.value = null;
+    analysisResult.value = null;
+    analysisError.value = '';
+    streamingText.value = '';
+  },
+);
 onUnmounted(() => analysisAbort?.abort());
 
 async function handlePronounce(entry: MyDictionaryEntry) {

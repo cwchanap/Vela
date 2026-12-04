@@ -89,13 +89,30 @@ describe('MobileTtsService', () => {
     vi.useRealTimers();
   });
 
+  it('replays server and memory cached audio without reading failed credential status', async () => {
+    api.getJson.mockImplementation(async (path) => {
+      if (path === 'tts/settings') throw new Error('corrupt generation');
+      expect(path).toBe('tts/settings/selection');
+      return CONFIGURED_SETTINGS;
+    });
+    api.postJson.mockResolvedValue(generated(HTTPS_AUDIO, true));
+    const service = createMobileTtsService(api);
+    await expect(service.preparePronunciation(INPUT)).resolves.toMatchObject({
+      source: 'server-cache',
+    });
+    await expect(service.preparePronunciation(INPUT)).resolves.toMatchObject({
+      source: 'memory-cache',
+    });
+    expect(api.postJson).toHaveBeenCalledTimes(1);
+  });
+
   it('uses the default settings timeout and exactly 45 seconds for generation', async () => {
     const service = createMobileTtsService(api);
 
     await service.preparePronunciation(INPUT);
 
     expect(MOBILE_TTS_GENERATE_TIMEOUT_MS).toBe(45_000);
-    expect(api.getJson).toHaveBeenCalledWith('tts/settings');
+    expect(api.getJson).toHaveBeenCalledWith('tts/settings/selection');
     expect(api.postJson).toHaveBeenCalledWith(
       'tts/generate',
       { vocabularyId: '水:ミズ', text: '水' },
@@ -133,20 +150,51 @@ describe('MobileTtsService', () => {
     expect(api.getJson).not.toHaveBeenCalled();
   });
 
-  it('short-circuits generation when settings are not configured', async () => {
+  it('replays server and memory cache after key removal and reports a cold miss', async () => {
     api.getJson.mockResolvedValue({ ...CONFIGURED_SETTINGS, hasApiKey: false });
+    api.postJson.mockResolvedValueOnce(generated(HTTPS_AUDIO, true));
     const service = createMobileTtsService(api);
 
-    await expect(service.preparePronunciation(INPUT)).rejects.toMatchObject({
+    await expect(service.preparePronunciation(INPUT)).resolves.toMatchObject({
+      source: 'server-cache',
+    });
+    await expect(service.preparePronunciation(INPUT)).resolves.toMatchObject({
+      source: 'memory-cache',
+    });
+    expect(api.postJson).toHaveBeenCalledTimes(1);
+
+    api.postJson.mockRejectedValueOnce(
+      new MobileApiError('client', {
+        status: 400,
+        serverBody: { error: 'TTS API key not configured.', code: 'tts_not_configured' },
+      }),
+    );
+    const coldService = createMobileTtsService(api);
+    await expect(coldService.preparePronunciation(INPUT)).rejects.toMatchObject({
       code: 'not_configured',
     });
-    expect(api.postJson).not.toHaveBeenCalled();
+    expect(api.postJson).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps audio cache identity unchanged when additive revocation metadata changes', async () => {
+    api.getJson
+      .mockResolvedValueOnce({ ...CONFIGURED_SETTINGS, revocationGeneration: null })
+      .mockResolvedValueOnce({ ...CONFIGURED_SETTINGS, revocationGeneration: 4 });
+    const service = createMobileTtsService(api);
+    await expect(service.preparePronunciation(INPUT)).resolves.toMatchObject({
+      source: 'generated',
+    });
+    await expect(service.preparePronunciation(INPUT)).resolves.toMatchObject({
+      source: 'memory-cache',
+    });
+    expect(api.postJson).toHaveBeenCalledTimes(1);
   });
 
   it.each<[TtsApiErrorCode, MobileTtsErrorCode]>([
     ['tts_not_configured', 'not_configured'],
     ['tts_invalid_provider_configuration', 'generation_failed'],
     ['tts_settings_conflict', 'generation_failed'],
+    ['tts_credential_service_unavailable', 'service_unavailable'],
     ['tts_audio_service_unavailable', 'service_unavailable'],
     ['tts_generation_timeout', 'generation_timeout'],
     ['tts_generation_failed', 'generation_failed'],

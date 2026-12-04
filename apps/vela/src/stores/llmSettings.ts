@@ -15,7 +15,6 @@ import type { LlmPreferences } from '../types/shared';
 export interface LlmSelection {
   provider: LlmProvider;
   model: string;
-  apiKey?: string | undefined;
   thinking?: LlmEffort | undefined;
 }
 
@@ -24,7 +23,6 @@ export type LlmThinkingPatch = Record<string, LlmEffort | null>;
 const DEFAULT_PROVIDER: LlmProvider = 'google';
 
 const emptyLlm = (): LlmPreferences => ({
-  keys: {},
   thinking: {},
   defaultModel: {
     provider: DEFAULT_PROVIDER,
@@ -46,8 +44,6 @@ const isLlmPreferences = (value: unknown): value is LlmPreferences => {
   const candidate = value as Partial<LlmPreferences>;
   const dm = candidate.defaultModel;
   return (
-    !!candidate.keys &&
-    typeof candidate.keys === 'object' &&
     !!candidate.thinking &&
     typeof candidate.thinking === 'object' &&
     !!dm &&
@@ -58,7 +54,6 @@ const isLlmPreferences = (value: unknown): value is LlmPreferences => {
 };
 
 const cloneLlm = (value: LlmPreferences): LlmPreferences => ({
-  keys: { ...value.keys },
   thinking: { ...value.thinking },
   defaultModel: { ...value.defaultModel },
 });
@@ -75,7 +70,6 @@ export const useLLMSettingsStore = defineStore('llmSettings', () => {
     return {
       provider,
       model,
-      apiKey: llm.value.keys[provider],
       thinking:
         LLM_PROVIDER_REGISTRY[provider].models?.some((entry) => entry.id === model) &&
         Object.hasOwn(llm.value.thinking, model)
@@ -100,23 +94,16 @@ export const useLLMSettingsStore = defineStore('llmSettings', () => {
   // gain authorization from a later unrelated save's refreshed version.
   const canReplaceLlm = () => auth.user?.preferences_read_contract === PREFERENCES_READ_CONTRACT;
 
-  const saveProvider = async (
+  const saveThinking = async (
     provider: LlmProvider,
-    key: string | null | undefined,
     thinkingPatch: LlmThinkingPatch = {},
   ): Promise<boolean> => {
     if (!auth.user || !canReplaceLlm()) return false;
-    const trimmed = (key ?? '').trim();
     const allowedModelIds = new Set(
       LLM_PROVIDER_REGISTRY[provider].models?.map((model) => model.id) ?? [],
     );
     return await auth.updatePreferences((current) => {
       const next = isLlmPreferences(current.llm) ? cloneLlm(current.llm) : emptyLlm();
-      if (trimmed) {
-        next.keys[provider] = trimmed;
-      } else {
-        delete next.keys[provider];
-      }
       for (const [modelId, effort] of Object.entries(thinkingPatch)) {
         if (!allowedModelIds.has(modelId)) continue;
         if (effort) {
@@ -152,7 +139,7 @@ export const useLLMSettingsStore = defineStore('llmSettings', () => {
     llm,
     selection,
     selectionFor,
-    saveProvider,
+    saveThinking,
     saveDefault,
   };
 });

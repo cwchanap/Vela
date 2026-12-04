@@ -40,6 +40,51 @@ function createTestApp(env: Env = {}) {
   return app;
 }
 
+const serializeLogArg = (arg: unknown): string => {
+  if (typeof arg === 'string') return arg;
+  if (arg instanceof Error) return `${arg.name}: ${arg.message}`;
+  try {
+    return (
+      JSON.stringify(arg, (_key, value) =>
+        value instanceof Error
+          ? { name: value.name, message: value.message, stack: value.stack }
+          : value,
+      ) ?? String(arg)
+    );
+  } catch {
+    return String(arg);
+  }
+};
+
+test('profile log serializer exposes nested Error messages to secret assertions', () => {
+  expect(serializeLogArg({ error: new Error('sk-nested-log-sentinel') })).toContain(
+    'sk-nested-log-sentinel',
+  );
+});
+
+// Install spies before the request runs and restore them afterwards, so the
+// captured output proves what validation emitted during the request itself.
+async function withConsoleCapture<T>(
+  run: () => T | Promise<T>,
+): Promise<{ result: T; logged: string }> {
+  const spies = [
+    vi.spyOn(console, 'error').mockImplementation(() => {}),
+    vi.spyOn(console, 'warn').mockImplementation(() => {}),
+    vi.spyOn(console, 'log').mockImplementation(() => {}),
+    vi.spyOn(console, 'debug').mockImplementation(() => {}),
+  ];
+  try {
+    const result = await run();
+    const logged = spies
+      .flatMap((spy) => spy.mock.calls)
+      .map((args) => args.map(serializeLogArg).join(' '))
+      .join(' ');
+    return { result, logged };
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+}
+
 describe('Profiles Route', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -411,7 +456,7 @@ describe('Profiles Route', () => {
     });
     expect(res.status).toBe(500);
     const body = (await res.json()) as { error: string };
-    expect(body.error).toBe('DDB update failed');
+    expect(body.error).toBe('Failed to update profile');
   });
 
   test('POST /create returns 500 on DynamoDB create error', async () => {
@@ -425,664 +470,334 @@ describe('Profiles Route', () => {
     });
     expect(res.status).toBe(500);
     const body = (await res.json()) as { error: string };
-    expect(body.error).toBe('DDB create failed');
+    expect(body.error).toBe('Failed to create profile');
   });
 
-  test('PUT→GET round-trips llm settings, darkMode, and learning preferences', async () => {
-    const llm = {
-      keys: {
-        google: 'google-key',
-        openai: 'openai-key',
-        anthropic: 'anthropic-key',
-        openrouter: 'openrouter-key',
-      },
-      thinking: { 'gemini-3.8-flash': 'high', 'claude-opus-5-5': 'xhigh' },
-      defaultModel: { provider: 'anthropic', model: 'claude-sonnet-5-5' },
-    };
-    mockProfilesDb.update.mockResolvedValueOnce({
-      user_id: 'test-user',
-      updated_at: new Date().toISOString(),
-    });
-    const app = createTestApp();
-    const putRes = await app.request('/update', {
+  const putUpdate = (body: object) =>
+    createTestApp().request('/update', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: 'test-user',
-        expected_preferences_version: null,
-        llm_write_contract: PREFERENCES_READ_CONTRACT,
-        preferences: { dailyGoal: 45, darkMode: true, llm },
-      }),
+      body: JSON.stringify(body),
     });
-    expect(putRes.status).toBe(200);
-    const persistedPreferences = mockProfilesDb.update.mock.calls[0][1].preferences;
-    expect(persistedPreferences).toEqual(
-      expect.objectContaining({ dailyGoal: 45, darkMode: true, llm }),
-    );
 
-    mockProfilesDb.get.mockResolvedValueOnce({
+  const validLlm = {
+    thinking: { 'gemini-3.8-flash': 'high' as const },
+    defaultModel: { provider: 'google' as const, model: 'gemini-3.8-flash' },
+  };
+
+  test('PUT→GET round-trips secret-free llm settings, darkMode, and learning preferences', async () => {
+    // Stateful fake mirroring dynamodb.update: top-level SET semantics, a new
+    // preferences_version for versioned writes, and ALL_NEW returned. GET reads
+    // exactly what PUT persisted, so the round trip fails if persistence — not
+    // just the response projection — drops or adds anything.
+    const stored: Record<string, unknown> = {
       user_id: 'test-user',
-      email: 'user@example.com',
-      username: 'u1',
-      avatar_url: null,
-      native_language: 'en',
-      current_level: 1,
-      total_experience: 0,
-      learning_streak: 0,
-      preferences: persistedPreferences,
+      preferences: {},
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
+    };
+    mockProfilesDb.get.mockImplementation(async () => structuredClone(stored));
+    mockProfilesDb.update.mockImplementation(
+      async (
+        _userId: string,
+        updates: Record<string, unknown>,
+        expectedVersion?: string | null,
+      ) => {
+        let applied = updates;
+        if (expectedVersion !== undefined) {
+          if (expectedVersion === null && 'preferences_version' in stored) {
+            throw Object.assign(new Error('conflict'), { name: 'ConditionalCheckFailedException' });
+          }
+          if (expectedVersion !== null && stored.preferences_version !== expectedVersion) {
+            throw Object.assign(new Error('conflict'), { name: 'ConditionalCheckFailedException' });
+          }
+          applied = { ...updates, preferences_version: 'committed-version-1' };
+        }
+        Object.assign(stored, applied);
+        return structuredClone(stored);
+      },
+    );
+
+    // todayStudyTime 12 is a non-default value that can only reach the GET
+    // response by flowing through the persistence fake.
+    const put = await putUpdate({
+      user_id: 'test-user',
+      expected_preferences_version: null,
+      llm_write_contract: PREFERENCES_READ_CONTRACT,
+      preferences: { dailyGoal: 30, darkMode: true, todayStudyTime: 12, llm: validLlm },
     });
-    const getRes = await app.request('/?user_id=test-user');
-    expect(getRes.status).toBe(200);
-    const json = await getRes.json();
-    expect(json.profile.preferences.llm).toEqual(llm);
-    expect(json.profile.preferences.darkMode).toBe(true);
-    expect(json.profile.preferences.dailyGoal).toBe(45);
-    expect(mockProfilesDb.update).toHaveBeenCalledTimes(1);
+    expect(put.status).toBe(200);
+    const putJson = await put.json();
+    expect(putJson.profile.preferences.llm).toEqual(validLlm);
+    expect(putJson.profile.preferences_read_contract).toBe(PREFERENCES_READ_CONTRACT);
+    expect(JSON.stringify(putJson)).not.toContain('apiKey');
+
+    // The write marker is response metadata: persistence must not carry it.
+    expect(stored).not.toHaveProperty('preferences_read_contract');
+    expect(stored).not.toHaveProperty('llm_write_contract');
+    expect(stored.preferences_version).toBe('committed-version-1');
+
+    const get = await createTestApp().request('/?user_id=test-user');
+    expect(get.status).toBe(200);
+    const getJson = await get.json();
+    expect(getJson.profile.preferences).toEqual({
+      dailyGoal: 30,
+      dailyLessonGoal: 5,
+      lessonDurationMinutes: 6,
+      todayStudyTime: 12,
+      darkMode: true,
+      llm: validLlm,
+    });
+    expect(getJson.profile.preferences_read_contract).toBe(PREFERENCES_READ_CONTRACT);
+    expect(JSON.stringify(getJson)).not.toContain('apiKey');
   });
 
-  test('PUT /update persists a partial provider key map', async () => {
-    const llm = {
-      keys: { openai: 'only-openai-key' },
-      thinking: {},
-      defaultModel: { provider: 'openai', model: 'gpt-6.1-sol' },
-    };
-    mockProfilesDb.update.mockResolvedValueOnce({
-      user_id: 'test-user',
-      updated_at: new Date().toISOString(),
-    });
-    const app = createTestApp();
-    const res = await app.request('/update', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+  test.each([
+    ['nested keys', { llm: { ...validLlm, keys: { google: 'sk-nested-sentinel' } } }],
+    ['retired top-level llm_keys', { llm_keys: { google: 'sk-top-sentinel' } }],
+  ])(
+    'rejects a retired secret-bearing %s payload before stripping or persistence',
+    async (_name, extra) => {
+      const sentinel = JSON.stringify(extra);
+      const { result: res, logged } = await withConsoleCapture(() =>
+        putUpdate({
+          user_id: 'test-user',
+          expected_preferences_version: null,
+          preferences: { dailyGoal: 30, ...extra },
+        }),
+      );
+      const body = await res.json();
+
+      expect(res.status).toBe(400);
+      expect(body).toEqual({ error: 'Invalid profile update' });
+      expect(JSON.stringify(body)).not.toContain('sk-');
+      expect(JSON.stringify(body)).not.toContain(sentinel);
+      expect(logged).not.toContain('sk-');
+      expect(logged).not.toContain('ZodError');
+      expect(mockProfilesDb.update).not.toHaveBeenCalled();
+    },
+  );
+
+  test('rejects an unknown strict llm property without echoing its sentinel name', async () => {
+    const sentinelProperty = 'sk_unknown_property_sentinel';
+    const { result: res, logged } = await withConsoleCapture(() =>
+      putUpdate({
         user_id: 'test-user',
         expected_preferences_version: null,
-        llm_write_contract: PREFERENCES_READ_CONTRACT,
-        preferences: { llm },
+        preferences: { llm: { ...validLlm, [sentinelProperty]: 'x' } },
       }),
-    });
-    expect(res.status).toBe(200);
-    expect(mockProfilesDb.update).toHaveBeenCalledWith(
-      'test-user',
-      expect.objectContaining({
-        preferences: expect.objectContaining({ llm }),
-      }),
-      null,
     );
-  });
+    const body = await res.json();
 
-  test('PUT /update rejects malformed llm preferences with 400', async () => {
-    const app = createTestApp();
-    const invalidPreferences = [
-      {
-        llm: {
-          keys: { google: 'k' },
-          thinking: { 'model-x': 'ultra' },
-          defaultModel: { provider: 'google', model: 'x' },
-        },
-      },
-      {
-        llm: {
-          keys: { 'not-a-provider': 'k' },
-          thinking: {},
-          defaultModel: { provider: 'google', model: 'x' },
-        },
-      },
-      { llm: { keys: {}, thinking: {} } },
-      {
-        llm: {
-          keys: {},
-          thinking: {},
-          defaultModel: { provider: 'bogus', model: 'x' },
-        },
-      },
-      { llm: 'not-an-object' },
-      { darkMode: 'yes' },
-    ];
-    for (const preferences of invalidPreferences) {
-      const res = await app.request('/update', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_id: 'test-user', preferences }),
-      });
-      expect(res.status).toBe(400);
-    }
+    expect(res.status).toBe(400);
+    expect(body).toEqual({ error: 'Invalid profile update' });
+    expect(JSON.stringify(body)).not.toContain(sentinelProperty);
+    expect(logged).not.toContain(sentinelProperty);
+    expect(logged).not.toContain('ZodError');
     expect(mockProfilesDb.update).not.toHaveBeenCalled();
   });
 
   test('GET / drops a corrupted non-object llm subtree without failing', async () => {
-    const app = createTestApp();
     mockProfilesDb.get.mockResolvedValueOnce({
       user_id: 'test-user',
-      email: null,
-      username: null,
-      preferences: { dailyLessonGoal: 7, darkMode: true, llm: 'corrupted-llm' },
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      preferences: { llm: 'corrupt' },
     });
-    const res = await app.request('/?user_id=test-user');
+    const res = await createTestApp().request('/?user_id=test-user');
     expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.profile.preferences.llm).toBeUndefined();
-    expect(json.profile.preferences.dailyLessonGoal).toBe(7);
-    expect(json.profile.preferences.darkMode).toBe(true);
-    expect(mockProfilesDb.update).not.toHaveBeenCalled();
+    const body = await res.json();
+    expect(body.profile.preferences.llm).toBeUndefined();
+    expect(body.profile.preferences_read_contract).toBe(PREFERENCES_READ_CONTRACT);
   });
 
-  test('GET / preserves valid keys and settings when stored llm contains invalid entries', async () => {
-    const app = createTestApp();
-    mockProfilesDb.get.mockResolvedValueOnce({
-      user_id: 'test-user',
-      email: null,
-      username: null,
-      preferences: {
-        dailyLessonGoal: 7,
-        darkMode: true,
-        llm: {
-          keys: { google: 'k', 'not-a-provider': 'bad' },
-          thinking: { 'gemini-3.8-flash': 'high', 'bad-model': 'not-an-effort' },
-          defaultModel: { provider: 'anthropic', model: '' },
-        },
-      },
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    });
-    const res = await app.request('/?user_id=test-user');
-    expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.profile.preferences.llm).toBeDefined();
-    expect(json.profile.preferences.llm.keys).toEqual({ google: 'k' });
-    expect(json.profile.preferences.llm.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
-    expect(json.profile.preferences.llm.defaultModel).toEqual({
-      provider: 'anthropic',
-      model: LLM_PROVIDER_REGISTRY.anthropic.defaultModel,
-    });
-    expect(mockProfilesDb.update).not.toHaveBeenCalled();
-  });
-
-  test('bounds writes and sanitizes stored entries without losing valid keys', async () => {
-    const app = createTestApp();
-    const valid = {
-      keys: { openai: 'valid' },
-      thinking: { 'future-model': 'high' },
-      defaultModel: { provider: 'openai', model: 'future-model' },
-    };
-    for (const llm of [
-      { ...valid, keys: { openai: '' } },
-      { ...valid, keys: { openai: 'x'.repeat(4097) } },
-      { ...valid, thinking: { ['x'.repeat(513)]: 'high' } },
-      { ...valid, defaultModel: { provider: 'openai', model: '' } },
-    ]) {
-      const response = await app.request('/update', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          user_id: 'test-user',
-          expected_preferences_version: null,
-          llm_write_contract: PREFERENCES_READ_CONTRACT,
-          preferences: { llm },
-        }),
-      });
-      expect(response.status).toBe(400);
-    }
+  test('GET / never returns legacy stored keys but keeps valid non-secret llm settings', async () => {
+    const secret = 'sk-stored-profile-sentinel';
     mockProfilesDb.get.mockResolvedValueOnce({
       user_id: 'test-user',
       preferences: {
         llm: {
-          ...valid,
-          keys: { ...valid.keys, google: 'x'.repeat(4097) },
-          thinking: { ...valid.thinking, ['x'.repeat(513)]: 'high' },
+          keys: { google: secret },
+          thinking: { 'gemini-3.8-flash': 'high' as const },
+          defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
         },
       },
     });
-    const read = await app.request('/?user_id=test-user');
-    const cleaned = (await read.json()).profile.preferences.llm;
-    expect(cleaned).toEqual(valid);
-    mockProfilesDb.update.mockResolvedValueOnce({ user_id: 'test-user' });
-    const write = await app.request('/update', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: 'test-user',
-        expected_preferences_version: null,
-        llm_write_contract: PREFERENCES_READ_CONTRACT,
-        preferences: { llm: cleaned },
-      }),
-    });
-    expect(write.status).toBe(200);
+    const res = await createTestApp().request('/?user_id=test-user');
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(body.profile.preferences.llm).toEqual(validLlm);
+    expect(body.profile.preferences_read_contract).toBe(PREFERENCES_READ_CONTRACT);
+    expect(JSON.stringify(body)).not.toContain(secret);
+    expect(mockProfilesDb.update).not.toHaveBeenCalled();
   });
 
-  test('GET / sanitizes an unknown stored provider and an unrelated save keeps raw llm', async () => {
-    const llm = {
-      keys: { google: 'google-key', openai: 'keep-me' },
-      thinking: { 'gemini-3.8-flash': 'high' },
-      defaultModel: { provider: 'unknown', model: 'retired-model' },
+  test('an unrelated save preserves only the sanitized non-secret stored llm projection', async () => {
+    const secret = 'sk-preserve-sentinel';
+    const storedLlm = {
+      keys: { google: secret },
+      thinking: { 'gemini-3.8-flash': 'high' as const },
+      defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
     };
-    mockProfilesDb.get.mockImplementation(() =>
-      Promise.resolve(structuredClone({ user_id: 'test-user', preferences: { llm } })),
-    );
-    mockProfilesDb.update.mockResolvedValueOnce({ user_id: 'test-user' });
-    const app = createTestApp();
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      const read = await app.request('/?user_id=test-user');
-      expect((await read.json()).profile.preferences.llm).toEqual({
-        ...llm,
-        defaultModel: { provider: 'google', model: LLM_PROVIDER_REGISTRY.google.defaultModel },
-      });
-      expect(mockProfilesDb.update).not.toHaveBeenCalled();
-      const warned = warn.mock.calls.flat().join(' ');
-      expect(warned).toContain('defaultModel');
-      expect(warned).not.toContain('retired-model');
-      expect(warned).not.toContain('google-key');
-    } finally {
-      warn.mockRestore();
-    }
-    const write = await app.request('/update', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: 'test-user',
-        expected_preferences_version: null,
-        preferences: { darkMode: true },
-      }),
+    mockProfilesDb.get.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { llm: storedLlm },
     });
-    expect(write.status).toBe(200);
-    expect(mockProfilesDb.update.mock.calls[0][1].preferences.llm).toEqual(llm);
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { darkMode: true, llm: validLlm },
+    });
+
+    const res = await putUpdate({
+      user_id: 'test-user',
+      expected_preferences_version: null,
+      preferences: { darkMode: true },
+    });
+
+    expect(res.status).toBe(200);
+    const written = mockProfilesDb.update.mock.calls[0][1].preferences;
+    expect(written.llm).toEqual(validLlm);
+    expect(JSON.stringify(written)).not.toContain(secret);
+    expect(JSON.stringify(written)).not.toContain('keys');
   });
 
   test('GET / substitutes the Google default pair when stored defaultModel is missing', async () => {
     mockProfilesDb.get.mockResolvedValueOnce({
       user_id: 'test-user',
-      preferences: {
-        llm: {
-          keys: { openai: 'openai-key' },
-          thinking: { 'gpt-6.1-sol': 'low' },
-        },
-      },
+      preferences: { llm: { thinking: {} } },
     });
     const res = await createTestApp().request('/?user_id=test-user');
     expect(res.status).toBe(200);
-    const llm = (await res.json()).profile.preferences.llm;
-    expect(llm.keys).toEqual({ openai: 'openai-key' });
-    expect(llm.thinking).toEqual({ 'gpt-6.1-sol': 'low' });
-    expect(llm.defaultModel).toEqual({
+    const body = await res.json();
+    expect(body.profile.preferences.llm.defaultModel).toEqual({
       provider: 'google',
       model: LLM_PROVIDER_REGISTRY.google.defaultModel,
     });
-    expect(mockProfilesDb.update).not.toHaveBeenCalled();
   });
 
   test('explicit llm PUT stores the replacement exactly as sent', async () => {
-    const stored = {
-      keys: { google: 'google-key', openai: 'openai-key' },
-      thinking: { 'gemini-3.8-flash': 'high', 'gpt-6.1-sol': 'low' },
-      defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-    };
     mockProfilesDb.get.mockResolvedValueOnce({
       user_id: 'test-user',
-      preferences: { llm: stored },
+      preferences: { llm: validLlm },
     });
-    mockProfilesDb.update.mockResolvedValueOnce({ user_id: 'test-user' });
     const replacement = {
-      keys: { openai: 'openai-key' },
       thinking: { 'gpt-6.1-sol': 'low' },
-      defaultModel: stored.defaultModel,
+      defaultModel: { provider: 'openai', model: 'gpt-6.1-sol' },
     };
-    const response = await createTestApp().request('/update', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: 'test-user',
-        expected_preferences_version: null,
-        llm_write_contract: PREFERENCES_READ_CONTRACT,
-        preferences: { llm: replacement },
-      }),
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { llm: replacement },
     });
-    expect(response.status).toBe(200);
+    const res = await putUpdate({
+      user_id: 'test-user',
+      expected_preferences_version: null,
+      llm_write_contract: PREFERENCES_READ_CONTRACT,
+      preferences: { llm: replacement },
+    });
+    expect(res.status).toBe(200);
     expect(mockProfilesDb.update.mock.calls[0][1].preferences.llm).toEqual(replacement);
   });
 
-  test('GET then explicit llm PUT deletes cleared entries without resurrecting stored values', async () => {
-    const stored = {
-      keys: { google: 'google-key', openai: 'openai-key' },
-      thinking: { 'gemini-3.8-flash': 'high', 'gpt-6.1-sol': 'low' },
-      defaultModel: { provider: 'retired-provider', model: 'retired-model' },
-    };
-    mockProfilesDb.get.mockImplementation(() =>
-      Promise.resolve(structuredClone({ user_id: 'test-user', preferences: { llm: stored } })),
-    );
-    mockProfilesDb.update.mockResolvedValueOnce({ user_id: 'test-user' });
-    const app = createTestApp();
-    const readLlm = (await (await app.request('/?user_id=test-user')).json()).profile.preferences
-      .llm;
-    const replacement = {
-      keys: { openai: readLlm.keys.openai },
-      thinking: { 'gpt-6.1-sol': readLlm.thinking['gpt-6.1-sol'] },
-      defaultModel: readLlm.defaultModel,
-    };
-    const write = await app.request('/update', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: 'test-user',
-        expected_preferences_version: null,
-        llm_write_contract: PREFERENCES_READ_CONTRACT,
-        preferences: { llm: replacement },
-      }),
-    });
-    expect(write.status).toBe(200);
-    const persisted = mockProfilesDb.update.mock.calls[0][1].preferences.llm;
-    expect(persisted).toEqual(replacement);
-    expect(persisted.keys).toEqual({ openai: 'openai-key' });
-    expect(persisted.thinking).toEqual({ 'gpt-6.1-sol': 'low' });
-    expect(persisted.defaultModel).toEqual({
-      provider: 'google',
-      model: LLM_PROVIDER_REGISTRY.google.defaultModel,
-    });
-  });
-
   test('GET / advertises the read contract without persisting it', async () => {
-    const stored = { dailyGoal: 45, llm: { keys: { google: 'saved' }, thinking: {} } };
     mockProfilesDb.get.mockResolvedValueOnce({
       user_id: 'test-user',
-      preferences: structuredClone(stored),
+      preferences: { llm: validLlm },
     });
     const res = await createTestApp().request('/?user_id=test-user');
-    expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.profile.preferences_read_contract).toBe(PREFERENCES_READ_CONTRACT);
-    expect(json.profile.preferences).not.toHaveProperty('preferences_read_contract');
-    expect(json.profile.preferences.llm.keys).toEqual({ google: 'saved' });
+    const body = await res.json();
+    expect(body.profile.preferences_read_contract).toBe(PREFERENCES_READ_CONTRACT);
     expect(mockProfilesDb.update).not.toHaveBeenCalled();
   });
 
-  test('PUT /update advertises the read contract on the sanitized response only', async () => {
-    mockProfilesDb.get.mockResolvedValueOnce({ user_id: 'test-user', preferences: {} });
+  test('successful commit with failed sanitizer omits preferences and the complete marker', async () => {
     mockProfilesDb.update.mockResolvedValueOnce({
       user_id: 'test-user',
-      preferences: { dailyGoal: 30, llm: { keys: { openai: 'k' }, thinking: {} } },
-      // A stored response marker must be replaced, never echoed on trust.
-      preferences_read_contract: 'stale-stored-marker',
-    });
-    const res = await createTestApp().request('/update', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: 'test-user',
-        expected_preferences_version: null,
-        llm_write_contract: PREFERENCES_READ_CONTRACT,
-        // A client echoing response metadata must not get it stored.
-        preferences_read_contract: PREFERENCES_READ_CONTRACT,
-        preferences: {
-          preferences_read_contract: PREFERENCES_READ_CONTRACT,
-          llm: {
-            keys: { openai: 'k' },
-            thinking: {},
-            defaultModel: {
-              provider: 'openai',
-              model: 'gpt-6.1-sol',
-            },
-          },
-        },
-      }),
-    });
-    expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.profile.preferences_read_contract).toBe(PREFERENCES_READ_CONTRACT);
-    // Neither marker is stored: the update payload only carries preferences.
-    expect(mockProfilesDb.update.mock.calls[0][1]).not.toHaveProperty('llm_write_contract');
-    expect(mockProfilesDb.update.mock.calls[0][1].preferences).not.toHaveProperty(
-      'preferences_read_contract',
-    );
-    expect(mockProfilesDb.update.mock.calls[0][1].preferences).not.toHaveProperty(
-      'llm_write_contract',
-    );
-  });
-
-  test('PUT /update strips a stored read marker when sanitization fails', async () => {
-    mockProfilesDb.get.mockResolvedValueOnce({ user_id: 'test-user', preferences: {} });
-    mockProfilesDb.update.mockResolvedValueOnce({
-      user_id: 'test-user',
-      preferences: { darkMode: true },
-      preferences_read_contract: PREFERENCES_READ_CONTRACT,
-    });
-    const parseSpy = vi.spyOn(PreferencesReadSchema, 'safeParse').mockReturnValueOnce({
-      success: false,
-      error: new Error('sanitization failed'),
-    } as never);
-    try {
-      const res = await createTestApp().request('/update', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          user_id: 'test-user',
-          expected_preferences_version: null,
-          llm_write_contract: PREFERENCES_READ_CONTRACT,
-          preferences: {
-            llm: {
-              keys: { google: 'k' },
-              thinking: {},
-              defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-            },
-          },
-        }),
-      });
-      expect(res.status).toBe(200);
-      const json = await res.json();
-      expect(json.success).toBe(true);
-      expect(json.profile).not.toHaveProperty('preferences_read_contract');
-    } finally {
-      parseSpy.mockRestore();
-    }
-  });
-
-  test('PUT /update normalizes an uninitialized preferences profile and replaces stale read metadata', async () => {
-    mockProfilesDb.update.mockResolvedValueOnce({
-      user_id: 'test-user',
-      username: 'stored-name',
-      preferences_read_contract: 'stale-stored-marker',
-    });
-    const res = await createTestApp().request('/update', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id: 'test-user', username: 'new-name' }),
-    });
-    expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.profile.username).toBe('stored-name');
-    expect(json.profile.preferences_read_contract).toBe(PREFERENCES_READ_CONTRACT);
-    expect(json.profile.preferences).toEqual({
-      dailyGoal: 30,
-      dailyLessonGoal: 5,
-      lessonDurationMinutes: 6,
-      todayStudyTime: 0,
-    });
-  });
-
-  test('PUT /update strips a stored read marker when sanitization fails', async () => {
-    mockProfilesDb.update.mockResolvedValueOnce({
-      user_id: 'test-user',
-      username: 'stored-name',
+      username: 'new-name',
       preferences: { difficulty: 123 },
       preferences_read_contract: PREFERENCES_READ_CONTRACT,
+      updated_at: '2030-01-01T00:00:00.000Z',
     });
-    const res = await createTestApp().request('/update', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id: 'test-user', username: 'new-name' }),
-    });
-    expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.profile.username).toBe('stored-name');
-    expect(json.profile).not.toHaveProperty('preferences_read_contract');
-  });
+    const res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    const body = await res.json();
 
-  test('PUT /update omits the read contract when committed preferences cannot be sanitized', async () => {
-    mockProfilesDb.get.mockResolvedValueOnce({ user_id: 'test-user', preferences: {} });
-    mockProfilesDb.update.mockResolvedValueOnce({
-      user_id: 'test-user',
-      preferences: { llm: { keys: { google: 'k' }, thinking: {} } },
-      preferences_read_contract: PREFERENCES_READ_CONTRACT,
-    });
-    const parseSpy = vi.spyOn(PreferencesReadSchema, 'safeParse').mockImplementationOnce(() => {
-      throw new Error('sanitization failed');
-    });
-    try {
-      const res = await createTestApp().request('/update', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          user_id: 'test-user',
-          expected_preferences_version: null,
-          llm_write_contract: PREFERENCES_READ_CONTRACT,
-          preferences: {
-            llm: {
-              keys: { google: 'k' },
-              thinking: {},
-              defaultModel: {
-                provider: 'google',
-                model: 'gemini-3.8-flash',
-              },
-            },
-          },
-        }),
-      });
-      expect(res.status).toBe(200);
-      const json = await res.json();
-      expect(json.success).toBe(true);
-      expect(json.profile).not.toHaveProperty('preferences_read_contract');
-    } finally {
-      parseSpy.mockRestore();
-    }
+    expect(res.status).toBe(200);
+    expect(body.success).toBe(true);
+    expect(body.profile.username).toBe('new-name');
+    expect(body.profile).not.toHaveProperty('preferences');
+    expect(body.profile).not.toHaveProperty('preferences_read_contract');
+    expect(JSON.stringify(body)).not.toContain('123');
   });
 
   test('PUT /update refuses a changed llm replacement without the write marker', async () => {
-    const app = createTestApp();
-    const llm = {
-      keys: { google: 'k' },
-      thinking: {},
-      defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-    };
     mockProfilesDb.get.mockResolvedValueOnce({
       user_id: 'test-user',
-      preferences: {
-        llm: {
-          keys: { google: 'old-k' },
-          thinking: {},
-          defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-        },
-      },
+      preferences: { llm: validLlm },
     });
-    for (const body of [
-      // existing version: must not rely on the version CAS when llm changed
-      {
-        user_id: 'test-user',
-        expected_preferences_version: crypto.randomUUID(),
-        preferences: { llm },
-      },
-      // absent version: rejected before any storage read
-      { user_id: 'test-user', preferences: { llm } },
-    ]) {
-      const res = await app.request('/update', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      expect(res.status).toBe(428);
-      expect(((await res.json()) as { error: string }).error).toContain('Reload');
-    }
-    expect(mockProfilesDb.get).toHaveBeenCalledTimes(1);
+    const replacement = {
+      thinking: {},
+      defaultModel: { provider: 'openai', model: 'gpt-6.1-sol' },
+    };
+    const res = await putUpdate({
+      user_id: 'test-user',
+      expected_preferences_version: null,
+      preferences: { llm: replacement },
+    });
+    expect(res.status).toBe(428);
     expect(mockProfilesDb.update).not.toHaveBeenCalled();
   });
 
-  test('PUT /update ignores unchanged llm without the write marker so pre-deploy tabs can save other preferences', async () => {
-    const rawLlm = {
-      keys: { google: 'kept', openai: 'also-kept' },
-      thinking: { 'gemini-4-argon': 'high' },
-      defaultModel: { provider: 'retired-provider', model: 'retired-model' },
-    };
-    mockProfilesDb.get.mockImplementation(() =>
-      Promise.resolve(
-        structuredClone({
-          user_id: 'test-user',
-          preferences: { dailyGoal: 30, llm: rawLlm },
-        }),
-      ),
-    );
-    const app = createTestApp();
-    const getRes = await app.request('/?user_id=test-user');
-    const getLlm = (await getRes.json()).profile.preferences.llm;
-
+  test('PUT /update ignores unchanged llm without the write marker and saves other preferences', async () => {
+    mockProfilesDb.get.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { llm: validLlm },
+    });
     mockProfilesDb.update.mockResolvedValueOnce({
       user_id: 'test-user',
-      preferences: { dailyGoal: 45, darkMode: true, llm: structuredClone(rawLlm) },
+      preferences: { darkMode: true, llm: validLlm },
     });
-    const res = await app.request('/update', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: 'test-user',
-        expected_preferences_version: null,
-        preferences: { dailyGoal: 45, darkMode: true, llm: getLlm },
-      }),
+    const res = await putUpdate({
+      user_id: 'test-user',
+      expected_preferences_version: null,
+      preferences: { darkMode: true, llm: validLlm },
     });
     expect(res.status).toBe(200);
     expect(mockProfilesDb.update.mock.calls[0][1].preferences.darkMode).toBe(true);
-    expect(mockProfilesDb.update.mock.calls[0][1].preferences.dailyGoal).toBe(45);
-    expect(mockProfilesDb.update.mock.calls[0][1].preferences.llm).toEqual(rawLlm);
   });
 
-  test('GET / and PUT /update omit the read contract when an unrecognized provider key was dropped', async () => {
-    const stored = {
-      llm: {
-        keys: { google: 'g-key', 'future-provider': 'f-key' },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
-    };
+  test('PUT /update accepts an unchanged cached llm with empty legacy keys on an unrelated save', async () => {
     mockProfilesDb.get.mockResolvedValueOnce({
       user_id: 'test-user',
-      preferences: structuredClone(stored),
-    });
-    const app = createTestApp();
-    const getRes = await app.request('/?user_id=test-user');
-    expect(getRes.status).toBe(200);
-    const getJson = await getRes.json();
-    expect(getJson.profile.preferences.llm.keys).toEqual({ google: 'g-key' });
-    expect(getJson.profile).not.toHaveProperty('preferences_read_contract');
-
-    mockProfilesDb.get.mockResolvedValueOnce({
-      user_id: 'test-user',
-      preferences: structuredClone(stored),
+      preferences: { llm: validLlm },
     });
     mockProfilesDb.update.mockResolvedValueOnce({
       user_id: 'test-user',
-      preferences: { darkMode: true, ...structuredClone(stored) },
+      preferences: { darkMode: true, llm: validLlm },
     });
-    const putRes = await app.request('/update', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: 'test-user',
-        expected_preferences_version: null,
-        preferences: { darkMode: true },
-      }),
+    const res = await putUpdate({
+      user_id: 'test-user',
+      expected_preferences_version: null,
+      preferences: { darkMode: true, llm: { ...validLlm, keys: {} } },
     });
-    expect(putRes.status).toBe(200);
-    const putJson = await putRes.json();
-    expect(putJson.profile).not.toHaveProperty('preferences_read_contract');
-    expect(mockProfilesDb.update.mock.calls[0][1].preferences.llm).toEqual(stored.llm);
+
+    expect(res.status).toBe(200);
+    const written = mockProfilesDb.update.mock.calls[0][1].preferences;
+    expect(written.darkMode).toBe(true);
+    expect(written.llm).toEqual(validLlm);
+  });
+
+  test('PreferencesReadSchema strips legacy keys without exposing them', () => {
+    const secret = 'sk-read-schema-sentinel';
+    const parsed = PreferencesReadSchema.parse({
+      llm: { ...validLlm, keys: { google: secret } },
+    });
+    expect(parsed.llm).toEqual(validLlm);
+    expect(JSON.stringify(parsed)).not.toContain(secret);
   });
 
   test('PUT /update rejects a malformed or unsupported write marker with 400', async () => {
     const app = createTestApp();
     const llm = {
-      keys: {},
       thinking: {},
-      defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
+      defaultModel: { provider: 'google' as const, model: 'gemini-3.8-flash' },
     };
     for (const marker of ['complete-llm-v2', '', 1, null, true]) {
       const res = await app.request('/update', {
@@ -1100,7 +815,7 @@ describe('Profiles Route', () => {
     expect(mockProfilesDb.update).not.toHaveBeenCalled();
   });
 
-  test('PUT /update without llm needs no write marker and keeps the raw stored subtree', async () => {
+  test('PUT /update without llm keeps the stored subtree except credential fields', async () => {
     const rawLlm = {
       keys: { google: 'kept' },
       thinking: { 'gemini-4-argon': 'high' },
@@ -1124,8 +839,36 @@ describe('Profiles Route', () => {
       }),
     });
     expect(res.status).toBe(200);
-    expect(mockProfilesDb.update.mock.calls[0][1].preferences.llm).toEqual(rawLlm);
+    expect(mockProfilesDb.update.mock.calls[0][1].preferences.llm).toEqual({
+      thinking: rawLlm.thinking,
+      defaultModel: rawLlm.defaultModel,
+    });
+    expect(JSON.stringify(mockProfilesDb.update.mock.calls[0][1].preferences.llm)).not.toContain(
+      'kept',
+    );
     expect(mockProfilesDb.update.mock.calls[0][1]).not.toHaveProperty('llm_write_contract');
+  });
+
+  test('PUT /update without llm preserves a malformed stored llm subtree', async () => {
+    mockProfilesDb.get.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { llm: 'corrupt' },
+    });
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { darkMode: true, llm: 'corrupt' },
+    });
+    const res = await createTestApp().request('/update', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: 'test-user',
+        expected_preferences_version: null,
+        preferences: { darkMode: true },
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect(mockProfilesDb.update.mock.calls[0][1].preferences.llm).toBe('corrupt');
   });
 
   test('GET / drops invalid darkMode values from stored profiles without 500', async () => {

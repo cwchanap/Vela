@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import type { Env } from '../types';
-import { ttsSettings as ttsSettingsDB } from '../dynamodb';
+import { ttsSettings as ttsSettingsDB, storedRevocationGeneration } from '../dynamodb';
 import {
   S3Client,
   PutObjectCommand,
@@ -19,71 +19,19 @@ import {
   type TtsApiErrorCode,
 } from '@vela/common/contracts/tts';
 import { createTTSProvider } from '../tts/factory';
+import { encryptApiKey, decryptApiKey, CredentialValidationError } from '../credentials';
+import { extractErrorName, sanitizeError } from '../utils/sanitize-error';
+import { isRevocationGeneration, type RevocationGeneration } from '@vela/common/contracts/llm';
+import { parseCredentialGeneration } from '../validation';
 
 function ttsError(error: string, code: TtsApiErrorCode) {
   return { error, code };
 }
 
-type TtsLogCategory =
-  | 's3_cache_lookup'
-  | 'provider_timeout'
-  | 'provider_generate'
-  | 's3_upload'
-  | 's3_signing'
-  | 'unexpected';
-
-/**
- * Normalize an error to an allowlisted log shape. Never log raw error values,
- * `error.message` (providers embed the full upstream response body in it), the
- * user ID, user-scoped S3 object keys (which embed the userId), or bucket
- * names. Only the error class name and an operation category are emitted.
- *
- * `error.name` is writable and not trusted: third-party or deliberately
- * constructed errors can place arbitrary content (response bodies, secrets,
- * object keys) in it. Normalize through a finite allowlist and map anything
- * unknown to a fixed value.
- */
-const SAFE_ERROR_NAMES = new Set([
-  'Error',
-  'TypeError',
-  'AbortError',
-  'TimeoutError',
-  'NotFound',
-  'NoSuchKey',
-  // AWS SDK storage error names — stable, non-secret strings emitted by S3.
-  // Preserved so ops can distinguish throttling, permission, timeout, and
-  // outage conditions instead of collapsing them to UnknownError.
-  'ServiceUnavailable',
-  'AccessDenied',
-  'ThrottlingException',
-  'SlowDown',
-]);
-
-function extractErrorName(error: unknown): string {
-  if (error instanceof Error) return error.name;
-  if (
-    typeof error === 'object' &&
-    error !== null &&
-    'name' in error &&
-    typeof (error as { name: unknown }).name === 'string'
-  ) {
-    return (error as { name: string }).name;
-  }
-  return 'UnknownError';
-}
-
-function sanitizeError(
-  error: unknown,
-  category: TtsLogCategory,
-): {
-  operation: TtsLogCategory;
-  errorName: string;
-  category: TtsLogCategory;
-} {
-  const rawName = extractErrorName(error);
-  const errorName = SAFE_ERROR_NAMES.has(rawName) ? rawName : 'UnknownError';
-  return { operation: category, errorName, category };
-}
+const CREDENTIAL_SERVICE_ERROR = ttsError(
+  'Credential service temporarily unavailable. Please try again.',
+  'tts_credential_service_unavailable',
+);
 
 /**
  * Generate a cache key that includes userId, provider, and TTS settings
@@ -104,11 +52,41 @@ function generateCacheKey(
   return `tts/${userId}/${vocabularyId}/${settingsHash}`;
 }
 
+function isBinaryCiphertext(value: unknown): value is Uint8Array {
+  return value instanceof Uint8Array && value.byteLength > 0;
+}
+
+function settingsProjection(settings: Record<string, unknown> | null | undefined) {
+  const providerValue = settings?.provider || 'elevenlabs';
+  const providerParse = TTSProviderSchema.safeParse(providerValue);
+  if (!providerParse.success) {
+    console.warn('Invalid provider value in TTS settings');
+  }
+  const provider = providerParse.success ? providerParse.data : 'elevenlabs';
+  return {
+    hasApiKey: isBinaryCiphertext(settings?.encrypted_api_key),
+    ...resolveTtsSelection(provider, settings?.model ?? null, settings?.voice_id ?? null),
+  };
+}
+
+function hasTtsSettings(
+  settings: Record<string, unknown> | null | undefined,
+): settings is Record<string, unknown> {
+  return (
+    !!settings &&
+    ['provider', 'voice_id', 'model', 'encrypted_api_key', 'api_key'].some((field) =>
+      Object.hasOwn(settings, field),
+    )
+  );
+}
+
 const TTSProviderSchema = z.enum(TTS_PROVIDERS);
 
 const GenerateTTSSchema = z.object({
   vocabularyId: z.string().min(1),
   text: z.string().min(1),
+  // Credentials are server-side only; a smuggled key is rejected, never used.
+  apiKey: z.never({ error: 'API keys must be configured in Settings' }).optional(),
 });
 
 const SaveTTSSettingsSchema = z
@@ -117,6 +95,7 @@ const SaveTTSSettingsSchema = z
     // Blank/omitted is allowed only when the stored row already holds a key for
     // this same provider; the handler retains that key.
     apiKey: z.string().optional(),
+    expectedGeneration: z.unknown().optional(),
     voiceId: z.string().nullable().optional(),
     model: z.string().nullable().optional(),
   })
@@ -144,7 +123,7 @@ const createTTSRoute = (env: Env) => {
   /**
    * POST /api/tts/generate
    * Generate TTS audio for a vocabulary word.
-   * Checks S3 cache before calling the configured provider API.
+   * Checks S3 cache before decrypting or calling the configured provider API.
    */
   tts.post('/generate', requireAuth, zValidator('json', GenerateTTSSchema), async (c) => {
     try {
@@ -155,10 +134,18 @@ const createTTSRoute = (env: Env) => {
         return c.json({ error: 'Unauthorized: User ID not found' }, 401);
       }
 
-      const settings = await ttsSettingsDB.get(userId);
-      const apiKey = typeof settings?.api_key === 'string' ? settings.api_key.trim() : '';
+      let settings;
+      try {
+        settings = await ttsSettingsDB.getSettings(userId);
+      } catch (error) {
+        console.error(
+          'TTS credential settings lookup failed',
+          sanitizeError(error, 'credential_store'),
+        );
+        return c.json(CREDENTIAL_SERVICE_ERROR, 503);
+      }
 
-      if (!settings || !apiKey) {
+      if (!hasTtsSettings(settings)) {
         return c.json(
           ttsError(
             'TTS API key not configured. Please configure in Settings.',
@@ -167,7 +154,6 @@ const createTTSRoute = (env: Env) => {
           400,
         );
       }
-
       const bucketName = env.TTS_AUDIO_BUCKET_NAME || process.env.TTS_AUDIO_BUCKET_NAME;
       if (!bucketName) {
         return c.json(
@@ -185,7 +171,6 @@ const createTTSRoute = (env: Env) => {
         );
       }
       const provider = providerParse.data;
-      const ttsProvider = createTTSProvider(provider);
       // Resolve persisted null/legacy/unsupported values once, then use exactly
       // these values for the cache key, adapter call and client echo.
       const selection = resolveTtsSelection(provider, settings.model, settings.voice_id);
@@ -198,12 +183,12 @@ const createTTSRoute = (env: Env) => {
       );
 
       // The effective settings the backend used to derive the cache key. The
-      // client compares these against its GET /tts/settings snapshot to detect
+      // client compares these against its GET /tts/settings/selection snapshot to detect
       // a settings change between the two requests and avoid caching under a
       // stale identity.
       const effectiveSettings = selection;
 
-      // Check S3 cache first
+      // Check S3 cache first. A cache hit never decrypts credential material.
       try {
         await s3Client.send(new HeadObjectCommand({ Bucket: bucketName, Key: s3Key }));
 
@@ -216,7 +201,7 @@ const createTTSRoute = (env: Env) => {
         return c.json({ audioUrl, cached: true, effectiveSettings });
       } catch (error: any) {
         if (error.name === 'NotFound' || error.name === 'NoSuchKey') {
-          // Cache miss — fall through to generate
+          // Cache miss — fall through to credential resolution and generation.
         } else {
           console.error('S3 cache check failed', {
             ...sanitizeError(error, 's3_cache_lookup'),
@@ -232,10 +217,125 @@ const createTTSRoute = (env: Env) => {
         }
       }
 
+      // The cache-key snapshot may predate a removal or provider switch that
+      // landed during the S3 lookup; a key-bearing save rotates the stored
+      // ciphertext without advancing the revocation fence, so decrypting the
+      // stale snapshot could hand superseded plaintext to a provider. Re-read
+      // the row and require the same cache identity before using its
+      // credential material.
+      let freshSettings;
+      try {
+        freshSettings = await ttsSettingsDB.getSettings(userId);
+      } catch (error) {
+        console.error(
+          'TTS credential settings lookup failed',
+          sanitizeError(error, 'credential_store'),
+        );
+        return c.json(CREDENTIAL_SERVICE_ERROR, 503);
+      }
+
+      if (!hasTtsSettings(freshSettings)) {
+        return c.json(
+          ttsError(
+            'TTS API key not configured. Please configure in Settings.',
+            'tts_not_configured',
+          ),
+          400,
+        );
+      }
+      const freshProviderValue = freshSettings.provider || 'elevenlabs';
+      const freshProviderParse = TTSProviderSchema.safeParse(freshProviderValue);
+      if (!freshProviderParse.success) {
+        return c.json(
+          ttsError('Invalid TTS provider configuration', 'tts_invalid_provider_configuration'),
+          400,
+        );
+      }
+      const freshSelection = resolveTtsSelection(
+        freshProviderParse.data,
+        freshSettings.model,
+        freshSettings.voice_id,
+      );
+      if (
+        freshSelection.provider !== selection.provider ||
+        freshSelection.voiceId !== selection.voiceId ||
+        freshSelection.model !== selection.model
+      ) {
+        return c.json(
+          ttsError(
+            'TTS settings changed while generating. Please try again.',
+            'tts_settings_conflict',
+          ),
+          409,
+        );
+      }
+      // The identity check proves provider/voice/model still match, so the
+      // derived cache key, effective settings, and decrypt context are
+      // unchanged; only the credential material and fence come from the
+      // fresher row.
+      settings = freshSettings;
+
+      if (!isBinaryCiphertext(settings.encrypted_api_key)) {
+        return c.json(
+          ttsError(
+            'TTS API key not configured. Please configure in Settings.',
+            'tts_not_configured',
+          ),
+          400,
+        );
+      }
+
+      // The fence value captured with the settings snapshot; a corrupt value
+      // fails closed before any KMS call.
+      let snapshotGeneration: RevocationGeneration;
+      try {
+        snapshotGeneration = storedRevocationGeneration(settings);
+      } catch (error) {
+        console.error(
+          'TTS credential settings lookup failed',
+          sanitizeError(error, 'credential_store'),
+        );
+        return c.json(CREDENTIAL_SERVICE_ERROR, 503);
+      }
+
+      let apiKey: string;
+      try {
+        apiKey = await decryptApiKey(
+          { userId, purpose: 'tts', provider },
+          settings.encrypted_api_key,
+        );
+      } catch (error) {
+        console.error('TTS credential decrypt failed', sanitizeError(error, 'credential_kms'));
+        return c.json(CREDENTIAL_SERVICE_ERROR, 503);
+      }
+
+      // Re-check the revocation fence after decrypt: a confirmed removal that
+      // landed while KMS ran must not hand the superseded plaintext to a
+      // provider. Rotation keeps the generation, so only removal trips this.
+      let currentGeneration: RevocationGeneration;
+      try {
+        currentGeneration = await ttsSettingsDB.getRevocationGeneration(userId);
+      } catch (error) {
+        console.error(
+          'TTS credential settings lookup failed',
+          sanitizeError(error, 'credential_store'),
+        );
+        return c.json(CREDENTIAL_SERVICE_ERROR, 503);
+      }
+      if (currentGeneration !== snapshotGeneration) {
+        return c.json(
+          ttsError(
+            'TTS API key not configured. Please configure in Settings.',
+            'tts_not_configured',
+          ),
+          400,
+        );
+      }
+
       // Generate audio via provider
       let result;
       try {
-        result = await ttsProvider.generate({
+        result = await createTTSProvider(provider).generate({
           text,
           apiKey,
           voiceId: selection.voiceId,
@@ -311,7 +411,8 @@ const createTTSRoute = (env: Env) => {
 
   /**
    * GET /api/tts/audio/:vocabularyId
-   * Get presigned URL for existing cached audio.
+   * Get presigned URL for existing cached audio. This path uses only non-secret
+   * settings metadata and never decrypts credential material.
    */
   tts.get(
     '/audio/:vocabularyId',
@@ -326,8 +427,14 @@ const createTTSRoute = (env: Env) => {
           return c.json({ error: 'Unauthorized: User ID not found' }, 401);
         }
 
-        const settings = await ttsSettingsDB.get(userId);
-        if (!settings) {
+        let settings;
+        try {
+          settings = await ttsSettingsDB.getSettings(userId);
+        } catch (error) {
+          console.error('TTS settings lookup failed', sanitizeError(error, 'credential_store'));
+          return c.json(CREDENTIAL_SERVICE_ERROR, 503);
+        }
+        if (!hasTtsSettings(settings)) {
           return c.json(
             ttsError('TTS settings not found. Please configure in Settings.', 'tts_not_configured'),
             400,
@@ -361,7 +468,7 @@ const createTTSRoute = (env: Env) => {
         );
 
         // The effective settings the backend used to derive the cache key. The
-        // client compares these against its GET /tts/settings snapshot to detect
+        // client compares these against its GET /tts/settings/selection snapshot to detect
         // a settings change between the two requests and avoid caching under a
         // stale identity.
         const effectiveSettings = selection;
@@ -395,7 +502,8 @@ const createTTSRoute = (env: Env) => {
 
   /**
    * POST /api/tts/settings
-   * Save TTS settings (provider, API key, voice, model).
+   * Save TTS settings. Replacement keys are encrypted before the single row
+   * update; blank keys retain only a same-provider ciphertext.
    */
   tts.post(
     '/settings',
@@ -407,110 +515,215 @@ const createTTSRoute = (env: Env) => {
       }
     }),
     async (c) => {
-      try {
-        const { provider, apiKey, voiceId, model } = c.req.valid('json');
-        const userId = c.get('userId');
-
-        if (!userId) {
-          return c.json({ error: 'Unauthorized: User ID not found' }, 401);
-        }
-
-        // A blank/omitted key means "keep the stored key", but only for the same
-        // saved provider. Never reuse a credential across providers, and never
-        // treat a whitespace or non-string stored value as a key.
-        const providedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
-
-        if (providedKey) {
-          // A supplied key replaces the stored credential unconditionally.
-          await ttsSettingsDB.put({
-            user_id: userId,
-            provider,
-            api_key: providedKey,
-            voice_id: voiceId || null,
-            model: model || null,
-          });
-        } else {
-          const existing = await ttsSettingsDB.get(userId);
-          // Rows saved before multi-provider support have no `provider` attribute
-          // and are shown as ElevenLabs on read.
-          const existingProvider = existing ? existing.provider || 'elevenlabs' : null;
-          const retainedKey =
-            existingProvider === provider && typeof existing?.api_key === 'string'
-              ? existing.api_key
-              : '';
-
-          if (!retainedKey.trim()) {
-            return c.json(
-              ttsError(
-                'TTS API key required. Enter a key for this provider.',
-                'tts_not_configured',
-              ),
-              400,
-            );
-          }
-
-          // Settings-only conditional write: the stored credential is never
-          // rewritten, and the write fails if the row no longer carries the
-          // provider and key this request observed (a concurrent replacement or
-          // provider switch, or a stale read).
-          const retention = await ttsSettingsDB.putRetainingKey({
-            user_id: userId,
-            provider,
-            expected_api_key: retainedKey,
-            voice_id: voiceId || null,
-            model: model || null,
-          });
-          if (retention === 'stale') {
-            return c.json(
-              ttsError(
-                'TTS settings changed while saving. Please reload and try again.',
-                'tts_settings_conflict',
-              ),
-              409,
-            );
-          }
-        }
-
-        return c.json({ success: true, message: 'TTS settings saved successfully' });
-      } catch (error) {
-        console.error('Save TTS settings error', sanitizeError(error, 'unexpected'));
-        return c.json(ttsError('Failed to save TTS settings', 'tts_unexpected_error'), 500);
-      }
-    },
-  );
-
-  /**
-   * GET /api/tts/settings
-   * Get TTS settings for the authenticated user.
-   */
-  tts.get('/settings', requireAuth, async (c) => {
-    try {
+      const {
+        provider,
+        apiKey,
+        voiceId,
+        model,
+        expectedGeneration: expectedGenerationInput,
+      } = c.req.valid('json');
       const userId = c.get('userId');
 
       if (!userId) {
         return c.json({ error: 'Unauthorized: User ID not found' }, 401);
       }
 
-      const settings = await ttsSettingsDB.get(userId);
-
-      const providerValue = settings?.provider || 'elevenlabs';
-      const providerParse = TTSProviderSchema.safeParse(providerValue);
-      if (!providerParse.success) {
-        // `storedValue` is a malformed provider enum, not identity-bearing or
-        // secret. The userId is intentionally omitted from logs.
-        console.warn('Invalid provider value in TTS settings, falling back to elevenlabs', {
-          storedValue: providerValue,
-        });
+      const expectedGeneration = parseCredentialGeneration(expectedGenerationInput);
+      if (expectedGeneration === undefined) {
+        return c.json(
+          ttsError(
+            'Invalid credential generation. Refresh your settings and try again.',
+            'tts_settings_conflict',
+          ),
+          400,
+        );
       }
-      const provider = providerParse.success ? providerParse.data : 'elevenlabs';
 
-      return c.json({
-        hasApiKey: typeof settings?.api_key === 'string' && Boolean(settings.api_key.trim()),
-        ...resolveTtsSelection(provider, settings?.model ?? null, settings?.voice_id ?? null),
-      });
+      const providedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+      if (providedKey) {
+        let ciphertext: Uint8Array;
+        try {
+          ciphertext = await encryptApiKey({ userId, purpose: 'tts', provider }, apiKey ?? '');
+        } catch (error) {
+          if (error instanceof CredentialValidationError) {
+            return c.json(
+              ttsError('Invalid TTS API key', 'tts_invalid_provider_configuration'),
+              400,
+            );
+          }
+          console.error('TTS credential encrypt failed', sanitizeError(error, 'credential_kms'));
+          return c.json({ ...CREDENTIAL_SERVICE_ERROR, mutationOutcome: 'not_started' }, 503);
+        }
+
+        try {
+          await ttsSettingsDB.put({
+            user_id: userId,
+            provider,
+            encrypted_api_key: ciphertext,
+            voice_id: voiceId || null,
+            model: model || null,
+            expectedGeneration,
+          });
+        } catch (error) {
+          if (
+            ['CredentialConflictError', 'ConditionalCheckFailedException'].includes(
+              extractErrorName(error),
+            )
+          ) {
+            return c.json(
+              ttsError('TTS settings changed. Refresh and try again.', 'tts_settings_conflict'),
+              409,
+            );
+          }
+          console.error('Save TTS credential failed', sanitizeError(error, 'credential_store'));
+          return c.json({ ...CREDENTIAL_SERVICE_ERROR, mutationOutcome: 'unknown' }, 503);
+        }
+      } else {
+        let existing;
+        try {
+          existing = await ttsSettingsDB.getSettings(userId);
+        } catch (error) {
+          console.error(
+            'Read TTS credential settings failed',
+            sanitizeError(error, 'credential_store'),
+          );
+          return c.json({ ...CREDENTIAL_SERVICE_ERROR, mutationOutcome: 'not_started' }, 503);
+        }
+
+        // Fence before retention classification: a save carrying a superseded
+        // generation must conflict even when the row no longer offers a
+        // retainable key, so the client refreshes instead of treating the
+        // rejection as a missing-key error. A corrupt fence matches no
+        // representable generation, and the conditional write below could not
+        // commit against it anyway.
+        let fenceCurrent = false;
+        try {
+          fenceCurrent = storedRevocationGeneration(existing) === expectedGeneration;
+        } catch (error) {
+          console.error(
+            'Read TTS credential generation failed',
+            sanitizeError(error, 'credential_store'),
+          );
+          fenceCurrent = false;
+        }
+        if (!fenceCurrent) {
+          return c.json(
+            ttsError(
+              'TTS settings changed while saving. Please reload and try again.',
+              'tts_settings_conflict',
+            ),
+            409,
+          );
+        }
+
+        // Rows saved before multi-provider support are surfaced as ElevenLabs,
+        // but the conditional write itself accepts only an exact provider.
+        const existingProvider = existing ? existing.provider || 'elevenlabs' : null;
+        const canRetain =
+          existingProvider === provider && isBinaryCiphertext(existing?.encrypted_api_key);
+
+        if (!canRetain) {
+          return c.json(
+            ttsError('TTS API key required. Enter a key for this provider.', 'tts_not_configured'),
+            400,
+          );
+        }
+
+        let retention;
+        try {
+          retention = await ttsSettingsDB.putRetainingKey({
+            user_id: userId,
+            provider,
+            voice_id: voiceId || null,
+            model: model || null,
+            expectedGeneration,
+          });
+        } catch (error) {
+          console.error('Retain TTS credential failed', sanitizeError(error, 'credential_store'));
+          return c.json({ ...CREDENTIAL_SERVICE_ERROR, mutationOutcome: 'unknown' }, 503);
+        }
+        if (retention === 'stale') {
+          return c.json(
+            ttsError(
+              'TTS settings changed while saving. Please reload and try again.',
+              'tts_settings_conflict',
+            ),
+            409,
+          );
+        }
+      }
+
+      return c.json({ success: true, message: 'TTS settings saved successfully' });
+    },
+  );
+
+  /**
+   * DELETE /api/tts/settings/key
+   * Remove credential material while preserving provider/model/voice settings.
+   */
+  tts.delete('/settings/key', requireAuth, async (c) => {
+    const userId = c.get('userId');
+    if (!userId) {
+      return c.json({ error: 'Unauthorized: User ID not found' }, 401);
+    }
+
+    try {
+      await ttsSettingsDB.deleteKey(userId);
     } catch (error) {
-      console.error('Get TTS settings error', sanitizeError(error, 'unexpected'));
-      return c.json(ttsError('Failed to get TTS settings', 'tts_unexpected_error'), 500);
+      console.error('Delete TTS credential failed', sanitizeError(error, 'credential_store'));
+      return c.json({ ...CREDENTIAL_SERVICE_ERROR, mutationOutcome: 'unknown' }, 503);
+    }
+    return c.json({ success: true });
+  });
+
+  /**
+   * GET /api/tts/settings
+   * Get metadata-only TTS settings for the authenticated user.
+   */
+  tts.get('/settings', requireAuth, async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const userId = c.get('userId');
+
+    if (!userId) {
+      return c.json({ error: 'Unauthorized: User ID not found' }, 401);
+    }
+
+    let settings;
+    try {
+      settings = await ttsSettingsDB.get(userId);
+    } catch (error) {
+      console.error('Get TTS settings error', sanitizeError(error, 'credential_store'));
+      return c.json(CREDENTIAL_SERVICE_ERROR, 503);
+    }
+
+    let revocationGeneration = null;
+    if (settings && Object.hasOwn(settings, 'revocation_generation')) {
+      if (
+        settings.revocation_generation === null ||
+        !isRevocationGeneration(settings.revocation_generation)
+      ) {
+        console.error('Get TTS settings error', sanitizeError(new Error(), 'credential_store'));
+        return c.json(CREDENTIAL_SERVICE_ERROR, 503);
+      }
+      revocationGeneration = settings.revocation_generation;
+    }
+
+    return c.json({
+      ...settingsProjection(settings),
+      revocationGeneration,
+    });
+  });
+
+  /** Read non-secret selections and key presence independently of the fence. */
+  tts.get('/settings/selection', requireAuth, async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const userId = c.get('userId');
+    if (!userId) return c.json({ error: 'Unauthorized: User ID not found' }, 401);
+    try {
+      return c.json(settingsProjection(await ttsSettingsDB.getSettings(userId)));
+    } catch (error) {
+      console.error('Get TTS selection error', sanitizeError(error, 'credential_store'));
+      return c.json(CREDENTIAL_SERVICE_ERROR, 503);
     }
   });
 

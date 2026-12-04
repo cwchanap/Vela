@@ -65,6 +65,14 @@ export const srsKeys = {
 };
 
 /**
+ * LLM credential status query keys
+ */
+export const llmKeys = {
+  all: ['llm'] as const,
+  credentials: (userId: string) => [...llmKeys.all, 'credentials', userId] as const,
+};
+
+/**
  * TTS (Text-to-Speech) query keys
  */
 export const ttsKeys = {

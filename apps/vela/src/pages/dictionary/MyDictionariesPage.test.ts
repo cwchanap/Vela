@@ -9,10 +9,19 @@ import MyDictionariesPage from './MyDictionariesPage.vue';
 import * as myDictionariesService from '@/services/myDictionariesService';
 import * as ttsService from '@/services/ttsService';
 import * as vocabularyService from '@/services/vocabularyService';
+import { llmClient } from '@/services/llm';
 import type { MyDictionaryEntry } from '@/services/myDictionariesService';
 import { useAuthStore } from '@/stores/auth';
 import type { Token } from '@vela/common/tokenizer';
+import type { LlmCredentialStatus, LlmProvider } from '@vela/common';
 import { tokenize } from '@vela/common/tokenizer';
+
+const credentialStatusFixture = (
+  configuredProviders: LlmProvider[] = ['google', 'openai', 'anthropic', 'openrouter'],
+): LlmCredentialStatus => ({
+  configuredProviders,
+  revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+});
 
 const SAMPLE_TOKENS: Token[] = [
   {
@@ -95,7 +104,16 @@ vi.mock('@/services/myDictionariesService', () => ({
 // client is mocked so the page tests assert page behavior per frame/outcome.
 vi.mock('@/services/llm', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/services/llm')>();
-  return { ...actual, llmClient: { analyzeSentenceStream: vi.fn() } };
+  return {
+    ...actual,
+    llmClient: {
+      analyzeSentenceStream: vi.fn(),
+      credentialStatus: vi.fn().mockResolvedValue({
+        configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+      }),
+    },
+  };
 });
 
 vi.mock('@/services/ttsService', () => ({
@@ -220,6 +238,16 @@ describe('MyDictionariesPage', () => {
     global.fetch = fetchMock as unknown as typeof global.fetch;
     vi.resetAllMocks();
     authStore = useAuthStore();
+    authStore.setSession({
+      user: { id: 'user-1', email: 'test@example.com' },
+      provider: 'cognito',
+    });
+    authStore.user = {
+      id: 'user-1',
+      email: 'test@example.com',
+      preferences: {},
+      preferences_read_contract: 'complete-llm-v1',
+    } as never;
     // Re-establish defaults cleared by resetAllMocks
     vi.mocked(myDictionariesService.getMyDictionaries).mockResolvedValue([]);
     vi.mocked(myDictionariesService.deleteDictionaryEntry).mockResolvedValue(undefined);
@@ -241,6 +269,7 @@ describe('MyDictionariesPage', () => {
       alreadyInSRS: false,
     });
     vi.mocked(tokenize).mockResolvedValue(SAMPLE_TOKENS);
+    vi.mocked(llmClient.credentialStatus).mockResolvedValue(credentialStatusFixture());
     notifyCreateSpy = vi.fn();
   });
 
@@ -620,12 +649,11 @@ describe('MyDictionariesPage', () => {
       const { llmClient } = await import('@/services/llm');
       const { useLLMSettingsStore } = await import('@/stores/llmSettings');
       useLLMSettingsStore().llm = {
-        keys: { google: 'dict-key' },
         thinking: { 'gemini-3.8-flash': 'max' },
         defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
       };
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
@@ -634,11 +662,11 @@ describe('MyDictionariesPage', () => {
           sentence: mockEntry.sentence,
           provider: 'google',
           model: 'gemini-3.8-flash',
-          apiKey: 'dict-key',
           thinking: 'max',
           signal: expect.any(AbortSignal),
         },
         expect.any(Function),
+        'user-1',
       );
       const analyzeInput = vi.mocked(llmClient.analyzeSentenceStream).mock.calls[0]![0];
       expect(analyzeInput.thinking).toBe('max');
@@ -667,17 +695,90 @@ describe('MyDictionariesPage', () => {
       const { llmClient } = await import('@/services/llm');
       const { useLLMSettingsStore } = await import('@/stores/llmSettings');
       useLLMSettingsStore().llm = {
-        keys: { google: 'dict-key' },
         thinking: {},
         defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
       };
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
       const analyzeInput = vi.mocked(llmClient.analyzeSentenceStream).mock.calls[0]![0];
       expect(analyzeInput).not.toHaveProperty('thinking');
+    });
+
+    it('refreshes credential status once before analyzing when the cached snapshot misses the provider', async () => {
+      const { llmClient } = await import('@/services/llm');
+      vi.mocked(llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture([]))
+        .mockResolvedValue(credentialStatusFixture(['google']));
+      await streamFrames([
+        {
+          type: 'metadata',
+          sentence: '日本語を勉強しています',
+          provider: 'google',
+          model: 'gemini-3.8-flash',
+        },
+        { type: 'chunk', text: 'fresh key found' },
+      ]);
+      wrapper = mountComponent();
+      await flushPromises();
+
+      await wrapper.vm.handleAskAI(mockEntry);
+      await flushPromises();
+
+      // Mount read plus exactly one refresh-on-miss; the stream then runs.
+      expect(llmClient.credentialStatus).toHaveBeenCalledTimes(2);
+      expect(llmClient.analyzeSentenceStream).toHaveBeenCalledTimes(1);
+      expect(wrapper.vm.analysisResult?.analysis).toBe('fresh key found');
+    });
+
+    it('declines analysis when the refreshed credential status still misses the provider', async () => {
+      const { llmClient } = await import('@/services/llm');
+      vi.mocked(llmClient.credentialStatus).mockResolvedValue(credentialStatusFixture([]));
+      wrapper = mountComponent();
+      await flushPromises();
+
+      await wrapper.vm.handleAskAI(mockEntry);
+      await flushPromises();
+
+      expect(llmClient.credentialStatus).toHaveBeenCalledTimes(2);
+      expect(llmClient.analyzeSentenceStream).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith({
+        type: 'warning',
+        message: 'No API key saved for this provider. Add one in Settings.',
+        position: 'top',
+      });
+    });
+
+    it('rechecks credential status when Ask AI follows an earlier status error', async () => {
+      const { llmClient } = await import('@/services/llm');
+      const configured = {
+        configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+      };
+      vi.mocked(llmClient.credentialStatus)
+        .mockRejectedValueOnce(new Error('temporary status failure'))
+        .mockResolvedValue(configured);
+      await streamFrames([
+        {
+          type: 'metadata',
+          sentence: '日本語を勉強しています',
+          provider: 'google',
+          model: 'gemini-3.8-flash',
+        },
+        { type: 'chunk', text: 'recovered' },
+      ]);
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(llmClient.credentialStatus).toHaveBeenCalledTimes(1);
+
+      await wrapper.vm.handleAskAI(mockEntry);
+      await flushPromises();
+
+      expect(llmClient.credentialStatus).toHaveBeenCalledTimes(2);
+      expect(llmClient.analyzeSentenceStream).toHaveBeenCalledTimes(1);
+      expect(wrapper.vm.analysisResult?.analysis).toBe('recovered');
     });
 
     it('keeps partial text visible but flags an error when the stream ends without done', async () => {
@@ -687,7 +788,7 @@ describe('MyDictionariesPage', () => {
         throw new Error('Analysis stream ended without completion');
       });
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
@@ -706,7 +807,7 @@ describe('MyDictionariesPage', () => {
         new Error('Google request failed (401)'),
       );
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
@@ -725,7 +826,7 @@ describe('MyDictionariesPage', () => {
         new Error('Authentication required. Please sign in.'),
       );
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
@@ -739,7 +840,7 @@ describe('MyDictionariesPage', () => {
         Object.assign(new Error('Gateway Timeout'), { status: 504 }),
       );
       wrapper = mountComponent();
-
+      await flushPromises();
       await wrapper.vm.handleAskAI(mockEntry);
       await flushPromises();
 
@@ -761,9 +862,14 @@ describe('MyDictionariesPage', () => {
         return new Promise<void>((resolve) => resolvers.push(resolve));
       });
       wrapper = mountComponent();
+      await flushPromises();
 
       const first = wrapper.vm.handleAskAI(mockEntry);
+      // Let the first ask pass the credential check and reach its stream
+      // before the newer ask supersedes it.
+      await flushPromises();
       const second = wrapper.vm.handleAskAI({ ...mockEntry, sentence: '違う文' });
+      await flushPromises();
 
       expect(calls).toHaveLength(2);
       expect(calls[0].input.signal.aborted).toBe(true);
@@ -799,6 +905,49 @@ describe('MyDictionariesPage', () => {
       });
     });
 
+    it('drops a superseded ask whose credential refresh resolves after a newer ask', async () => {
+      const { llmClient } = await import('@/services/llm');
+      let releaseStatus!: (_value: LlmCredentialStatus) => void;
+      const statusGate = new Promise<LlmCredentialStatus>((resolve) => {
+        releaseStatus = resolve;
+      });
+      vi.mocked(llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture([]))
+        .mockImplementationOnce(() => statusGate)
+        .mockResolvedValue(credentialStatusFixture(['google']));
+      const calls: Array<{ input: { sentence: string; signal: AbortSignal } }> = [];
+      const resolvers: Array<() => void> = [];
+      vi.mocked(llmClient.analyzeSentenceStream).mockImplementation((input) => {
+        calls.push({ input });
+        return new Promise<void>((resolve) => resolvers.push(resolve));
+      });
+      wrapper = mountComponent();
+      await flushPromises();
+
+      const first = wrapper.vm.handleAskAI(mockEntry);
+      // The first ask is suspended inside the gated credential refresh.
+      await vi.waitFor(() => {
+        expect(llmClient.credentialStatus).toHaveBeenCalledTimes(2);
+      });
+      const second = wrapper.vm.handleAskAI({ ...mockEntry, sentence: '違う文' });
+
+      releaseStatus(credentialStatusFixture(['google']));
+      await flushPromises();
+
+      // The superseded ask's late refresh must not start a second stream or
+      // clobber the newer ask's state; only the newer entry is analyzed.
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.input.sentence).toBe('違う文');
+      await first;
+      expect(wrapper.vm.aiDialog).toBe(true);
+      expect(wrapper.vm.analyzing).toBe(true);
+
+      resolvers[0]!();
+      await flushPromises();
+      await second;
+      expect(wrapper.vm.analyzing).toBe(false);
+    });
+
     it('aborts the in-flight ask when the page unmounts', async () => {
       const { llmClient } = await import('@/services/llm');
       const signals: AbortSignal[] = [];
@@ -807,14 +956,54 @@ describe('MyDictionariesPage', () => {
         return new Promise<void>(() => {});
       });
       wrapper = mountComponent();
+      await flushPromises();
 
       void wrapper.vm.handleAskAI(mockEntry);
+      // The credential check awaits before the stream (and its signal) exists.
+      await flushPromises();
       expect(signals[0].aborted).toBe(false);
 
       // Leaving the page abandons the result — the upstream stream must not
       // keep generating unseen.
       wrapper.unmount();
       expect(signals[0].aborted).toBe(true);
+    });
+
+    it('closes and clears a visible analysis when the account changes', async () => {
+      const { llmClient } = await import('@/services/llm');
+      const signals: AbortSignal[] = [];
+      vi.mocked(llmClient.analyzeSentenceStream).mockImplementation((input, onEvent) => {
+        signals.push(input.signal as AbortSignal);
+        onEvent({
+          type: 'metadata',
+          sentence: mockEntry.sentence,
+          provider: 'google',
+          model: 'gemini-3.8-flash',
+        });
+        onEvent({ type: 'chunk', text: 'previous account output' });
+        return new Promise<void>(() => {});
+      });
+      wrapper = mountComponent();
+      await flushPromises();
+
+      void wrapper.vm.handleAskAI(mockEntry);
+      await flushPromises();
+      expect(wrapper.vm.aiDialog).toBe(true);
+      expect(wrapper.vm.streamingText).toBe('previous account output');
+
+      authStore.setSession({
+        user: { id: 'user-2', email: 'other@example.com' },
+        provider: 'cognito',
+      });
+      await flushPromises();
+
+      expect(signals[0].aborted).toBe(true);
+      expect(wrapper.vm.aiDialog).toBe(false);
+      expect(wrapper.vm.analyzing).toBe(false);
+      expect(wrapper.vm.analyzingSentence).toBeNull();
+      expect(wrapper.vm.analysisResult).toBeNull();
+      expect(wrapper.vm.analysisError).toBe('');
+      expect(wrapper.vm.streamingText).toBe('');
     });
   });
 

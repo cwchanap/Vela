@@ -1,3 +1,6 @@
+import { isRevocationGeneration, type RevocationGeneration } from './llm';
+import { createContractReaders } from './parsers';
+
 /** Closed list of supported providers; the single source for provider unions. */
 export const TTS_PROVIDERS = ['elevenlabs', 'openai', 'gemini'] as const;
 export type TtsProvider = (typeof TTS_PROVIDERS)[number];
@@ -142,8 +145,12 @@ export function resolveTtsSelection(
   };
 }
 
-export type TtsSettings = TtsSelection & {
+export type TtsSelectionMetadata = TtsSelection & {
   hasApiKey: boolean;
+};
+
+export type TtsSettings = TtsSelectionMetadata & {
+  revocationGeneration?: RevocationGeneration;
 };
 
 export type GeneratePronunciationRequest = {
@@ -193,7 +200,7 @@ export type TtsAudioUrlResponse = {
  * confirm. Playback still succeeds; only the memory cache is skipped.
  */
 export function effectiveSettingsMatch(
-  snapshot: TtsSettings,
+  snapshot: TtsSelection,
   effective: TtsEffectiveSettings | undefined,
 ): boolean {
   if (!effective) return false;
@@ -208,6 +215,7 @@ const TTS_API_ERROR_CODES = [
   'tts_not_configured',
   'tts_invalid_provider_configuration',
   'tts_settings_conflict',
+  'tts_credential_service_unavailable',
   'tts_audio_service_unavailable',
   'tts_generation_timeout',
   'tts_generation_failed',
@@ -235,26 +243,7 @@ function isTtsApiErrorCode(value: string): value is TtsApiErrorCode {
   return TTS_API_ERROR_CODE_VALUES.has(value);
 }
 
-function requireRecord(value: unknown, field: string): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new TypeError(`invalid_tts_${field}`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function requireString(value: unknown, field: string): string {
-  if (typeof value !== 'string') {
-    throw new TypeError(`invalid_tts_${field}`);
-  }
-  return value;
-}
-
-function requireBoolean(value: unknown, field: string): boolean {
-  if (typeof value !== 'boolean') {
-    throw new TypeError(`invalid_tts_${field}`);
-  }
-  return value;
-}
+const { requireRecord, requireString, requireBoolean } = createContractReaders('invalid_tts');
 
 function requireHttpsAudioUrl(value: unknown, field: string): string {
   const audioUrl = requireString(value, field);
@@ -275,12 +264,27 @@ export function parseTtsSettings(value: unknown): TtsSettings {
     throw new TypeError('invalid_tts_settings:provider');
   }
 
+  if (
+    root.revocationGeneration !== undefined &&
+    !isRevocationGeneration(root.revocationGeneration)
+  ) {
+    throw new TypeError('invalid_tts_settings:revocationGeneration');
+  }
+
   return {
     provider,
     voiceId: requireString(root.voiceId, 'settings:voiceId'),
     model: requireString(root.model, 'settings:model'),
     hasApiKey: requireBoolean(root.hasApiKey, 'settings:hasApiKey'),
+    ...(root.revocationGeneration !== undefined
+      ? { revocationGeneration: root.revocationGeneration }
+      : {}),
   };
+}
+
+export function parseTtsSelectionMetadata(value: unknown): TtsSelectionMetadata {
+  const { provider, voiceId, model, hasApiKey } = parseTtsSettings(value);
+  return { provider, voiceId, model, hasApiKey };
 }
 
 export function parseGeneratePronunciationRequest(value: unknown): GeneratePronunciationRequest {

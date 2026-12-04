@@ -8,7 +8,12 @@ import type { Env } from '../../src/types';
 const originalFetch = global.fetch;
 global.fetch = vi.fn() as unknown as typeof fetch;
 
-const mockAuthConfig = { validToken: true };
+const mockResolveLlmApiKey = vi.fn();
+vi.mock('../../src/credentials', () => ({
+  resolveLlmApiKey: (...args: unknown[]) => mockResolveLlmApiKey(...args),
+}));
+
+const mockAuthConfig = { validToken: true, userId: 'test-user-id' };
 
 // Mock requireAuth with the real middleware's contract: 401 for anonymous or
 // invalid tokens, claims set for valid ones. Flipping validToken simulates an
@@ -19,7 +24,7 @@ vi.mock('../../src/middleware/auth', () => ({
     if (!header?.startsWith('Bearer ') || !mockAuthConfig.validToken) {
       return _c.json({ error: 'Unauthorized: Missing or invalid Authorization header' }, 401);
     }
-    _c.set('userId', 'test-user-id');
+    _c.set('userId', mockAuthConfig.userId);
     _c.set('userEmail', 'test@example.com');
     await next();
   },
@@ -58,6 +63,39 @@ function sseResponse(lines: Array<string | Uint8Array>, status = 200) {
   return new Response(sseBody(lines), { status });
 }
 
+const serializeLogArg = (arg: unknown): string => {
+  if (typeof arg === 'string') return arg;
+  if (arg instanceof Error) return `${arg.name}: ${arg.message}`;
+  try {
+    return JSON.stringify(arg) ?? String(arg);
+  } catch {
+    return String(arg);
+  }
+};
+
+// Install spies before the request runs and restore them afterwards, so the
+// captured output proves what validation emitted during the request itself.
+async function withConsoleCapture<T>(
+  run: () => T | Promise<T>,
+): Promise<{ result: T; logged: string }> {
+  const spies = [
+    vi.spyOn(console, 'error').mockImplementation(() => {}),
+    vi.spyOn(console, 'warn').mockImplementation(() => {}),
+    vi.spyOn(console, 'log').mockImplementation(() => {}),
+    vi.spyOn(console, 'debug').mockImplementation(() => {}),
+  ];
+  try {
+    const result = await run();
+    const logged = spies
+      .flatMap((spy) => spy.mock.calls)
+      .map((args) => args.map(serializeLogArg).join(' '))
+      .join(' ');
+    return { result, logged };
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+}
+
 const GEMINI_OK = [
   'data: {"candidates":[{"content":{"parts":[{"text":"Hello"},{"text":"hidden reasoning","thought":true}]}}]}\n\n',
   'data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":6,"thoughtsTokenCount":4,"cachedContentTokenCount":3}}\n\n',
@@ -78,6 +116,8 @@ describe('LLM Chat Route', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockAuthConfig.validToken = true;
+    mockAuthConfig.userId = 'test-user-id';
+    mockResolveLlmApiKey.mockResolvedValue('k');
   });
 
   afterAll(() => {
@@ -86,8 +126,28 @@ describe('LLM Chat Route', () => {
   });
 
   describe('Authentication', () => {
+    test('matches the mounted /api/llm-chat path exactly and not with a trailing slash', async () => {
+      const app = new Hono<{ Bindings: Env }>();
+      app.route('/api/llm-chat', llmChat);
+      const init = {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid-token',
+        },
+        body: JSON.stringify({}),
+      };
+
+      const exact = await app.request(new Request('http://localhost/api/llm-chat', init));
+      const trailing = await app.request(new Request('http://localhost/api/llm-chat/', init));
+
+      expect(exact.status).toBe(400);
+      expect(trailing.status).toBe(404);
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
     test('rejects anonymous requests with 401 before any upstream call', async () => {
-      const app = createTestApp({ GOOGLE_API_KEY: 'server-side-key' });
+      const app = createTestApp({});
       const res = await app.request(
         chatRequest({ provider: 'google', prompt: 'Hello' }, { Authorization: '' }),
       );
@@ -100,7 +160,7 @@ describe('LLM Chat Route', () => {
 
     test('rejects invalid or expired tokens with 401 before any upstream call', async () => {
       mockAuthConfig.validToken = false;
-      const app = createTestApp({ GOOGLE_API_KEY: 'server-side-key' });
+      const app = createTestApp({});
       const res = await app.request(chatRequest({ provider: 'google', prompt: 'Hello' }));
       const json = await res.json();
 
@@ -140,7 +200,7 @@ describe('LLM Chat Route', () => {
 
     test('returns 400 for missing prompt and messages', async () => {
       const app = createTestApp();
-      const res = await app.request(chatRequest({ provider: 'google', apiKey: 'k' }));
+      const res = await app.request(chatRequest({ provider: 'google' }));
       const json = await res.json();
 
       expect(res.status).toBe(400);
@@ -156,148 +216,130 @@ describe('LLM Chat Route', () => {
       expect(json.error).toContain('prompt or messages');
     });
 
-    test('rejects unsupported model IDs with 400 naming the rejected model', async () => {
+    test('rejects unsupported model IDs without reflecting rejected input', async () => {
       const app = createTestApp();
-      const res = await app.request(
-        chatRequest({
-          provider: 'google',
-          apiKey: 'k',
-          model: 'gemini-2.5-flash-lite',
-          prompt: 'Hello',
-        }),
+      const { result: res, logged } = await withConsoleCapture(() =>
+        app.request(
+          chatRequest({
+            provider: 'google',
+            model: 'sk-chat-model-sentinel',
+            prompt: 'Hello',
+          }),
+        ),
       );
       const json = await res.json();
 
       expect(res.status).toBe(400);
-      expect(json.error).toContain('gemini-2.5-flash-lite');
+      expect(json.error).toContain('Unsupported model');
+      expect(json.error).toContain('gemini-3.8-flash');
+      expect(JSON.stringify(json)).not.toContain('sk-chat-model-sentinel');
+      expect(logged).not.toContain('sk-chat-model-sentinel');
+      expect(logged).not.toContain('ZodError');
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
-    test('rejects unsupported thinking values with 400 naming value and model', async () => {
+    test('rejects unsupported thinking values without reflecting rejected input', async () => {
       const app = createTestApp();
-      const res = await app.request(
-        chatRequest({
-          provider: 'google',
-          apiKey: 'k',
-          model: 'gemini-3.8-flash',
-          thinking: 'extreme',
-          prompt: 'Hello',
-        }),
+      const { result: res, logged } = await withConsoleCapture(() =>
+        app.request(
+          chatRequest({
+            provider: 'google',
+            model: 'gemini-3.8-flash',
+            thinking: 'sk-chat-thinking-sentinel',
+            prompt: 'Hello',
+          }),
+        ),
       );
       const json = await res.json();
 
       expect(res.status).toBe(400);
-      expect(json.error).toContain("Unsupported thinking 'extreme'");
+      expect(json.error).toContain('Unsupported thinking');
       expect(json.error).toContain('gemini-3.8-flash');
+      expect(json.error).toContain('low');
+      expect(JSON.stringify(json)).not.toContain('sk-chat-thinking-sentinel');
+      expect(logged).not.toContain('sk-chat-thinking-sentinel');
+      expect(logged).not.toContain('ZodError');
     });
   });
 
   describe('Credential policy', () => {
-    test('returns 400 for Google with neither user key nor server key', async () => {
+    test.each(['google', 'anthropic'] as const)(
+      'returns llm_not_configured for %s with no upstream call when no saved key exists',
+      async (provider) => {
+        mockResolveLlmApiKey.mockResolvedValueOnce(null);
+        const app = createTestApp();
+        const res = await app.request(chatRequest({ provider, prompt: 'Hello' }));
+        const json = await res.json();
+
+        expect(res.status).toBe(400);
+        expect(json).toEqual({
+          error: 'LLM API key not configured. Add a key in Settings.',
+          code: 'llm_not_configured',
+        });
+        expect(mockResolveLlmApiKey).toHaveBeenCalledWith('test-user-id', provider);
+        expect(global.fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    test('resolves the verified Cognito subject, never the email claim', async () => {
+      (global.fetch as any).mockResolvedValueOnce(sseResponse(GEMINI_OK));
+      const app = createTestApp();
+      const res = await app.request(chatRequest({ provider: 'google', prompt: 'Hello' }));
+
+      expect(res.status).toBe(200);
+      expect(mockResolveLlmApiKey).toHaveBeenCalledWith('test-user-id', 'google');
+      expect(mockResolveLlmApiKey).not.toHaveBeenCalledWith('test@example.com', 'google');
+    });
+
+    test('two authenticated subjects use their distinct credentials at the adapter boundary', async () => {
+      (global.fetch as any).mockImplementation(async () => sseResponse(OPENROUTER_OK));
+      mockResolveLlmApiKey.mockImplementation(async (userId: string) =>
+        userId === 'user-a' ? 'credential-a' : 'credential-b',
+      );
+      const app = createTestApp();
+      mockAuthConfig.userId = 'user-a';
+      const first = await app.request(chatRequest({ provider: 'openrouter', prompt: 'Hello' }));
+      mockAuthConfig.userId = 'user-b';
+      const second = await app.request(chatRequest({ provider: 'openrouter', prompt: 'Hello' }));
+
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect(mockResolveLlmApiKey).toHaveBeenNthCalledWith(1, 'user-a', 'openrouter');
+      expect(mockResolveLlmApiKey).toHaveBeenNthCalledWith(2, 'user-b', 'openrouter');
+      expect((global.fetch as any).mock.calls).toHaveLength(2);
+      expect((global.fetch as any).mock.calls[0][1].headers.Authorization).toBe(
+        'Bearer credential-a',
+      );
+      expect((global.fetch as any).mock.calls[1][1].headers.Authorization).toBe(
+        'Bearer credential-b',
+      );
+    });
+
+    test('returns 503 with no upstream call when credential storage or KMS fails', async () => {
+      mockResolveLlmApiKey.mockRejectedValueOnce(new Error('KMS failed'));
       const app = createTestApp();
       const res = await app.request(chatRequest({ provider: 'google', prompt: 'Hello' }));
       const json = await res.json();
 
-      expect(res.status).toBe(400);
-      expect(json.error).toContain('Missing API key for Google provider');
+      expect(res.status).toBe(503);
+      expect(json).toEqual({ error: 'Credential service unavailable' });
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
-    test('uses the Google server-side key for authenticated chat', async () => {
-      (global.fetch as any).mockResolvedValueOnce(sseResponse(GEMINI_OK));
-
-      const app = createTestApp({ GOOGLE_API_KEY: 'server-side-key' });
-      const res = await app.request(chatRequest({ provider: 'google', prompt: 'Hello' }));
-
-      expect(res.status).toBe(200);
-      expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining('generativelanguage.googleapis.com'),
-        expect.objectContaining({
-          headers: expect.objectContaining({ 'x-goog-api-key': 'server-side-key' }),
-        }),
-      );
-    });
-
-    test('user key takes precedence over the Google server key', async () => {
-      (global.fetch as any).mockResolvedValueOnce(sseResponse(GEMINI_OK));
-
-      const app = createTestApp({ GOOGLE_API_KEY: 'server-side-key' });
-      const res = await app.request(
-        chatRequest({ provider: 'google', apiKey: 'user-key', prompt: 'Hello' }),
-      );
-
-      expect(res.status).toBe(200);
-      expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining('generativelanguage.googleapis.com'),
-        expect.objectContaining({
-          headers: expect.objectContaining({ 'x-goog-api-key': 'user-key' }),
-        }),
-      );
-    });
-
-    test('returns 400 for OpenRouter with neither user key nor server key', async () => {
+    test('rejects retired client apiKey before normalization or credential resolution', async () => {
+      const sentinel = 'sk-retired-client-key';
       const app = createTestApp();
-      const res = await app.request(chatRequest({ provider: 'openrouter', prompt: 'Hello' }));
-      const json = await res.json();
-
-      expect(res.status).toBe(400);
-      expect(json.error).toContain('Missing API key for OpenRouter provider');
-    });
-
-    test('uses the OpenRouter server-side key for authenticated chat', async () => {
-      (global.fetch as any).mockResolvedValueOnce(sseResponse(OPENROUTER_OK));
-
-      const app = createTestApp({ OPENROUTER_API_KEY: 'server-side-key' });
-      const res = await app.request(chatRequest({ provider: 'openrouter', prompt: 'Hello' }));
-
-      expect(res.status).toBe(200);
-      expect(global.fetch).toHaveBeenCalledWith(
-        'https://openrouter.ai/api/v1/chat/completions',
-        expect.objectContaining({
-          headers: expect.objectContaining({ Authorization: 'Bearer server-side-key' }),
-        }),
-      );
-    });
-
-    test('user key takes precedence over the OpenRouter server key', async () => {
-      (global.fetch as any).mockResolvedValueOnce(sseResponse(OPENROUTER_OK));
-
-      const app = createTestApp({ OPENROUTER_API_KEY: 'server-side-key' });
-      const res = await app.request(
-        chatRequest({ provider: 'openrouter', apiKey: 'user-key', prompt: 'Hello' }),
-      );
-
-      expect(res.status).toBe(200);
-      expect(global.fetch).toHaveBeenCalledWith(
-        'https://openrouter.ai/api/v1/chat/completions',
-        expect.objectContaining({
-          headers: expect.objectContaining({ Authorization: 'Bearer user-key' }),
-        }),
-      );
-    });
-
-    test('requires a user-provided key for OpenAI (no server fallback)', async () => {
-      const app = createTestApp();
-      const res = await app.request(
-        chatRequest({ provider: 'openai', model: 'gpt-6.1-sol', prompt: 'Hello' }),
+      const { result: res, logged } = await withConsoleCapture(() =>
+        app.request(chatRequest({ provider: 'google', prompt: 'Hello', apiKey: sentinel })),
       );
       const json = await res.json();
 
       expect(res.status).toBe(400);
-      expect(json.error).toContain('Missing API key for OpenAI provider');
-      expect(json.error).toContain('provide your own API key');
-      expect(global.fetch).not.toHaveBeenCalled();
-    });
-
-    test('requires a user-provided key for Anthropic (no server fallback)', async () => {
-      const app = createTestApp();
-      const res = await app.request(
-        chatRequest({ provider: 'anthropic', model: 'claude-opus-5-5', prompt: 'Hello' }),
-      );
-      const json = await res.json();
-
-      expect(res.status).toBe(400);
-      expect(json.error).toContain('Missing API key for Anthropic provider');
+      expect(json.error).toBe('apiKey: API keys must be configured in Settings');
+      expect(JSON.stringify(json)).not.toContain(sentinel);
+      expect(logged).not.toContain(sentinel);
+      expect(logged).not.toContain('ZodError');
+      expect(mockResolveLlmApiKey).not.toHaveBeenCalled();
       expect(global.fetch).not.toHaveBeenCalled();
     });
   });
@@ -310,7 +352,6 @@ describe('LLM Chat Route', () => {
       const res = await app.request(
         chatRequest({
           provider: 'google',
-          apiKey: 'test-key',
           prompt: 'Hello',
           temperature: 0.7,
         }),
@@ -333,9 +374,7 @@ describe('LLM Chat Route', () => {
       (global.fetch as any).mockResolvedValueOnce(sseResponse(GEMINI_OK_NO_USAGE));
 
       const app = createTestApp();
-      const res = await app.request(
-        chatRequest({ provider: 'google', apiKey: 'k', prompt: 'Hello' }),
-      );
+      const res = await app.request(chatRequest({ provider: 'google', prompt: 'Hello' }));
       const json = await res.json();
 
       expect(res.status).toBe(200);
@@ -354,7 +393,6 @@ describe('LLM Chat Route', () => {
       const res = await app.request(
         chatRequest({
           provider: 'google',
-          apiKey: 'k',
           prompt: 'Hello',
           maxTokens: 999999,
         }),
@@ -373,9 +411,7 @@ describe('LLM Chat Route', () => {
       (global.fetch as any).mockResolvedValueOnce(sseResponse(GEMINI_OK));
 
       const app = createTestApp();
-      await app.request(
-        chatRequest({ provider: 'google', apiKey: 'k', prompt: 'Hello', maxTokens: 512 }),
-      );
+      await app.request(chatRequest({ provider: 'google', prompt: 'Hello', maxTokens: 512 }));
 
       const [, init] = (global.fetch as any).mock.calls[0];
       // 512 caller budget + 2048 medium-effort reasoning headroom.
@@ -389,7 +425,6 @@ describe('LLM Chat Route', () => {
       const res = await app.request(
         chatRequest({
           provider: 'google',
-          apiKey: 'k',
           system: 'Be concise',
           prompt: 'This is ignored when messages exist',
           messages: [
@@ -420,7 +455,6 @@ describe('LLM Chat Route', () => {
       const res = await app.request(
         chatRequest({
           provider: 'openrouter',
-          apiKey: 'k',
           model: 'openai/gpt-oss-20b:free',
           prompt: 'Hello',
           referer: 'https://test.com',
@@ -455,9 +489,7 @@ describe('LLM Chat Route', () => {
       (global.fetch as any).mockResolvedValueOnce(sseResponse(OPENROUTER_OK));
 
       const app = createTestApp({ APP_NAME: 'Deployed Vela' });
-      const res = await app.request(
-        chatRequest({ provider: 'openrouter', apiKey: 'k', prompt: 'Hello' }),
-      );
+      const res = await app.request(chatRequest({ provider: 'openrouter', prompt: 'Hello' }));
       expect(res.status).toBe(200);
       expect(global.fetch).toHaveBeenCalledWith(
         'https://openrouter.ai/api/v1/chat/completions',
@@ -472,9 +504,7 @@ describe('LLM Chat Route', () => {
       // Without APP_NAME configured, the adapter's fixed title default applies.
       (global.fetch as any).mockResolvedValueOnce(sseResponse(OPENROUTER_OK));
       const app2 = createTestApp();
-      const res2 = await app2.request(
-        chatRequest({ provider: 'openrouter', apiKey: 'k', prompt: 'Hello' }),
-      );
+      const res2 = await app2.request(chatRequest({ provider: 'openrouter', prompt: 'Hello' }));
       expect(res2.status).toBe(200);
       expect(global.fetch).toHaveBeenCalledWith(
         'https://openrouter.ai/api/v1/chat/completions',
@@ -499,9 +529,7 @@ describe('LLM Chat Route', () => {
       (global.fetch as any).mockRejectedValueOnce(deadlineError);
 
       const app = createTestApp();
-      const res = await app.request(
-        chatRequest({ provider: 'google', apiKey: 'k', prompt: 'Hello' }),
-      );
+      const res = await app.request(chatRequest({ provider: 'google', prompt: 'Hello' }));
       const json = await res.json();
 
       expect(res.status).toBe(502);
@@ -514,9 +542,7 @@ describe('LLM Chat Route', () => {
       );
 
       const app = createTestApp();
-      const res = await app.request(
-        chatRequest({ provider: 'google', apiKey: 'bad-key', prompt: 'Hello' }),
-      );
+      const res = await app.request(chatRequest({ provider: 'google', prompt: 'Hello' }));
       const json = await res.json();
 
       expect(res.status).toBe(502);
@@ -533,9 +559,7 @@ describe('LLM Chat Route', () => {
       );
 
       const app = createTestApp();
-      const res = await app.request(
-        chatRequest({ provider: 'google', apiKey: 'k', prompt: 'Hello' }),
-      );
+      const res = await app.request(chatRequest({ provider: 'google', prompt: 'Hello' }));
       const json = await res.json();
 
       expect(res.status).toBe(502);
@@ -548,9 +572,7 @@ describe('LLM Chat Route', () => {
       );
 
       const app = createTestApp();
-      const res = await app.request(
-        chatRequest({ provider: 'openrouter', apiKey: 'k', prompt: 'Hello' }),
-      );
+      const res = await app.request(chatRequest({ provider: 'openrouter', prompt: 'Hello' }));
       const json = await res.json();
 
       expect(res.status).toBe(502);
@@ -565,9 +587,7 @@ describe('LLM Chat Route', () => {
         ]),
       );
       const app = createTestApp();
-      const res = await app.request(
-        chatRequest({ provider: 'openrouter', apiKey: 'k', prompt: 'Hello' }),
-      );
+      const res = await app.request(chatRequest({ provider: 'openrouter', prompt: 'Hello' }));
       const json = await res.json();
 
       expect(res.status).toBe(502);
@@ -577,9 +597,7 @@ describe('LLM Chat Route', () => {
       (global.fetch as any).mockResolvedValueOnce(
         sseResponse(['data: {"candidates":[{"finishReason":"ATTACKERSECRET-CODE"}]}\n\n']),
       );
-      const res2 = await app.request(
-        chatRequest({ provider: 'google', apiKey: 'k', prompt: 'Hello' }),
-      );
+      const res2 = await app.request(chatRequest({ provider: 'google', prompt: 'Hello' }));
       const json2 = await res2.json();
 
       expect(res2.status).toBe(502);
@@ -588,96 +606,6 @@ describe('LLM Chat Route', () => {
     });
   });
 
-  describe('Capabilities endpoint', () => {
-    const capabilitiesRequest = (headers: Record<string, string> = {}) =>
-      new Request('http://localhost/capabilities', {
-        method: 'GET',
-        headers: {
-          Authorization: 'Bearer valid-token',
-          ...headers,
-        },
-      });
-
-    test('rejects anonymous requests with 401', async () => {
-      const app = createTestApp({ GOOGLE_API_KEY: 'server-side-key' });
-      const res = await app.request(capabilitiesRequest({ Authorization: '' }));
-      const json = await res.json();
-
-      expect(res.status).toBe(401);
-      expect(json.error).toContain('Unauthorized');
-    });
-
-    test('rejects invalid or expired tokens with 401', async () => {
-      mockAuthConfig.validToken = false;
-      const app = createTestApp({ GOOGLE_API_KEY: 'server-side-key' });
-      const res = await app.request(capabilitiesRequest());
-      const json = await res.json();
-
-      expect(res.status).toBe(401);
-      expect(json.error).toContain('Unauthorized');
-    });
-
-    test('returns an empty list when no server keys are configured', async () => {
-      const app = createTestApp();
-      const res = await app.request(capabilitiesRequest());
-      const json = await res.json();
-
-      expect(res.status).toBe(200);
-      expect(json).toEqual({ serverKeyProviders: [] });
-    });
-
-    test('advertises Google and OpenRouter when both server keys are configured', async () => {
-      const app = createTestApp({
-        GOOGLE_API_KEY: 'g-secret',
-        OPENROUTER_API_KEY: 'or-secret',
-      });
-      const res = await app.request(capabilitiesRequest());
-      const json = await res.json();
-
-      expect(res.status).toBe(200);
-      expect(json.serverKeyProviders).toEqual(['google', 'openrouter']);
-      expect(JSON.stringify(json)).not.toContain('g-secret');
-      expect(JSON.stringify(json)).not.toContain('or-secret');
-      expect(Object.keys(json).sort()).toEqual(['serverKeyProviders']);
-    });
-
-    test('advertises only the configured subset', async () => {
-      const app = createTestApp({ OPENROUTER_API_KEY: 'or-secret' });
-      const res = await app.request(capabilitiesRequest());
-      const json = await res.json();
-
-      expect(res.status).toBe(200);
-      expect(json.serverKeyProviders).toEqual(['openrouter']);
-
-      const app2 = createTestApp({ GOOGLE_API_KEY: 'g-secret' });
-      const res2 = await app2.request(capabilitiesRequest());
-      const json2 = await res2.json();
-
-      expect(res2.status).toBe(200);
-      expect(json2.serverKeyProviders).toEqual(['google']);
-    });
-
-    test('treats empty-string server keys as unconfigured', async () => {
-      const app = createTestApp({ GOOGLE_API_KEY: '', OPENROUTER_API_KEY: 'or-secret' });
-      const res = await app.request(capabilitiesRequest());
-      const json = await res.json();
-
-      expect(res.status).toBe(200);
-      expect(json.serverKeyProviders).toEqual(['openrouter']);
-    });
-
-    test('never lists providers without a server-key path', async () => {
-      const app = createTestApp({
-        GOOGLE_API_KEY: 'g-secret',
-        OPENROUTER_API_KEY: 'or-secret',
-      });
-      const res = await app.request(capabilitiesRequest());
-      const json = await res.json();
-
-      expect(json.serverKeyProviders).not.toContain('openai');
-      expect(json.serverKeyProviders).not.toContain('anthropic');
-    });
-  });
 
   describe('CORS handling (unchanged, centralized)', () => {
     test('handles OPTIONS request without Origin by not setting Access-Control-Allow-Origin', async () => {
@@ -721,7 +649,7 @@ describe('LLM Chat Route', () => {
           'Content-Type': 'application/json',
           Origin: 'https://malicious.example.com',
         },
-        body: JSON.stringify({ provider: 'google', apiKey: 'test-key', prompt: 'Hello' }),
+        body: JSON.stringify({ provider: 'google', prompt: 'Hello' }),
       });
       const res = await app.request(req);
       const json = await res.json();

@@ -3,9 +3,9 @@ import {
   parseGeneratePronunciationRequest,
   parseGeneratePronunciationResponse,
   parseTtsApiErrorResponse,
-  parseTtsSettings,
+  parseTtsSelectionMetadata,
   type TtsApiErrorCode,
-  type TtsSettings,
+  type TtsSelectionMetadata,
 } from '@vela/common';
 import { MobileApiError, type MobileApiClient } from './mobile-api-client';
 
@@ -119,6 +119,7 @@ const STABLE_ERROR_CODE_MAP: Record<TtsApiErrorCode, MobileTtsErrorCode> = {
   tts_not_configured: 'not_configured',
   tts_invalid_provider_configuration: 'generation_failed',
   tts_settings_conflict: 'generation_failed',
+  tts_credential_service_unavailable: 'service_unavailable',
   tts_audio_service_unavailable: 'service_unavailable',
   tts_generation_timeout: 'generation_timeout',
   tts_generation_failed: 'generation_failed',
@@ -254,7 +255,7 @@ function detachOnAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
   });
 }
 
-function cacheKey(input: NormalizedInput, settings: TtsSettings): string {
+function cacheKey(input: NormalizedInput, settings: TtsSelectionMetadata): string {
   // `vocabularyId` and `text` are an immutable canonical pair in the backend.
   // This service validates non-empty text but deliberately does not include it
   // in the client cache identity or attempt to enforce that backend invariant.
@@ -377,20 +378,18 @@ export function createMobileTtsService(apiClient: MobileApiClient): MobileTtsSer
     const settingsStartedAt = Date.now();
     let settingsValue: unknown;
     try {
-      settingsValue = await apiClient.getJson('tts/settings');
+      settingsValue = await apiClient.getJson('tts/settings/selection');
     } catch (error) {
       throw mapApiError(error);
     }
     const settingsMs = Date.now() - settingsStartedAt;
 
-    let settings: TtsSettings;
+    let settings: TtsSelectionMetadata;
     try {
-      settings = parseTtsSettings(settingsValue);
+      settings = parseTtsSelectionMetadata(settingsValue);
     } catch {
       throw new MobileTtsError('invalid_response');
     }
-    if (!settings.hasApiKey) throw new MobileTtsError('not_configured');
-
     const key = cacheKey(input, settings);
     const cached = getCached(key);
     if (cached) {

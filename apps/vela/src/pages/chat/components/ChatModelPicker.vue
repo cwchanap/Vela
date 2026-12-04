@@ -70,11 +70,19 @@
       data-testid="chat-thinking-select"
     />
     <div
-      v-if="currentUnavailable"
+      v-if="availabilityMessage"
       class="chat-model-unavailable text-caption text-warning"
       data-testid="chat-model-unavailable"
     >
-      Model unavailable — add an API key in Settings or retry the availability check.
+      {{ availabilityMessage }}
+      <q-btn
+        v-if="credentialState === 'error' || hasPendingReply"
+        flat
+        dense
+        label="Retry"
+        data-testid="chat-retry-credential-status"
+        @click="emit('retry-credentials')"
+      />
     </div>
   </div>
 </template>
@@ -98,11 +106,15 @@ const props = defineProps<{
   options: LlmModelOption[];
   thinking?: LlmEffort | null;
   disabled?: boolean;
+  credentialState?: 'checking' | 'error' | 'ready';
+  providerConfigured?: boolean;
+  hasPendingReply?: boolean;
 }>();
 
 const emit = defineEmits<{
   'update:pair': [pair: LlmModelPair];
   'update:thinking': [effort: LlmEffort | null];
+  'retry-credentials': [];
 }>();
 
 const isCustomSelected = computed(() => props.pair?.provider === 'openrouter');
@@ -185,6 +197,16 @@ const thinkingModelValue = computed<LlmEffort | ''>({
 const currentUnavailable = computed(
   () => !!props.pair && !isPairAvailable(props.options, props.pair),
 );
+const availabilityMessage = computed(() => {
+  if (props.hasPendingReply)
+    return 'API key status could not be checked. Retry to continue the pending reply.';
+  if (props.credentialState === 'checking') return 'Checking saved API keys…';
+  if (props.credentialState === 'error') return 'API key status could not be checked.';
+  if (!currentUnavailable.value || !props.pair) return '';
+  return props.providerConfigured
+    ? `The selected ${providerLabel(props.pair.provider)} model is retired or unsupported. Pick another model.`
+    : `No API key saved for ${providerLabel(props.pair.provider)}. Add one in Settings.`;
+});
 
 // Provider sections render in the option slot at each group boundary; the
 // single OpenRouter custom entry is its own section. The item after a header

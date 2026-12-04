@@ -23,6 +23,7 @@
             dense
             emit-value
             map-options
+            :disable="isAuthenticated && !isReady"
             data-testid="llm-default-model-select"
           />
         </div>
@@ -41,52 +42,56 @@
             color="primary"
             label="Save default"
             :loading="savingDefault"
-            :disable="!isAuthenticated"
+            :disable="!isAuthenticated || !isReady"
             data-testid="llm-default-save"
             @click="saveDefault"
           />
         </div>
       </div>
-
-      <div class="text-caption q-mt-sm" :class="hasSelectionKey ? 'text-grey' : 'text-warning'">
-        Active: {{ selectionLabel }}
-        <template v-if="!hasSelectionKey && hasSelectionServerKey">
-          — Chat uses the server key; My Dictionaries requires your own
-          {{ selectionProviderLabel }} API key</template
-        >
-        <template
-          v-else-if="!hasSelectionKey && isAuthenticated && capabilitiesQuery.isPending?.value"
-        >
-          — Checking server key availability…</template
-        >
-        <template v-else-if="!hasSelectionKey && !capabilitiesQuery.isError.value">
-          — No API key saved for {{ selectionProviderLabel }}</template
-        >
-      </div>
-      <div
-        v-if="isAuthenticated && capabilitiesQuery.isError.value"
-        class="text-caption text-warning"
-        role="alert"
-      >
-        Server key availability could not be checked.
-        <q-btn
-          flat
-          dense
-          label="Retry"
-          data-testid="retry-capabilities"
-          @click="capabilitiesQuery.refetch()"
-        />
-      </div>
-      <div v-if="serverKeyProviderLabels.length" class="text-caption text-grey">
-        Server key available for chat: {{ serverKeyProviderLabels.join(', ') }}. My Dictionaries
-        uses only your saved API keys.
-      </div>
-      <div v-if="!isAuthenticated" class="text-caption text-grey">Sign in to save LLM settings</div>
-
-      <q-separator class="q-my-md" />
-
-      <LlmProviderCard v-for="provider in LLM_PROVIDERS" :key="provider" :provider="provider" />
     </template>
+    <div class="text-caption q-mt-sm" :class="selectionStatusClass">
+      Active: {{ selectionLabel }}
+      <template v-if="isAuthenticated && credentialStatusQuery.isPending.value">
+        — Checking saved API keys…</template
+      >
+      <template v-else-if="isAuthenticated && credentialStatusQuery.isError.value">
+        — API key status could not be checked</template
+      >
+      <template v-else-if="selectionIsRetired"> — Retired or unsupported model</template>
+      <template v-else-if="isAuthenticated && !selectionProviderConfigured">
+        — No API key saved for {{ selectionProviderLabel }}</template
+      >
+    </div>
+    <div
+      v-if="isAuthenticated && credentialStatusQuery.isError.value"
+      class="text-caption text-warning"
+      role="alert"
+    >
+      API key status could not be checked. Chat and dictionary sending are paused until this is
+      resolved.
+      <q-btn
+        flat
+        dense
+        label="Retry"
+        data-testid="retry-credential-status"
+        @click="credentialStatusQuery.refetch()"
+      />
+    </div>
+    <div v-if="!isAuthenticated" class="text-caption text-grey">Sign in to save LLM settings</div>
+
+    <q-separator class="q-my-md" />
+
+    <LlmProviderCard
+      v-for="provider in LLM_PROVIDERS"
+      :key="provider"
+      :provider="provider"
+      :credential-state="credentialStateFor(provider)"
+      :credential-generation="credentialStatusQuery.data?.value?.revocationGenerations?.[provider]"
+      :credential-metadata-ready="
+        isReady && !credentialStatusQuery.isFetching?.value && !credentialStatusQuery.isStale?.value
+      "
+      :preference-editable="llmFormState !== 'blocked'"
+    />
   </q-card>
 </template>
 
@@ -107,36 +112,43 @@ import {
   decodeModelValue,
   llmPairOption,
   pairToOptionValue,
+  registryModel,
 } from '@/utils/llmModelOptions';
-import { useServerKeyProviders } from '@/composables/queries/useServerKeyProviders';
+import { useConfiguredLlmProviders } from '@/composables/queries/useConfiguredLlmProviders';
 import LlmProviderCard from './LlmProviderCard.vue';
 
 const store = useLLMSettingsStore();
 const authStore = useAuthStore();
 const isAuthenticated = computed(() => authStore.isAuthenticated);
 
-// Editable forms mount only after a complete sanitized profile read. A missing
-// marker means this page code cannot safely describe or replace saved LLM
-// values, so it offers a reload instead of blank drafts. A null user with a
-// live session is handled by MainLayout's loading/retry page and never mounts
-// this section.
+// Only preference edits require a complete sanitized profile read; credential
+// controls use independent metadata and remain available during recovery.
 const llmFormState = computed<'signed-out' | 'blocked' | 'ready'>(() => {
   if (!authStore.session?.user || !authStore.user) return 'signed-out';
   return authStore.hasCompleteLlmSnapshot ? 'ready' : 'blocked';
 });
 
 const reloadPage = () => window.location.reload();
-const { capabilitiesQuery, serverKeyProviders } = useServerKeyProviders();
-const serverKeyProviderLabels = computed(() =>
-  serverKeyProviders.value.map((provider) => LLM_PROVIDER_REGISTRY[provider].label),
-);
+const { credentialStatusQuery, configuredProviders, isReady } = useConfiguredLlmProviders();
+
+const pairIsRetired = (pair: LlmModelPair) =>
+  pair.provider !== 'openrouter' &&
+  LLM_PROVIDER_REGISTRY[pair.provider].models !== undefined &&
+  registryModel(pair) === null;
+
+const retiredPairOption = (pair: LlmModelPair) => ({
+  ...llmPairOption(pair.provider, pair.model),
+  label: `${llmPairOption(pair.provider, pair.model).label} (retired)`,
+  disabled: true,
+});
 
 const defaultOptions = computed(() => {
-  const options = buildLlmModelOptions(store.llm.keys, serverKeyProviders.value);
+  const options = buildLlmModelOptions(configuredProviders.value);
   const { provider, model } = store.llm.defaultModel;
   const currentValue = pairToOptionValue(provider, model);
   if (!options.some((option) => option.value === currentValue)) {
-    options.push(llmPairOption(provider, model));
+    const pair = { provider, model };
+    options.push(pairIsRetired(pair) ? retiredPairOption(pair) : llmPairOption(provider, model));
   }
   const draft = draftPairValue.value;
   if (!options.some((option) => option.value === draft)) {
@@ -185,12 +197,22 @@ const selectionProviderLabel = computed(
 const selectionLabel = computed(
   () => `${selectionProviderLabel.value} • ${store.llm.defaultModel.model}`,
 );
-const hasSelectionKey = computed(() => !!store.llm.keys[store.llm.defaultModel.provider]);
-const hasSelectionServerKey = computed(() =>
-  serverKeyProviders.value.includes(store.llm.defaultModel.provider),
+const selectionProviderConfigured = computed(
+  () => isReady.value && configuredProviders.value.includes(store.llm.defaultModel.provider),
 );
+const selectionIsRetired = computed(() => pairIsRetired(store.llm.defaultModel));
+const selectionStatusClass = computed(() =>
+  isReady.value && (!selectionProviderConfigured.value || selectionIsRetired.value)
+    ? 'text-warning'
+    : 'text-grey',
+);
+const credentialStateFor = (provider: LlmProvider): 'unknown' | 'saved' | 'missing' => {
+  if (!isAuthenticated.value || !isReady.value) return 'unknown';
+  return configuredProviders.value.includes(provider) ? 'saved' : 'missing';
+};
 
 const saveDefault = async () => {
+  if (llmFormState.value === 'blocked') return;
   let pair: LlmModelPair;
   if (draftPairValue.value === OPENROUTER_CUSTOM_VALUE) {
     const model = customModelId.value.trim();
@@ -204,11 +226,16 @@ const saveDefault = async () => {
     }
     pair = { provider: 'openrouter', model };
   } else {
-    const separator = draftPairValue.value.indexOf('::');
-    pair = {
-      provider: draftPairValue.value.slice(0, separator) as LlmProvider,
-      model: draftPairValue.value.slice(separator + 2),
-    };
+    const decodedPair = decodeModelValue(draftPairValue.value);
+    if (!decodedPair) {
+      Notify.create({
+        type: 'negative',
+        message: 'Choose a valid model before saving',
+        position: 'top',
+      });
+      return;
+    }
+    pair = decodedPair;
   }
   const generation = authStore.sessionGeneration;
   const submittedValue = draftPairValue.value;

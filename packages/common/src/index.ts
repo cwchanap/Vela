@@ -17,6 +17,7 @@ export {
   chatKeys,
   dictionaryKeys,
   gameKeys,
+  llmKeys,
   progressKeys,
   savedSentencesKeys,
   srsKeys,
@@ -34,8 +35,14 @@ export {
   LLM_EFFORT_LEVELS,
   LLM_PROVIDER_REGISTRY,
   LLM_PROVIDERS,
+  isRevocationGeneration,
   MAX_LLM_THINKING_OVERRIDES,
+  parseExpectedGeneration,
+  parseLlmCredentialMutationResult,
+  parseLlmCredentialStatus,
   PREFERENCES_READ_CONTRACT,
+  type LlmCredentialMutationResult,
+  type LlmCredentialStatus,
   type LlmEffort,
   type LlmEvent,
   type LlmMessage,
@@ -46,6 +53,7 @@ export {
   type LlmProviderInfo,
   type LlmResponse,
   type LlmUsage,
+  type RevocationGeneration,
 } from './contracts/llm';
 
 // Export shared TTS contracts
@@ -55,6 +63,7 @@ export {
   parseGeneratePronunciationResponse,
   parseTtsApiErrorResponse,
   parseTtsAudioUrlResponse,
+  parseTtsSelectionMetadata,
   parseTtsSettings,
   resolveTtsSelection,
   TTS_PROVIDER_REGISTRY,
@@ -69,5 +78,6 @@ export {
   type TtsProvider,
   type TtsProviderInfo,
   type TtsSelection,
+  type TtsSelectionMetadata,
   type TtsSettings,
 } from './contracts/tts';

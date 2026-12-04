@@ -1,5 +1,15 @@
 import { z } from 'zod';
-import { LLM_PROVIDERS } from '@vela/common/contracts/llm';
+import { LLM_PROVIDERS, parseExpectedGeneration } from '@vela/common/contracts/llm';
+
+export function parseCredentialGeneration(value: unknown) {
+  // Status responses carry the generation as a JSON number; decimal strings
+  // above 53 bits stay supported for lossless clients.
+  try {
+    return parseExpectedGeneration(value);
+  } catch {
+    return undefined;
+  }
+}
 
 // Chat History Schemas
 export const ChatThreadModelSchema = z.object({
@@ -67,7 +77,7 @@ export const LLMBridgeRequestSchema = z
     maxTokens: z.number().int().positive().optional(),
     appName: z.string().optional(),
     referer: z.string().optional(),
-    apiKey: z.string().min(1).optional(),
+    apiKey: z.never({ error: 'API keys must be configured in Settings' }).optional(),
   })
   .refine((data) => (data.messages?.length ?? 0) > 0 || (data.prompt?.length ?? 0) > 0, {
     message: 'Either a nonempty prompt or messages must be provided',
@@ -82,11 +92,11 @@ export const AnalyzeSentenceRequestSchema = z.object({
   provider: z.enum(LLM_PROVIDERS, {
     error: (issue) =>
       typeof issue.input === 'string'
-        ? `Unsupported provider '${issue.input}'. Supported providers: ${LLM_PROVIDERS.join(', ')}.`
+        ? `Unsupported provider. Supported providers: ${LLM_PROVIDERS.join(', ')}.`
         : 'LLM provider is required',
   }),
   model: z.string('Invalid model').optional(),
-  apiKey: z.string('Invalid API key').optional(),
+  apiKey: z.never({ error: 'API keys must be configured in Settings' }).optional(),
   thinking: z.string('Invalid thinking').optional(),
 });
 

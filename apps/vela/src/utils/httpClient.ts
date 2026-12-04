@@ -6,6 +6,34 @@ export interface HttpError extends Error {
   status: number;
 }
 
+export class CredentialMutationOutcomeUnknown extends Error {
+  constructor() {
+    super(
+      'The credential change may still complete. Remove the saved key to fence an uncertain save; an uncertain removal may still erase a later save.',
+    );
+    this.name = 'CredentialMutationOutcomeUnknown';
+  }
+}
+
+export class CredentialMutationRejected extends Error {
+  status: number;
+
+  constructor(status: number, serverMessage?: string) {
+    const message =
+      status === 503
+        ? 'Credential service unavailable; no changes were made by this request. Please try again.'
+        : status === 401 || status === 403
+          ? 'Authentication required. Please sign in.'
+          : (serverMessage ??
+            (status === 409
+              ? 'Settings changed. Please refresh and try again.'
+              : 'Credential change rejected. Check your settings and try again.'));
+    super(message);
+    this.name = 'CredentialMutationRejected';
+    this.status = status;
+  }
+}
+
 /**
  * Normalize headers to a plain object to handle both Headers instances and plain objects
  */
@@ -76,11 +104,39 @@ async function getErrorMessage(res: Response): Promise<string> {
   return msg;
 }
 
+const submittedCredentialSecrets = (init: RequestInit | undefined): string[] => {
+  if (typeof init?.body !== 'string') return [];
+  try {
+    const parsed: unknown = JSON.parse(init.body);
+    if (!parsed || typeof parsed !== 'object' || !('apiKey' in parsed)) return [];
+    const apiKey = (parsed as { apiKey?: unknown }).apiKey;
+    if (typeof apiKey !== 'string' || apiKey.length === 0) return [];
+    return [...new Set([apiKey, apiKey.trim()])].filter((value) => value.length > 0);
+  } catch {
+    return [];
+  }
+};
+
+const credentialServerMessage = (
+  detail: string,
+  statusText: string,
+  init: RequestInit | undefined,
+): string | undefined => {
+  let message = detail.trim();
+  for (const secret of submittedCredentialSecrets(init)) {
+    message = message.split(secret).join('[redacted]');
+  }
+  if (!message || message === statusText) return undefined;
+  return message.slice(0, 500);
+};
+
 async function fetchJsonWithTimeout<T>(
   input: RequestInfo,
   init: RequestInit | undefined,
   headers: Record<string, string>,
   timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+  credentialMutation = false,
+  dispatchGuard?: () => boolean,
 ): Promise<T> {
   const controller = new AbortController();
   // A Request input carries its own signal; an init signal overrides it per
@@ -116,9 +172,11 @@ async function fetchJsonWithTimeout<T>(
   }, timeoutMs);
 
   try {
+    if (dispatchGuard && !dispatchGuard()) throw new Error(ACCOUNT_CHANGED_MESSAGE);
     const res = await Promise.race([
       fetch(input, {
         ...init,
+        ...(credentialMutation ? { redirect: 'error' as const } : {}),
         signal: controller.signal,
         headers,
       }),
@@ -126,8 +184,28 @@ async function fetchJsonWithTimeout<T>(
     ]);
 
     if (!res.ok) {
+      if (credentialMutation) {
+        if (res.status >= 400 && res.status < 500 && res.status !== 408) {
+          const detail = await Promise.race([getErrorMessage(res), abortPromise]);
+          throw new CredentialMutationRejected(
+            res.status,
+            credentialServerMessage(detail, res.statusText, init),
+          );
+        }
+        if (res.status === 503 && isJsonResponse(res)) {
+          const body = await Promise.race([res.json().catch(() => null), abortPromise]);
+          if (body && typeof body === 'object' && body.mutationOutcome === 'not_started') {
+            throw new CredentialMutationRejected(503);
+          }
+        }
+        throw new CredentialMutationOutcomeUnknown();
+      }
       const msg = await Promise.race([getErrorMessage(res), abortPromise]);
       throw createHttpError(msg, res.status);
+    }
+
+    if (credentialMutation && res.status !== 200) {
+      throw new CredentialMutationOutcomeUnknown();
     }
 
     return await Promise.race([readJsonResponse<T>(res), abortPromise]);
@@ -169,11 +247,15 @@ async function getAuthSession(): Promise<{
       },
       userId: typeof idToken?.payload?.sub === 'string' ? idToken?.payload?.sub : null,
     };
-  } catch (error) {
-    // Log only sanitized error info to avoid leaking sensitive session data
-    const errorName = error instanceof Error ? error.name : 'Unknown error';
-    console.error('Failed to get auth token:', errorName);
+  } catch {
+    console.error('Failed to get auth token');
     throw new Error('Authentication required. Please sign in.');
+  }
+}
+
+function assertExpectedUser(userId: string | null, expectedUserId?: string) {
+  if (expectedUserId !== undefined && userId !== expectedUserId) {
+    throw new Error(ACCOUNT_CHANGED_MESSAGE);
   }
 }
 
@@ -182,8 +264,9 @@ async function getAuthSession(): Promise<{
  * non-JSON transports (e.g. the SSE dictionary stream) that cannot use
  * httpJsonAuth because they must read the response body incrementally.
  */
-export async function getAuthHeaders(): Promise<Record<string, string>> {
-  const { headers } = await getAuthSession();
+export async function getAuthHeaders(expectedUserId?: string): Promise<Record<string, string>> {
+  const { headers, userId } = await getAuthSession();
+  assertExpectedUser(userId, expectedUserId);
   return headers;
 }
 
@@ -193,6 +276,20 @@ export function isAccountChangedError(error: unknown): boolean {
   return error instanceof Error && error.message === ACCOUNT_CHANGED_MESSAGE;
 }
 
+export function credentialMutationErrorMessage(error: unknown, fallback: string): string {
+  if (
+    error instanceof CredentialMutationOutcomeUnknown ||
+    error instanceof CredentialMutationRejected
+  ) {
+    return error.message;
+  }
+  if (isAccountChangedError(error)) return ACCOUNT_CHANGED_MESSAGE;
+  if (error instanceof Error && error.message === 'Authentication required. Please sign in.') {
+    return 'Authentication required. Please sign in.';
+  }
+  return fallback;
+}
+
 /**
  * Make an authenticated JSON request
  */
@@ -200,6 +297,8 @@ export async function httpJsonAuth<T = unknown>(
   input: RequestInfo,
   init?: RequestInit,
   expectedUserId?: string,
+  credentialMutation = false,
+  dispatchGuard?: () => boolean,
 ): Promise<T> {
   const { headers: authHeaders, userId } = await getAuthSession();
 
@@ -209,8 +308,24 @@ export async function httpJsonAuth<T = unknown>(
 
   const normalizedHeaders = normalizeHeaders(init?.headers);
 
-  return fetchJsonWithTimeout<T>(input, init, {
-    ...authHeaders,
-    ...normalizedHeaders,
-  });
+  try {
+    return await fetchJsonWithTimeout<T>(
+      input,
+      init,
+      { ...authHeaders, ...normalizedHeaders },
+      DEFAULT_HTTP_TIMEOUT_MS,
+      credentialMutation,
+      dispatchGuard,
+    );
+  } catch (error) {
+    if (
+      credentialMutation &&
+      !isAccountChangedError(error) &&
+      !(error instanceof CredentialMutationRejected) &&
+      !(error instanceof CredentialMutationOutcomeUnknown)
+    ) {
+      throw new CredentialMutationOutcomeUnknown();
+    }
+    throw error;
+  }
 }

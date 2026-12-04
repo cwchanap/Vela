@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { flushPromises } from '@vue/test-utils';
 import { ref } from 'vue';
-import { QueryClient } from '@tanstack/vue-query';
+import { QueryClient, focusManager, onlineManager } from '@tanstack/vue-query';
 import { chatKeys } from '@vela/common';
 import { withQueryClient } from '@/test-utils/withQueryClient';
 import type { ChatThreadModelDTO, ChatThreadSummaryDTO } from '@/services/chatHistoryService';
@@ -100,6 +100,8 @@ describe('useChatThreads', () => {
       cleanup();
       cleanup = undefined;
     }
+    onlineManager.setOnline(true);
+    focusManager.setFocused(undefined);
   });
 
   describe('useChatThreads query', () => {
@@ -563,6 +565,56 @@ describe('useChatThreads', () => {
       expect(
         queryClient.getQueryData<ChatThreadSummaryDTO[]>(threadsKey(userA))![0]!.lastLlmAt,
       ).toBe(999);
+    });
+
+    it('fails a save fast while hidden and offline instead of pausing a retry', async () => {
+      signIn(userA);
+      // The first attempt is on the wire when the tab hides and the
+      // connection drops; the production client's retry would pause on the
+      // unconditional focus gate and only resume on reconnect.
+      let rejectFirst!: (_reason?: unknown) => void;
+      const firstAttempt = new Promise<never>((_res, rej) => {
+        rejectFirst = rej;
+      });
+      mockSaveChatMessage.mockImplementationOnce(() => firstAttempt);
+      const { useSaveChatMessage } = await import('./useChatThreads');
+      const { result, cleanup: qcCleanup } = withQueryClient(
+        () => useSaveChatMessage(),
+        retryClient(),
+      );
+      cleanup = qcCleanup;
+
+      const pending = result.mutateAsync({
+        threadId: 't-1',
+        userId: 'user-a',
+        message: 'hello',
+        isUser: true,
+      });
+      // Capture the settlement eagerly: the mutation rejects as soon as the
+      // attempt fails, before the assertions below run.
+      const outcome = pending.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      await flushPromises();
+      expect(mockSaveChatMessage).toHaveBeenCalledTimes(1);
+
+      focusManager.setFocused(false);
+      onlineManager.setOnline(false);
+      rejectFirst(new Error('connection reset'));
+      // Hidden and offline, the failed attempt must settle the mutation at
+      // once: a retried save pauses on the unconditional focus gate and only
+      // a reconnect resumes it — refocusing while still offline cannot.
+      const error = await Promise.race([
+        outcome,
+        new Promise<Error>((resolve) =>
+          setTimeout(() => resolve(new Error('save paused instead of failing')), 1000),
+        ),
+      ]);
+      focusManager.setFocused(true);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe('connection reset');
+      expect(mockSaveChatMessage).toHaveBeenCalledTimes(1);
     });
   });
 

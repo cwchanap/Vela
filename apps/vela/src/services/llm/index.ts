@@ -1,28 +1,36 @@
 import { getApiUrl } from '../../utils/api';
-import { getAuthHeaders, httpJsonAuth } from '../../utils/httpClient';
-import type { LlmEffort, LlmMessage, LlmProvider, LlmResponse } from '@vela/common';
+import {
+  CredentialMutationOutcomeUnknown,
+  CredentialMutationRejected,
+  getAuthHeaders,
+  httpJsonAuth,
+} from '../../utils/httpClient';
+import type {
+  LlmCredentialMutationResult,
+  LlmCredentialStatus,
+  LlmEffort,
+  LlmMessage,
+  LlmProvider,
+  LlmResponse,
+  RevocationGeneration,
+} from '@vela/common';
+import { isRevocationGeneration, parseLlmCredentialStatus } from '@vela/common';
 
 /** One non-stream chat generation against the authenticated /llm-chat route. */
 export interface GenerateInput {
   provider: LlmProvider;
   model?: string | undefined;
-  apiKey?: string | undefined;
   system?: string | undefined;
   /** Explicit native effort; the backend applies its default when omitted. */
   thinking?: LlmEffort | undefined;
   messages: LlmMessage[];
 }
 
-export interface LlmCapabilities {
-  serverKeyProviders: LlmProvider[];
-}
-
-/** Provider/model/key snapshot sent with every dictionary analysis request. */
+/** Provider/model/options snapshot sent with every dictionary analysis request. */
 export interface AnalyzeSentenceInput {
   sentence: string;
   provider: LlmProvider;
   model?: string | undefined;
-  apiKey?: string | undefined;
   thinking?: LlmEffort | undefined;
   /** Cancels the upstream stream; superseded asks abort the previous one. */
   signal?: AbortSignal | undefined;
@@ -34,12 +42,76 @@ export type AnalysisFrame =
   | { type: 'chunk'; text: string };
 
 /**
- * Stateless browser LLM transport: every call carries its own
- * provider/model/apiKey snapshot — there is no mutable global provider.
+ * Stateless browser LLM transport: ordinary generation/analysis calls carry
+ * only provider/model/options; credentials stay server-side.
  */
 export const llmClient = {
-  async capabilities(): Promise<LlmCapabilities> {
-    return httpJsonAuth<LlmCapabilities>(getApiUrl('llm-chat/capabilities'));
+  async credentialStatus(expectedUserId?: string): Promise<LlmCredentialStatus> {
+    const payload = await httpJsonAuth<unknown>(
+      getApiUrl('credentials/llm'),
+      undefined,
+      expectedUserId,
+    );
+    return parseLlmCredentialStatus(payload);
+  },
+
+  async saveCredential(
+    provider: LlmProvider,
+    apiKey: string,
+    expectedGeneration: RevocationGeneration,
+    expectedUserId?: string,
+    dispatchGuard?: () => boolean,
+  ): Promise<LlmCredentialMutationResult> {
+    if (!isRevocationGeneration(expectedGeneration)) throw new CredentialMutationRejected(400);
+    const result = await httpJsonAuth<unknown>(
+      getApiUrl(`credentials/llm/${provider}`),
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          apiKey,
+          expectedGeneration: expectedGeneration === null ? null : String(expectedGeneration),
+        }),
+      },
+      expectedUserId,
+      true,
+      dispatchGuard,
+    );
+    if (
+      !result ||
+      typeof result !== 'object' ||
+      !('provider' in result) ||
+      result.provider !== provider ||
+      !('configured' in result) ||
+      result.configured !== true
+    ) {
+      throw new CredentialMutationOutcomeUnknown();
+    }
+    return { provider, configured: true };
+  },
+
+  async removeCredential(
+    provider: LlmProvider,
+    expectedUserId?: string,
+    dispatchGuard?: () => boolean,
+  ): Promise<LlmCredentialMutationResult> {
+    const result = await httpJsonAuth<unknown>(
+      getApiUrl(`credentials/llm/${provider}`),
+      { method: 'DELETE' },
+      expectedUserId,
+      true,
+      dispatchGuard,
+    );
+    if (
+      !result ||
+      typeof result !== 'object' ||
+      !('provider' in result) ||
+      result.provider !== provider ||
+      !('configured' in result) ||
+      result.configured !== false
+    ) {
+      throw new CredentialMutationOutcomeUnknown();
+    }
+    return { provider, configured: false };
   },
 
   async generate(input: GenerateInput, expectedUserId?: string): Promise<LlmResponse> {
@@ -62,8 +134,9 @@ export const llmClient = {
   async analyzeSentenceStream(
     input: AnalyzeSentenceInput,
     onEvent: (_frame: AnalysisFrame) => void,
+    expectedUserId?: string,
   ): Promise<void> {
-    const headers = await getAuthHeaders();
+    const headers = await getAuthHeaders(expectedUserId);
     const { signal, ...body } = input;
     const response = await fetch(getApiUrl('my-dictionaries/analyze'), {
       method: 'POST',

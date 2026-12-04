@@ -10,6 +10,7 @@ vi.mock('../../config', () => ({
 
 import { fetchAuthSession } from 'aws-amplify/auth';
 import { llmClient, describeLlmError, type AnalysisFrame } from './index';
+import { CredentialMutationOutcomeUnknown } from '../../utils/httpClient';
 
 const mockFetchAuthSession = vi.mocked(fetchAuthSession);
 
@@ -64,7 +65,6 @@ describe('llmClient.generate', () => {
     const result = await llmClient.generate({
       provider: 'google',
       model: 'gemini-3.8-flash',
-      apiKey: 'user-key',
       system: 'You are helpful',
       messages: [{ role: 'user', content: 'Hello' }],
     });
@@ -78,13 +78,14 @@ describe('llmClient.generate', () => {
       Authorization: 'Bearer mock-id-token',
       'Content-Type': 'application/json',
     });
-    expect(JSON.parse(String(init.body))).toEqual({
+    const body = JSON.parse(String(init.body));
+    expect(body).toEqual({
       provider: 'google',
       model: 'gemini-3.8-flash',
-      apiKey: 'user-key',
       system: 'You are helpful',
       messages: [{ role: 'user', content: 'Hello' }],
     });
+    expect(body).not.toHaveProperty('apiKey');
   });
 
   it('forwards the optional thinking field when provided', async () => {
@@ -159,7 +160,6 @@ describe('llmClient.generate', () => {
       llmClient.generate(
         {
           provider: 'google',
-          apiKey: 'a-secret-key',
           messages: [{ role: 'user', content: 'A transcript' }],
         },
         'user-a',
@@ -192,7 +192,7 @@ describe('llmClient.generate', () => {
   });
 });
 
-describe('llmClient.capabilities', () => {
+describe('llmClient.credentialStatus', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
   let originalFetch: typeof global.fetch;
 
@@ -210,18 +210,21 @@ describe('llmClient.capabilities', () => {
     vi.resetAllMocks();
   });
 
-  it('sends an authenticated GET to the capabilities endpoint and returns the payload', async () => {
+  it('sends an authenticated GET to the credential-status endpoint and returns the payload', async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       headers: new Headers({ 'content-type': 'application/json' }),
-      json: async () => ({ serverKeyProviders: ['google', 'openrouter'] }),
+      json: async () => ({
+        configuredProviders: ['google', 'openrouter'],
+        revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+      }),
     });
 
-    const result = await llmClient.capabilities();
+    const result = await llmClient.credentialStatus();
 
-    expect(result.serverKeyProviders).toEqual(['google', 'openrouter']);
+    expect(result.configuredProviders).toEqual(['google', 'openrouter']);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe('http://localhost:9005/api/llm-chat/capabilities');
+    expect(url).toBe('http://localhost:9005/api/credentials/llm');
     expect(init.method ?? 'GET').toBe('GET');
     expect(init.headers).toMatchObject({ Authorization: 'Bearer mock-id-token' });
   });
@@ -234,11 +237,116 @@ describe('llmClient.capabilities', () => {
       json: async () => ({ error: 'Unauthorized' }),
     });
 
-    const error = await llmClient.capabilities().catch((e) => e);
+    const error = await llmClient.credentialStatus().catch((e) => e);
 
     expect(error).toBeInstanceOf(Error);
     expect(error.message).toBe('Unauthorized');
     expect(error.status).toBe(401);
+  });
+
+  it('rejects a malformed 200 credential-status payload', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ configuredProviders: ['google'] }),
+    });
+
+    await expect(llmClient.credentialStatus()).rejects.toThrow(
+      'invalid_llm_credential_status:revocationGenerations',
+    );
+  });
+});
+
+describe('llm credential mutation acknowledgements', () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+  let originalFetch: typeof global.fetch;
+  beforeEach(() => {
+    originalFetch = global.fetch;
+    fetchMock = vi.fn();
+    global.fetch = fetchMock as unknown as typeof global.fetch;
+    mockFetchAuthSession.mockResolvedValue({
+      tokens: { idToken: { toString: () => 'mock-id-token' } },
+    } as Awaited<ReturnType<typeof fetchAuthSession>>);
+  });
+  afterEach(() => {
+    global.fetch = originalFetch;
+    vi.resetAllMocks();
+  });
+
+  it.each(['save', 'remove'] as const)('refuses redirects for LLM %s', async (operation) => {
+    fetchMock.mockRejectedValueOnce(new Error('synthetic-key'));
+    const result =
+      operation === 'save'
+        ? llmClient.saveCredential('google', 'synthetic-key', null)
+        : llmClient.removeCredential('google');
+    const error = await result.catch((value) => value);
+    expect(error).toBeInstanceOf(CredentialMutationOutcomeUnknown);
+    expect(error.message).not.toContain('synthetic-key');
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ redirect: 'error' });
+  });
+
+  it.each([
+    ['save', true],
+    ['remove', false],
+  ])(
+    'treats a matching 202 %s acknowledgement as an unknown outcome',
+    async (operation, configured) => {
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ provider: 'google', configured }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      const result =
+        operation === 'save'
+          ? llmClient.saveCredential('google', 'synthetic-key', null)
+          : llmClient.removeCredential('google');
+      await expect(result).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+    },
+  );
+
+  it('accepts only the expected provider and configured state for save and remove', async () => {
+    for (const body of [
+      null,
+      {},
+      { provider: 'openai', configured: true },
+      { provider: 'google', configured: false },
+    ]) {
+      fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => body });
+      await expect(
+        llmClient.saveCredential('google', 'submitted-key-sentinel', null),
+      ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+    }
+    for (const body of [
+      {},
+      { provider: 'google', configured: true },
+      { provider: 'openai', configured: false },
+    ]) {
+      fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => body });
+      await expect(llmClient.removeCredential('google')).rejects.toBeInstanceOf(
+        CredentialMutationOutcomeUnknown,
+      );
+    }
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ provider: 'google', configured: true }),
+    });
+    await expect(llmClient.saveCredential('google', 'synthetic', null)).resolves.toEqual({
+      provider: 'google',
+      configured: true,
+    });
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ provider: 'google', configured: false }),
+    });
+    await expect(llmClient.removeCredential('google')).resolves.toEqual({
+      provider: 'google',
+      configured: false,
+    });
   });
 });
 
@@ -268,7 +376,6 @@ describe('llmClient.analyzeSentenceStream', () => {
         sentence: '日本語を勉強しています',
         provider: 'google',
         model: 'gemini-3.8-flash',
-        apiKey: 'user-key',
       },
       (frame) => events.push(frame),
     );
@@ -285,12 +392,35 @@ describe('llmClient.analyzeSentenceStream', () => {
       Authorization: 'Bearer mock-id-token',
       'Content-Type': 'application/json',
     });
-    expect(JSON.parse(String(init.body))).toEqual({
+    const body = JSON.parse(String(init.body));
+    expect(body).toEqual({
       sentence: '日本語を勉強しています',
       provider: 'google',
       model: 'gemini-3.8-flash',
-      apiKey: 'user-key',
     });
+    expect(body).not.toHaveProperty('apiKey');
+  });
+
+  it('binds deferred token acquisition to the initiating subject before any analysis request', async () => {
+    let resolveSession!: (_value: Awaited<ReturnType<typeof fetchAuthSession>>) => void;
+    mockFetchAuthSession.mockImplementation(
+      () => new Promise((resolve) => (resolveSession = resolve)),
+    );
+    fetchMock.mockResolvedValueOnce(sseResponse(['data: {"type":"done"}\n\n']));
+
+    const streamPromise = llmClient.analyzeSentenceStream(
+      { sentence: '日本語', provider: 'google' },
+      () => {},
+      'user-a',
+    );
+    resolveSession({
+      tokens: {
+        idToken: { toString: () => 'user-b-token', payload: { sub: 'user-b' } },
+      },
+    } as Awaited<ReturnType<typeof fetchAuthSession>>);
+
+    await expect(streamPromise).rejects.toThrow('Account changed during request');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('forwards an explicit thinking override in the request body', async () => {
@@ -301,7 +431,6 @@ describe('llmClient.analyzeSentenceStream', () => {
         sentence: '日本語',
         provider: 'google',
         model: 'gemini-3.8-flash',
-        apiKey: 'user-key',
         thinking: 'high',
       },
       () => {},
@@ -423,15 +552,12 @@ describe('llmClient.analyzeSentenceStream', () => {
       ok: false,
       status: 400,
       headers: new Headers({ 'content-type': 'application/json' }),
-      json: async () => ({ error: 'Missing API key for Anthropic provider.' }),
+      json: async () => ({ error: 'LLM API key not configured. Add a key in Settings.' }),
     });
 
     await expect(
-      llmClient.analyzeSentenceStream(
-        { sentence: 's', provider: 'anthropic', apiKey: '' },
-        () => {},
-      ),
-    ).rejects.toThrow('Missing API key for Anthropic provider.');
+      llmClient.analyzeSentenceStream({ sentence: 's', provider: 'anthropic' }, () => {}),
+    ).rejects.toThrow('LLM API key not configured. Add a key in Settings.');
   });
 
   it('rejects when there is no response body', async () => {

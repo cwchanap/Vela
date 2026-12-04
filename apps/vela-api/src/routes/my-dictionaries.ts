@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { LLM_PROVIDER_REGISTRY, type LlmEvent, type LlmProvider } from '@vela/common/contracts/llm';
+import { type LlmEvent, type LlmProvider } from '@vela/common/contracts/llm';
 import { myDictionaries } from '../dynamodb';
 import type { Env } from '../types';
 import { requireAuth, type AuthContext } from '../middleware/auth';
@@ -8,6 +8,8 @@ import { createLlmProvider } from '../llm/factory';
 import { normalizeLlmRequest } from '../llm/normalize';
 import { DICTIONARY_MAX_TOKENS } from '../llm/types';
 import { AnalyzeSentenceRequestSchema } from '../validation';
+import { resolveLlmApiKey } from '../credentials';
+import { sanitizeError } from '../utils/sanitize-error';
 
 const app = new Hono<{ Bindings: Env } & AuthContext>();
 
@@ -207,12 +209,7 @@ app.delete('/:sentenceId', async (c) => {
 app.post('/analyze', async (c) => {
   try {
     const authenticatedUserId = c.get('userId');
-    const authenticatedUserEmail = c.get('userEmail');
-
-    // Keep backward compatibility for existing dictionary records keyed by email.
-    const dictionaryUserId = authenticatedUserEmail || authenticatedUserId;
-
-    if (!dictionaryUserId) {
+    if (!authenticatedUserId) {
       return c.json({ error: 'Unauthorized' }, 401);
     }
 
@@ -256,7 +253,7 @@ app.post('/analyze', async (c) => {
       const issue = parsed.error.issues[0];
       return c.json({ error: issue?.message ?? 'Invalid request' }, 400);
     }
-    const { sentence, provider, model, apiKey, thinking } = parsed.data;
+    const { sentence, provider, model, thinking } = parsed.data;
 
     // Same shared normalizer as chat: registry provider/model validation and a
     // single system + user turn. The analysis prompt itself is unchanged.
@@ -279,11 +276,21 @@ app.post('/analyze', async (c) => {
       messages,
     } = normalized.value;
 
-    // Dictionary analysis keeps its stricter credential policy: a user key is
-    // required on every provider; there is no server-key fallback (unlike chat).
-    if (typeof apiKey !== 'string' || apiKey.length === 0) {
+    let apiKey: string | null;
+    try {
+      // Credentials are scoped to the verified Cognito subject. The email-first
+      // dictionaryUserId above is only for legacy dictionary row ownership.
+      apiKey = await resolveLlmApiKey(authenticatedUserId, llmProvider);
+    } catch (error) {
+      console.error('Resolve LLM credential failed', sanitizeError(error, 'credential_resolve'));
+      return c.json({ error: 'Credential service unavailable' }, 503);
+    }
+    if (!apiKey) {
       return c.json(
-        { error: `Missing API key for ${LLM_PROVIDER_REGISTRY[llmProvider].label} provider` },
+        {
+          error: 'LLM API key not configured. Add a key in Settings.',
+          code: 'llm_not_configured',
+        },
         400,
       );
     }
@@ -317,8 +324,8 @@ app.post('/analyze', async (c) => {
       }),
       { headers: analysisSseHeaders(originCheck) },
     );
-  } catch (error: any) {
-    console.error('Error analyzing sentence:', error);
+  } catch (error) {
+    console.error('Error analyzing sentence', sanitizeError(error, 'unexpected'));
     return c.json({ error: 'Failed to analyze sentence' }, 500);
   }
 });

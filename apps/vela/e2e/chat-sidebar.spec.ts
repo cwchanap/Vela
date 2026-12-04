@@ -52,6 +52,7 @@ const sendAndWaitForThread = async (page: Page, text: string) => {
 
 const runConversationLifecycle = async (page: Page, apiMock: MockApi, mobile: boolean) => {
   apiMock.seedProfile(SYNTHETIC_USER_A);
+  apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
   await gotoChat(page);
 
   await expectGlobalNav(page, mobile);
@@ -256,10 +257,6 @@ test.describe('Chat sidebar - desktop (1280px)', () => {
   });
 });
 
-const GOOGLE_KEY = 'e2e-google-key-0001';
-const ANTHROPIC_KEY = 'e2e-anthropic-key-0001';
-const OPENROUTER_KEY = 'e2e-openrouter-key-0001';
-
 const chooseModel = async (page: Page, label: string) => {
   await page.getByTestId('chat-model-select').click();
   await page.getByRole('option', { name: label, exact: true }).click();
@@ -275,11 +272,15 @@ const transcriptTexts = (page: Page) =>
 
 const llmPreferences = (defaultModel: { provider: string; model: string }) => ({
   llm: {
-    keys: { google: GOOGLE_KEY, anthropic: ANTHROPIC_KEY, openrouter: OPENROUTER_KEY },
     thinking: {},
     defaultModel,
   },
 });
+
+// Chat sends are gated client-side by configured credential metadata: seed the
+// same providers the removed key-based fixture implied.
+const seedChatCredentials = (apiMock: MockApi) =>
+  apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google', 'anthropic', 'openrouter']);
 
 test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
   test.use({ viewport: DESKTOP });
@@ -292,6 +293,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
     );
+    seedChatCredentials(apiMock);
     await gotoChat(page);
 
     await expect(page.getByTestId('chat-model-select')).toHaveValue('Google — gemini-3.8-flash');
@@ -306,7 +308,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
     expect(chatBody.provider).toBe('anthropic');
     expect(chatBody.model).toBe('claude-opus-5-5');
-    expect(chatBody.apiKey).toBe(ANTHROPIC_KEY);
+    expect(chatBody).not.toHaveProperty('apiKey');
 
     await expect(page.locator('.chat-container')).toContainText('Mock AI reply');
     // A fresh chat has no thread row yet: the first user save pins the model.
@@ -323,6 +325,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
     );
+    seedChatCredentials(apiMock);
     const now = Date.now();
     apiMock.seedThread(SYNTHETIC_USER_A, {
       ThreadId: 'legacy-thread',
@@ -374,7 +377,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
     expect(chatBody.provider).toBe('anthropic');
     expect(chatBody.model).toBe('claude-opus-5-5');
-    expect(chatBody.apiKey).toBe(ANTHROPIC_KEY);
+    expect(chatBody).not.toHaveProperty('apiKey');
     // The request carries the full ordered history, not just the latest turn.
     expect(chatBody.messages).toEqual([
       { role: 'assistant', content: GREETING_MESSAGE },
@@ -425,6 +428,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'anthropic', model: 'claude-opus-5-5' }),
     );
+    seedChatCredentials(apiMock);
     const now = Date.now();
     const seedCacheThread = (
       threadId: string,
@@ -500,6 +504,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'anthropic', model: 'claude-opus-5-5' }),
     );
+    seedChatCredentials(apiMock);
     apiMock.chatUsage = {
       inputTokens: 10,
       outputTokens: 6,
@@ -508,18 +513,20 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     };
     await gotoChat(page);
 
-    const assistantSaveRequest = page.waitForRequest(
-      (r) =>
-        r.url().includes('/api/chat-history/save') &&
-        r.method() === 'POST' &&
-        (r.postDataJSON() as Record<string, unknown> | null)?.is_user === false,
-    );
+    const assistantSaveDone = () =>
+      page.waitForResponse(
+        (r) =>
+          r.url().includes('/api/chat-history/save') &&
+          r.request().method() === 'POST' &&
+          (r.request().postDataJSON() as Record<string, unknown> | null)?.is_user === false,
+      );
+    const firstSaveDone = assistantSaveDone();
     await page.getByTestId('llm-chat-input').fill('Warm this thread');
     await page.getByTestId('llm-chat-send').click();
     await expect(page.locator('.chat-container')).toContainText('Mock AI reply');
 
     // Positive usage rode the existing assistant save (no extra HTTP call).
-    const firstAssistantSave = (await assistantSaveRequest).postDataJSON() as Record<
+    const firstAssistantSave = (await firstSaveDone).request().postDataJSON() as Record<
       string,
       unknown
     >;
@@ -533,13 +540,6 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     // A zero-cache response omits lastLlmAt so the same transaction REMOVEs
     // the evidence this thread still carries. Await the save response so the
     // fixture row mutation has settled before asserting removal.
-    const assistantSaveDone = () =>
-      page.waitForResponse(
-        (r) =>
-          r.url().includes('/api/chat-history/save') &&
-          r.request().method() === 'POST' &&
-          (r.request().postDataJSON() as Record<string, unknown> | null)?.is_user === false,
-      );
     apiMock.chatUsage = {
       inputTokens: 5,
       outputTokens: 7,
@@ -599,6 +599,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
     );
+    seedChatCredentials(apiMock);
     await gotoChat(page);
 
     await chooseModel(page, 'OpenRouter (custom ID)');
@@ -617,7 +618,7 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
     expect(chatBody.provider).toBe('openrouter');
     expect(chatBody.model).toBe('vendor-x/custom-y');
-    expect(chatBody.apiKey).toBe(OPENROUTER_KEY);
+    expect(chatBody).not.toHaveProperty('apiKey');
     expect(chatBody).not.toHaveProperty('thinking');
 
     await expect(page.locator('.chat-container')).toContainText('Mock AI reply');
@@ -625,28 +626,74 @@ test.describe('Chat model picker and cache reminder - desktop (1280px)', () => {
     expect(userSave?.model).toEqual({ provider: 'openrouter', model: 'vendor-x/custom-y' });
   });
 
-  test('keeps only user-key options when the capability lookup fails', async ({
+  test('blocks sending with retry feedback when the credential status lookup fails', async ({
     authedPage: page,
     apiMock,
   }) => {
-    apiMock.serverKeyProviders = null;
-    // Google and Anthropic have user keys; OpenRouter is server-key-only here.
-    apiMock.seedProfile(SYNTHETIC_USER_A, {
-      llm: {
-        keys: { google: GOOGLE_KEY, anthropic: ANTHROPIC_KEY },
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      },
+    test.setTimeout(60000);
+    apiMock.credentialStatusError = 503;
+    apiMock.seedProfile(
+      SYNTHETIC_USER_A,
+      llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
+    );
+    await gotoChat(page);
+
+    // A failed status lookup confirms nothing: the picker stays disabled (no
+    // options can ever be offered from unverified state), with an explicit
+    // retry path and never a silent fallback. The picker is intentionally not
+    // clicked here — it is disabled by design while the status is unknown.
+    await expect(page.getByTestId('chat-retry-credential-status')).toBeVisible({ timeout: 20000 });
+    await expect(page.getByText('API key status could not be checked.')).toBeVisible();
+    await expect(page.locator('.chat-model-select')).toHaveClass(/q-field--disabled/);
+
+    await page.getByTestId('llm-chat-input').fill('Hello during outage');
+    await page.getByTestId('llm-chat-send').click();
+    await expect(
+      page.getByText('API key status could not be checked. Retry the check before sending.'),
+    ).toBeVisible();
+    expect(apiMock.chatBodies).toHaveLength(0);
+
+    // Recovery: the retry restores configured options and the send goes
+    // through. The refetch must settle before sending — until it does the
+    // send is still correctly blocked.
+    apiMock.credentialStatusError = null;
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google']);
+    await page.getByTestId('chat-retry-credential-status').click();
+    await expect(page.getByTestId('chat-retry-credential-status')).toHaveCount(0, {
+      timeout: 20000,
     });
+    const chatRequest = page.waitForRequest(
+      (r) => r.url().includes('/api/llm-chat') && r.method() === 'POST',
+    );
+    await page.getByTestId('llm-chat-input').fill('Hello after recovery');
+    await page.getByTestId('llm-chat-send').click();
+    const chatBody = (await chatRequest).postDataJSON() as Record<string, unknown>;
+    expect(chatBody.provider).toBe('google');
+    expect(chatBody).not.toHaveProperty('apiKey');
+  });
+
+  test('offers only configured providers in the model picker', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(
+      SYNTHETIC_USER_A,
+      llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
+    );
+    // Google and Anthropic are configured; OpenRouter is not, so its custom
+    // entry must not appear at all.
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google', 'anthropic']);
     await gotoChat(page);
 
     await page.getByTestId('chat-model-select').click();
-    await expect(page.getByRole('option', { name: /\(server key\)/ })).toHaveCount(0);
     await expect(
       page.getByRole('option', { name: 'OpenRouter (custom ID)', exact: true }),
     ).toHaveCount(0);
     await expect(
       page.getByRole('option', { name: 'Google — gemini-3.8-flash', exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('option', { name: 'Anthropic — claude-opus-5-5', exact: true }),
     ).toBeVisible();
     await page.keyboard.press('Escape');
   });
@@ -661,15 +708,23 @@ test.describe('Chat header responsive layout', () => {
       SYNTHETIC_USER_A,
       llmPreferences({ provider: 'google', model: 'gemini-3.8-flash' }),
     );
+    seedChatCredentials(apiMock);
+    const credentialsResponse = page.waitForResponse(
+      (r) => r.url().includes('/api/credentials/llm') && r.request().method() === 'GET',
+    );
     await gotoChat(page);
+    // The pending credential check renders a transient full-width status line
+    // inside the picker; wait for the status response before measuring.
+    await credentialsResponse;
+    await expect(page.getByTestId('chat-model-unavailable')).toHaveCount(0);
 
     // Desktop: the persistent sidebar replaces the conversation button and the
     // title shares one header row with the model/effort controls.
     await expect(page.getByTestId('chat-sidebar-pane')).toBeVisible();
     await expect(page.getByTestId('llm-chat-history')).toBeHidden();
     const desktopTitle = await page.locator('.chat-title').boundingBox();
-    const desktopModel = await page.getByTestId('chat-model-select').boundingBox();
-    const desktopEffort = await page.getByTestId('chat-thinking-select').boundingBox();
+    const desktopModel = await page.locator('.chat-model-select').boundingBox();
+    const desktopEffort = await page.locator('.chat-thinking-select').boundingBox();
     expect(desktopTitle).not.toBeNull();
     expect(desktopModel).not.toBeNull();
     expect(desktopEffort).not.toBeNull();
@@ -701,21 +756,35 @@ test.describe('Chat header responsive layout', () => {
     // Row 2: the model and effort selectors share a second band below row 1
     // (mutual overlap rules out a third selector row). Polled because the
     // global nav drawer is still sliding shut right after the viewport
-    // change; a mid-transition measurement catches a transient third row.
-    const rowOneBottom = Math.max(titleBox!.y + titleBox!.height, navBox!.y + navBox!.height);
+    // change; a mid-transition measurement catches a transient third row, and
+    // the title can transiently wrap to a second line while widths settle —
+    // so row-1 geometry is re-measured inside every iteration rather than
+    // frozen beforehand.
+    // NOTE: measure the visible control roots (.chat-model-select), never the
+    // data-testid elements — Quasar puts fallthrough attrs on the 1x1 visually
+    // hidden focus target, so testid bounding boxes are meaningless.
     await expect
       .poll(async () => {
-        const modelBox = await page.getByTestId('chat-model-select').boundingBox();
-        const effortBox = await page.getByTestId('chat-thinking-select').boundingBox();
-        if (!modelBox || !effortBox) return 'selectors not rendered';
+        const modelBox = await page.locator('.chat-model-select').boundingBox();
+        const effortBox = await page.locator('.chat-thinking-select').boundingBox();
+        const liveTitleBox = await page.locator('.chat-title').boundingBox();
+        const liveNavBox = await page.getByTestId('llm-chat-history').boundingBox();
+        if (!modelBox || !effortBox || !liveTitleBox || !liveNavBox) {
+          return 'selectors not rendered';
+        }
+        const rowOneBottom = Math.max(
+          liveTitleBox.y + liveTitleBox.height,
+          liveNavBox.y + liveNavBox.height,
+        );
+        const geometry = `model y${Math.round(modelBox.y)}+${Math.round(modelBox.height)} effort y${Math.round(effortBox.y)}+${Math.round(effortBox.height)} row1bottom ${Math.round(rowOneBottom)}`;
         if (modelBox.y < rowOneBottom || effortBox.y < rowOneBottom) {
-          return 'selector rendered above row 1';
+          return `selector rendered above row 1 (${geometry})`;
         }
         if (effortBox.y >= modelBox.y + modelBox.height) {
-          return 'effort select wrapped below the model select';
+          return `effort select wrapped below the model select (${geometry})`;
         }
         if (modelBox.y >= effortBox.y + effortBox.height) {
-          return 'model select wrapped below the effort select';
+          return `model select wrapped below the effort select (${geometry})`;
         }
         return 'ok';
       })

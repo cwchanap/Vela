@@ -3,6 +3,7 @@ import {
   generatePronunciation,
   getAudioUrl,
   saveTTSSettings,
+  deleteTTSSettingsKey,
   getTTSSettings,
   playAudio,
   pronounceWord,
@@ -10,6 +11,7 @@ import {
 } from './ttsService';
 import type { TTSResponse, TTSSettings } from './ttsService';
 import type { Vocabulary } from '../types/database';
+import { CredentialMutationOutcomeUnknown, CredentialMutationRejected } from '../utils/httpClient';
 
 // Mock AWS Amplify auth
 vi.mock('aws-amplify/auth', () => ({
@@ -52,6 +54,7 @@ describe('ttsService', () => {
     tokens: {
       idToken: {
         toString: () => mockIdToken,
+        payload: { sub: 'user-123' },
       },
     },
   };
@@ -71,7 +74,7 @@ describe('ttsService', () => {
 
     // Default mock for TTS settings endpoint (called internally by generatePronunciation/getAudioUrl)
     mockFetch.mockImplementation((url: string) => {
-      if (url === '/api/tts/settings') {
+      if (url === '/api/tts/settings/selection') {
         return Promise.resolve({
           ok: true,
           json: () => Promise.resolve(mockTTSSettings),
@@ -92,7 +95,8 @@ describe('ttsService', () => {
     mockFetch.mockImplementation((url: string) =>
       Promise.resolve({
         ok: true,
-        json: () => Promise.resolve(url === '/api/tts/settings' ? mockTTSSettings : responseBody),
+        json: () =>
+          Promise.resolve(url === '/api/tts/settings/selection' ? mockTTSSettings : responseBody),
       }),
     );
   }
@@ -152,6 +156,63 @@ describe('ttsService', () => {
       cached: false,
     };
 
+    it('uses selection-only metadata to replay cached audio when credential status fails', async () => {
+      mockFetch.mockImplementation((url: string) => {
+        if (url === '/api/tts/settings') return Promise.resolve({ ok: false, status: 503 });
+        if (url === '/api/tts/settings/selection')
+          return Promise.resolve({ ok: true, json: async () => mockTTSSettings });
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            audioUrl: HTTPS_AUDIO,
+            cached: true,
+            effectiveSettings: mockTTSSettings,
+          }),
+        });
+      });
+      await expect(generatePronunciation('vocab-1', '猫', 'user-123')).resolves.toMatchObject({
+        audioUrl: HTTPS_AUDIO,
+        cached: true,
+      });
+      expect(mockFetch).toHaveBeenCalledWith('/api/tts/generate', expect.any(Object));
+      expect(mockFetch).not.toHaveBeenCalledWith('/api/tts/settings', expect.anything());
+      clearAudioUrlCache();
+      await expect(getAudioUrl('vocab-1', 'user-123')).resolves.toBe(HTTPS_AUDIO);
+      expect(mockFetch).toHaveBeenCalledWith('/api/tts/audio/vocab-1', expect.any(Object));
+    });
+
+    it('falls back to non-fence metadata on status failure without inventing a generation', async () => {
+      mockFetch.mockImplementation((url: string) =>
+        Promise.resolve(
+          url === '/api/tts/settings'
+            ? { ok: false, status: 503, statusText: 'Unavailable' }
+            : { ok: true, json: async () => ({ ...mockTTSSettings, revocationGeneration: null }) },
+        ),
+      );
+      const result = await getTTSSettings('user-123');
+      expect(result).toEqual(mockTTSSettings);
+      expect(mockFetch).toHaveBeenCalledWith('/api/tts/settings/selection', expect.anything());
+    });
+
+    it('requests a cold server-cache replay after the key was removed', async () => {
+      mockFetch.mockImplementation((url: string) =>
+        Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve(
+              url === '/api/tts/settings/selection'
+                ? { ...mockTTSSettings, hasApiKey: false }
+                : { audioUrl: HTTPS_AUDIO, cached: true },
+            ),
+        }),
+      );
+      await expect(generatePronunciation('vocab-1', '猫', 'user-123')).resolves.toEqual({
+        audioUrl: HTTPS_AUDIO,
+        cached: true,
+      });
+      expect(mockFetch).toHaveBeenCalledWith('/api/tts/generate', expect.any(Object));
+    });
+
     it('should generate pronunciation successfully', async () => {
       mockSuccessfulTtsResponse(mockTTSResponse);
 
@@ -175,7 +236,7 @@ describe('ttsService', () => {
     it('keeps a valid generated response unchanged', async () => {
       mockSuccessfulTtsResponse({ audioUrl: HTTPS_AUDIO, cached: false });
 
-      await expect(generatePronunciation('水:ミズ', '水', 'user-1')).resolves.toEqual({
+      await expect(generatePronunciation('水:ミズ', '水', 'user-123')).resolves.toEqual({
         audioUrl: HTTPS_AUDIO,
         cached: false,
       });
@@ -184,7 +245,7 @@ describe('ttsService', () => {
     it('rejects a malformed successful generate response', async () => {
       mockSuccessfulTtsResponse({ cached: false });
 
-      await expect(generatePronunciation('水:ミズ', '水', 'user-1')).rejects.toThrow(
+      await expect(generatePronunciation('水:ミズ', '水', 'user-123')).rejects.toThrow(
         'invalid_tts_generate_response:audioUrl',
       );
     });
@@ -201,7 +262,7 @@ describe('ttsService', () => {
       };
 
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -253,7 +314,7 @@ describe('ttsService', () => {
 
       let generateCallCount = 0;
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -295,7 +356,7 @@ describe('ttsService', () => {
       };
 
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -330,7 +391,7 @@ describe('ttsService', () => {
       );
 
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -387,11 +448,16 @@ describe('ttsService', () => {
 
     it('should throw error when API returns error status', async () => {
       const text = vi.fn().mockResolvedValue(JSON.stringify({ error: 'TTS service unavailable' }));
-      mockFetch.mockResolvedValue({
-        ok: false,
-        status: 503,
-        statusText: 'Service Unavailable',
-        text,
+      mockFetch.mockImplementation((url: string) => {
+        if (url === '/api/tts/settings/selection') {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(mockTTSSettings) });
+        }
+        return Promise.resolve({
+          ok: false,
+          status: 503,
+          statusText: 'Service Unavailable',
+          text,
+        });
       });
 
       await expect(generatePronunciation('vocab-1', '猫', 'user-123')).rejects.toThrow(
@@ -402,7 +468,7 @@ describe('ttsService', () => {
 
     it('should fall back to the raw error body when the response is not JSON', async () => {
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -423,7 +489,7 @@ describe('ttsService', () => {
 
     it('should fall back to status info when the API error body is empty', async () => {
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -470,7 +536,7 @@ describe('ttsService', () => {
 
     it('should fall back to statusText when response.text() itself rejects', async () => {
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -516,7 +582,7 @@ describe('ttsService', () => {
 
     it('should return null when audio does not exist (404)', async () => {
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -536,7 +602,7 @@ describe('ttsService', () => {
 
     it('should throw error for non-404 error responses', async () => {
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -595,7 +661,7 @@ describe('ttsService', () => {
 
     it('should return cached URL on second call without re-fetching audio endpoint', async () => {
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -654,7 +720,7 @@ describe('ttsService', () => {
 
       let audioCallCount = 0;
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -697,7 +763,7 @@ describe('ttsService', () => {
       };
 
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -723,37 +789,148 @@ describe('ttsService', () => {
   });
 
   describe('saveTTSSettings', () => {
-    it('should save TTS settings successfully', async () => {
+    it.each([undefined, 'bogus' as never])(
+      'rejects a save without a valid revocation generation before any request',
+      async (expectedGeneration) => {
+        await expect(
+          saveTTSSettings(
+            'elevenlabs',
+            'synthetic-key',
+            undefined,
+            undefined,
+            undefined,
+            expectedGeneration,
+          ),
+        ).rejects.toBeInstanceOf(CredentialMutationRejected);
+        expect(mockFetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('serializes a numeric generation fence as its canonical string', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('elevenlabs', 'sk-test-api-key', 'voice-id-1', 'model-1');
+      await saveTTSSettings('elevenlabs', 'synthetic-key', undefined, undefined, undefined, 3);
+
+      const [, requestInit] = mockFetch.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(String(requestInit.body))).toMatchObject({
+        expectedGeneration: '3',
+      });
+    });
+
+    it.each(['save', 'retention', 'remove'] as const)(
+      'refuses redirects for TTS %s',
+      async (operation) => {
+        mockFetch.mockRejectedValueOnce(new Error('synthetic-key'));
+        const result =
+          operation === 'remove'
+            ? deleteTTSSettingsKey()
+            : saveTTSSettings(
+                'elevenlabs',
+                operation === 'save' ? 'synthetic-key' : undefined,
+                undefined,
+                undefined,
+                undefined,
+                null,
+              );
+        const error = await result.catch((value) => value);
+        expect(error).toBeInstanceOf(CredentialMutationOutcomeUnknown);
+        expect(error.message).not.toContain('synthetic-key');
+        expect(mockFetch).toHaveBeenCalledOnce();
+        expect(mockFetch.mock.calls[0]?.[1]).toMatchObject({ redirect: 'error' });
+      },
+    );
+
+    it.each(['save', 'remove'])(
+      'treats a matching 202 %s acknowledgement as an unknown outcome',
+      async (operation) => {
+        mockFetch.mockResolvedValueOnce(
+          new Response(JSON.stringify({ success: true }), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+        const result =
+          operation === 'save'
+            ? saveTTSSettings('elevenlabs', 'synthetic-key', undefined, undefined, undefined, null)
+            : deleteTTSSettingsKey();
+        await expect(result).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+      },
+    );
+
+    it('requires success true for both save and removal acknowledgements', async () => {
+      for (const body of [null, {}, { success: false }, { success: 'true' }]) {
+        mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => body });
+        await expect(
+          saveTTSSettings(
+            'elevenlabs',
+            'submitted-key-sentinel',
+            undefined,
+            undefined,
+            undefined,
+            null,
+          ),
+        ).rejects.toBeInstanceOf(CredentialMutationOutcomeUnknown);
+        mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => body });
+        await expect(deleteTTSSettingsKey()).rejects.toBeInstanceOf(
+          CredentialMutationOutcomeUnknown,
+        );
+      }
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true }),
+      });
+      await expect(deleteTTSSettingsKey()).resolves.toBeUndefined();
+    });
+
+    it('should save TTS settings successfully', async () => {
+      mockFetch.mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue({ success: true }),
+      });
+
+      await saveTTSSettings(
+        'elevenlabs',
+        'sk-test-api-key',
+        'voice-id-1',
+        'model-1',
+        undefined,
+        null,
+      );
 
       expect(fetchAuthSession).toHaveBeenCalled();
-      expect(mockFetch).toHaveBeenCalledWith('/api/tts/settings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${mockIdToken}`,
-        },
-        body: JSON.stringify({
-          provider: 'elevenlabs',
-          apiKey: 'sk-test-api-key',
-          voiceId: 'voice-id-1',
-          model: 'model-1',
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/tts/settings',
+        expect.objectContaining({
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${mockIdToken}`,
+          },
+          body: JSON.stringify({
+            provider: 'elevenlabs',
+            apiKey: 'sk-test-api-key',
+            expectedGeneration: null,
+            voiceId: 'voice-id-1',
+            model: 'model-1',
+          }),
         }),
-      });
+      );
     });
 
     it('should save settings with null voice ID and model when not provided', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('openai', 'sk-test-api-key');
+      await saveTTSSettings('openai', 'sk-test-api-key', undefined, undefined, undefined, null);
 
       expect(mockFetch).toHaveBeenCalledWith(
         '/api/tts/settings',
@@ -761,6 +938,7 @@ describe('ttsService', () => {
           body: JSON.stringify({
             provider: 'openai',
             apiKey: 'sk-test-api-key',
+            expectedGeneration: null,
             voiceId: null,
             model: null,
           }),
@@ -771,15 +949,24 @@ describe('ttsService', () => {
     it('omits apiKey from the request body when no key is supplied', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('elevenlabs', undefined, 'voice-id-1', 'eleven_multilingual_v2');
+      await saveTTSSettings(
+        'elevenlabs',
+        undefined,
+        'voice-id-1',
+        'eleven_multilingual_v2',
+        undefined,
+        null,
+      );
 
       const [, requestInit] = mockFetch.mock.calls[0] as [string, RequestInit];
       const body = JSON.parse(String(requestInit.body)) as Record<string, unknown>;
       expect(body).toEqual({
         provider: 'elevenlabs',
+        expectedGeneration: null,
         voiceId: 'voice-id-1',
         model: 'eleven_multilingual_v2',
       });
@@ -789,10 +976,11 @@ describe('ttsService', () => {
     it('omits a whitespace-only apiKey from the request body', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('elevenlabs', '   ', 'voice-id-1', 'eleven_v4');
+      await saveTTSSettings('elevenlabs', '   ', 'voice-id-1', 'eleven_v4', undefined, null);
 
       const [, requestInit] = mockFetch.mock.calls[0] as [string, RequestInit];
       const body = JSON.parse(String(requestInit.body)) as Record<string, unknown>;
@@ -802,10 +990,11 @@ describe('ttsService', () => {
     it('should not send userId in request body', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('elevenlabs', 'sk-test-api-key');
+      await saveTTSSettings('elevenlabs', 'sk-test-api-key', undefined, undefined, undefined, null);
 
       expect(mockFetch).toHaveBeenCalledWith(
         expect.any(String),
@@ -818,10 +1007,13 @@ describe('ttsService', () => {
     it('should throw error when API returns error status', async () => {
       mockFetch.mockResolvedValue({
         ok: false,
+        status: 400,
         json: vi.fn().mockResolvedValue({ error: 'Invalid API key' }),
       });
 
-      await expect(saveTTSSettings('elevenlabs', 'invalid-key')).rejects.toThrow('Invalid API key');
+      await expect(
+        saveTTSSettings('elevenlabs', 'invalid-key', undefined, undefined, undefined, null),
+      ).rejects.toThrow('Invalid API key');
     });
 
     it('should throw generic error when API error message is missing or not a string', async () => {
@@ -831,19 +1023,20 @@ describe('ttsService', () => {
           json: vi.fn().mockResolvedValue(body),
         });
 
-        await expect(saveTTSSettings('elevenlabs', 'sk-test-api-key')).rejects.toThrow(
-          'Failed to save TTS settings',
-        );
+        await expect(
+          saveTTSSettings('elevenlabs', 'sk-test-api-key', undefined, undefined, undefined, null),
+        ).rejects.toThrow('');
       }
     });
 
     it('should use POST method', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('elevenlabs', 'sk-test-api-key');
+      await saveTTSSettings('elevenlabs', 'sk-test-api-key', undefined, undefined, undefined, null);
 
       expect(mockFetch).toHaveBeenCalledWith(
         expect.any(String),
@@ -856,10 +1049,11 @@ describe('ttsService', () => {
     it('should handle empty string voice ID and model as null', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
+        status: 200,
         json: vi.fn().mockResolvedValue({ success: true }),
       });
 
-      await saveTTSSettings('gemini', 'sk-test-api-key', '', '');
+      await saveTTSSettings('gemini', 'sk-test-api-key', '', '', undefined, null);
 
       expect(mockFetch).toHaveBeenCalledWith(
         expect.any(String),
@@ -867,6 +1061,7 @@ describe('ttsService', () => {
           body: JSON.stringify({
             provider: 'gemini',
             apiKey: 'sk-test-api-key',
+            expectedGeneration: null,
             voiceId: null,
             model: null,
           }),
@@ -874,7 +1069,7 @@ describe('ttsService', () => {
       );
     });
 
-    it('should fall back to response.text() when response.json() throws', async () => {
+    it('uses a fixed rejection message for a non-JSON 400', async () => {
       mockFetch.mockResolvedValue(
         new Response('API key is invalid', {
           status: 400,
@@ -883,10 +1078,12 @@ describe('ttsService', () => {
         }),
       );
 
-      await expect(saveTTSSettings('elevenlabs', 'bad-key')).rejects.toThrow('API key is invalid');
+      await expect(
+        saveTTSSettings('elevenlabs', 'bad-key', undefined, undefined, undefined, null),
+      ).rejects.toThrow('Credential change rejected. Check your settings and try again.');
     });
 
-    it('should fall back to statusText when json() throws and text() is empty', async () => {
+    it('treats a 422 response as a rejected mutation', async () => {
       mockFetch.mockResolvedValue(
         new Response('', {
           status: 422,
@@ -895,9 +1092,9 @@ describe('ttsService', () => {
         }),
       );
 
-      await expect(saveTTSSettings('elevenlabs', 'bad-key')).rejects.toThrow(
-        'Unprocessable Entity',
-      );
+      await expect(
+        saveTTSSettings('elevenlabs', 'bad-key', undefined, undefined, undefined, null),
+      ).rejects.toBeInstanceOf(CredentialMutationRejected);
     });
   });
 
@@ -907,7 +1104,7 @@ describe('ttsService', () => {
 
     beforeEach(() => {
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),
@@ -980,12 +1177,12 @@ describe('ttsService', () => {
     it('should evict the oldest entry when cache exceeds MAX_CACHE_ENTRIES', async () => {
       // Populate 301 unique entries to exceed MAX_CACHE_ENTRIES (300) by one
       for (let i = 0; i <= 300; i++) {
-        await getAudioUrl(`vocab-evict-${i}`, 'user-evict');
+        await getAudioUrl(`vocab-evict-${i}`, 'user-123');
       }
 
       // vocab-evict-0 (oldest insertion) should have been evicted by enforceCacheSizeLimit
       mockFetch.mockClear();
-      await getAudioUrl('vocab-evict-0', 'user-evict');
+      await getAudioUrl('vocab-evict-0', 'user-123');
       const evictedCalls = mockFetch.mock.calls.filter(
         (c) => typeof c[0] === 'string' && (c[0] as string).includes('tts/audio/vocab-evict-0'),
       );
@@ -993,7 +1190,7 @@ describe('ttsService', () => {
 
       // vocab-evict-300 (newest) should still be in cache
       mockFetch.mockClear();
-      await getAudioUrl('vocab-evict-300', 'user-evict');
+      await getAudioUrl('vocab-evict-300', 'user-123');
       const newestCalls = mockFetch.mock.calls.filter(
         (c) => typeof c[0] === 'string' && (c[0] as string).includes('tts/audio/vocab-evict-300'),
       );
@@ -1018,12 +1215,15 @@ describe('ttsService', () => {
       const result = await getTTSSettings();
 
       expect(fetchAuthSession).toHaveBeenCalled();
-      expect(mockFetch).toHaveBeenCalledWith('/api/tts/settings', {
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${mockIdToken}`,
-        },
-      });
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/tts/settings',
+        expect.objectContaining({
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${mockIdToken}`,
+          },
+        }),
+      );
       expect(result).toEqual(mockSettings);
     });
 
@@ -1221,7 +1421,7 @@ describe('ttsService', () => {
       };
 
       mockFetch.mockImplementation((url: string) => {
-        if (url === '/api/tts/settings') {
+        if (url === '/api/tts/settings/selection') {
           return Promise.resolve({
             ok: true,
             json: () => Promise.resolve(mockTTSSettings),

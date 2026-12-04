@@ -1,99 +1,21 @@
-import { Context, Next } from 'hono';
-import { CognitoJwtVerifier } from 'aws-jwt-verify';
+// Implementation lives in auth-impl.ts so tests can exercise the real module
+// directly: several route tests use mock.module() on this file, and in bun's
+// test runner module mocks are process-global, so any test importing the real
+// middleware through this specifier races with those mocks.
+//
+// These are local re-export bindings rather than `export * from './auth-impl'`
+// because of a second leak: when the real module chain is evaluated before a
+// mock registration (test file execution order is filesystem-dependent), bun
+// patches the mock's exports onto the already-evaluated module record, and
+// with re-export bindings that patch writes through to auth-impl itself —
+// poisoning even the direct auth-impl import the middleware tests use.
+// Local bindings confine such a patch to this module.
+import {
+  requireAuth as requireAuthImpl,
+  initializeAuthVerifier as initializeAuthVerifierImpl,
+} from './auth-impl';
 
-// Type for authenticated context with userId
-export type AuthContext = {
-  Variables: {
-    userId: string;
-    userEmail: string | null;
-  };
-};
+export type { AuthContext } from './auth-impl';
 
-// Create verifier for Cognito ID tokens
-const createVerifier = (userPoolId: string, clientId: string | string[]) => {
-  return CognitoJwtVerifier.create({
-    userPoolId,
-    tokenUse: 'id',
-    clientId,
-  });
-};
-
-let verifier: ReturnType<typeof createVerifier> | null = null;
-
-/**
- * Initialize the JWT verifier with Cognito configuration
- */
-export function initializeAuthVerifier(
-  userPoolId: string,
-  webClientId: string,
-  mobileClientId?: string,
-): void {
-  if (!userPoolId || !webClientId) {
-    console.warn('⚠️ Cognito configuration missing. Auth middleware will reject all requests.');
-    return;
-  }
-  if (!mobileClientId) {
-    console.warn(
-      'Mobile Cognito client ID missing. Mobile authenticated requests will be rejected.',
-    );
-  }
-  verifier = createVerifier(
-    userPoolId,
-    mobileClientId ? [webClientId, mobileClientId] : webClientId,
-  );
-  console.log('✅ Auth verifier initialized');
-}
-
-/**
- * Extract userId from Cognito JWT token
- */
-async function getUserClaimsFromToken(
-  token: string,
-): Promise<{ userId: string; userEmail: string | null } | null> {
-  if (!verifier) {
-    console.error('Auth verifier not initialized');
-    return null;
-  }
-
-  try {
-    const payload = await verifier.verify(token);
-    return {
-      // Cognito ID token has 'sub' claim which is the canonical user ID.
-      userId: payload.sub,
-      userEmail: typeof payload.email === 'string' ? payload.email : null,
-    };
-  } catch {
-    if (process.env.NODE_ENV === 'development') {
-      console.error('Token verification failed', 'UnknownVerificationError');
-    } else {
-      console.error('Token verification failed');
-    }
-    return null;
-  }
-}
-
-/**
- * Authentication middleware that extracts and validates JWT token
- * Sets c.get('userId') for downstream handlers
- */
-export async function requireAuth(c: Context<AuthContext>, next: Next) {
-  const authHeader = c.req.header('Authorization');
-
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return c.json({ error: 'Unauthorized: Missing or invalid Authorization header' }, 401);
-  }
-
-  const token = authHeader.substring(7); // Remove "Bearer " prefix
-
-  const claims = await getUserClaimsFromToken(token);
-
-  if (!claims) {
-    return c.json({ error: 'Unauthorized: Invalid or expired token' }, 401);
-  }
-
-  // Store token claims in context for downstream handlers.
-  c.set('userId', claims.userId);
-  c.set('userEmail', claims.userEmail);
-
-  await next();
-}
+export const requireAuth = requireAuthImpl;
+export const initializeAuthVerifier = initializeAuthVerifierImpl;

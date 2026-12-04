@@ -83,6 +83,8 @@ export interface AuthResponse {
   user?: { id: string; email?: string | null } | null;
   session?: AppSession | null;
   profile?: Profile | null;
+  /** True when a successful PUT intentionally omitted preferences from its safe projection. */
+  preferencesOmitted?: boolean;
 }
 
 export interface ProfileData {
@@ -308,9 +310,12 @@ class AuthService {
         }),
       });
 
+      const preferencesOmitted =
+        data.profile != null && !Object.hasOwn(data.profile, 'preferences');
       return {
         success: true,
         profile: data.profile ? normalizeProfileRecord(data.profile) : null,
+        ...(preferencesOmitted ? { preferencesOmitted: true } : {}),
       };
     } catch (error) {
       return {

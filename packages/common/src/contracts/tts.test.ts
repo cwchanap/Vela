@@ -4,6 +4,7 @@ import {
   parseGeneratePronunciationResponse,
   parseTtsApiErrorResponse,
   parseTtsAudioUrlResponse,
+  parseTtsSelectionMetadata,
   parseTtsSettings,
   resolveTtsSelection,
   TTS_PROVIDER_REGISTRY,
@@ -71,6 +72,19 @@ describe('TTS provider registry', () => {
     expect(info.voices).toHaveLength(30);
     expect(info.voices).toContain('Iapetus');
     expect(info.voices).not.toContain('Iocaste');
+  });
+});
+
+describe('selection-only metadata', () => {
+  it('validates selection and key presence without accepting a fence token', () => {
+    const value = {
+      provider: 'openai',
+      model: 'gpt-realtime-2.1-mini',
+      voiceId: 'alloy',
+      hasApiKey: true,
+    };
+    expect(parseTtsSelectionMetadata({ ...value, revocationGeneration: null })).toEqual(value);
+    expect(() => parseTtsSelectionMetadata({ ...value, hasApiKey: null })).toThrow();
   });
 });
 
@@ -172,6 +186,35 @@ describe('TTS contracts', () => {
       }),
     ).toEqual({ provider: 'openai', voiceId: 'alloy', model: 'tts-1', hasApiKey: true });
   });
+
+  it.each([null, 0, 1, Number.MAX_SAFE_INTEGER])(
+    'preserves valid additive revocation generation %s',
+    (generation) => {
+      const settings = parseTtsSettings({
+        provider: 'openai',
+        voiceId: 'alloy',
+        model: 'tts-1',
+        hasApiKey: true,
+        revocationGeneration: generation,
+      });
+      expect(settings.revocationGeneration).toBe(generation);
+    },
+  );
+
+  it.each([-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '1', {}, true])(
+    'rejects malformed revocation generation %s instead of treating it as absent',
+    (generation) => {
+      expect(() =>
+        parseTtsSettings({
+          provider: 'openai',
+          voiceId: 'alloy',
+          model: 'tts-1',
+          hasApiKey: true,
+          revocationGeneration: generation,
+        }),
+      ).toThrow('invalid_tts_settings:revocationGeneration');
+    },
+  );
 
   it.each([
     [
@@ -352,6 +395,7 @@ describe('TTS contracts', () => {
     'tts_not_configured',
     'tts_invalid_provider_configuration',
     'tts_settings_conflict',
+    'tts_credential_service_unavailable',
     'tts_audio_service_unavailable',
     'tts_generation_timeout',
     'tts_generation_failed',

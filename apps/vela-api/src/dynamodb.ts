@@ -10,6 +10,8 @@ import {
   ScanCommand,
   DeleteCommand,
 } from '@aws-sdk/lib-dynamodb';
+import { sanitizeError } from './utils/sanitize-error';
+import { isRevocationGeneration, type RevocationGeneration } from '@vela/common/contracts/llm';
 
 export interface Profile {
   user_id: string;
@@ -105,6 +107,160 @@ const client = new DynamoDBClient(clientConfig);
 // Create DynamoDB document client
 const docClient = DynamoDBDocumentClient.from(client);
 
+class ExactDynamoNumber {
+  readonly value: string;
+
+  constructor(value: string) {
+    this.value = value;
+  }
+}
+
+const exactNumberReadOptions = {
+  unmarshallOptions: { wrapNumbers: (value: string) => new ExactDynamoNumber(value) },
+};
+
+// DynamoDBDocumentClient mutates client.config.translateConfig, so exact-number
+// reads need an isolated low-level client. Reads keep the default retry policy.
+export const credentialReadClient = DynamoDBDocumentClient.from(
+  new DynamoDBClient(clientConfig),
+  exactNumberReadOptions,
+);
+
+// Conditional credential writes must not be replayed after an ambiguous result.
+export const credentialClient = DynamoDBDocumentClient.from(
+  new DynamoDBClient({ ...clientConfig, maxAttempts: 1 }),
+  exactNumberReadOptions,
+);
+
+export class CredentialConflictError extends Error {
+  constructor() {
+    super('Credential changed');
+    this.name = 'CredentialConflictError';
+  }
+}
+
+function exactGeneration(value: string): number {
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(value);
+  if (!match) throw new Error('Invalid credential generation');
+  const digits = `${match[2]}${match[3] ?? ''}`;
+  if (/^0+$/.test(digits)) return 0;
+  if (match[1] === '-') throw new Error('Invalid credential generation');
+  const exponent = Number(match[4] ?? 0);
+  if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 1000) {
+    throw new Error('Invalid credential generation');
+  }
+  const scale = exponent - (match[3]?.length ?? 0);
+  let integer = digits.replace(/^0+/, '');
+  if (scale < 0) {
+    const count = -scale;
+    if (count >= integer.length || !/^0+$/.test(integer.slice(-count))) {
+      throw new Error('Invalid credential generation');
+    }
+    integer = integer.slice(0, -count);
+  } else {
+    if (integer.length + scale > 16) throw new Error('Invalid credential generation');
+    integer += '0'.repeat(scale);
+  }
+  const number = Number(integer);
+  if (!Number.isSafeInteger(number)) throw new Error('Invalid credential generation');
+  return number;
+}
+
+export function storedRevocationGeneration(
+  item: { revocation_generation?: unknown } | undefined,
+): RevocationGeneration {
+  if (!item || !Object.hasOwn(item, 'revocation_generation')) return null;
+  const value = item.revocation_generation;
+  if (value instanceof ExactDynamoNumber) return exactGeneration(value.value);
+  // Older Lambda-runtime SDKs may only accept a boolean wrapNumbers flag and
+  // return their own { value: string } wrapper instead of our exact class.
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'value' in value &&
+    typeof (value as { value: unknown }).value === 'string'
+  ) {
+    return exactGeneration((value as { value: string }).value);
+  }
+  if (typeof value === 'number' && isRevocationGeneration(value)) return value;
+  throw new Error('Invalid credential generation');
+}
+
+function generationCondition(generation: RevocationGeneration) {
+  return generation === null
+    ? { ConditionExpression: 'attribute_not_exists(revocation_generation)', values: {} }
+    : {
+        ConditionExpression: 'revocation_generation = :expected_generation',
+        values: { ':expected_generation': generation },
+      };
+}
+
+async function removeCredential(
+  table: string,
+  key: Record<string, string>,
+  attributes: string,
+): Promise<void> {
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const read = await credentialReadClient.send(
+        new GetCommand({
+          TableName: table,
+          Key: key,
+          ConsistentRead: true,
+          ProjectionExpression: 'revocation_generation',
+        }),
+      );
+      const generation = storedRevocationGeneration(read.Item);
+      if (generation === Number.MAX_SAFE_INTEGER) throw new Error('Credential generation overflow');
+      const condition = generationCondition(generation);
+      try {
+        await credentialClient.send(
+          new UpdateCommand({
+            TableName: table,
+            Key: key,
+            UpdateExpression: `SET revocation_generation = :next_generation REMOVE ${attributes}`,
+            ConditionExpression: condition.ConditionExpression,
+            ExpressionAttributeValues: {
+              ...condition.values,
+              ':next_generation': (generation ?? 0) + 1,
+            },
+          }),
+        );
+        return;
+      } catch (error) {
+        if (!isConditionalCheckFailedError(error)) throw error;
+      }
+    }
+    throw new Error('Credential removal contention');
+  } catch (error) {
+    handleDynamoError(error);
+  }
+}
+
+/**
+ * Fresh consistent read of only the revocation fence. Credential consumers
+ * re-check this after KMS decrypt so a removal that landed mid-decrypt cannot
+ * hand plaintext acquired under a superseded generation to a provider.
+ */
+async function readRevocationGeneration(
+  table: string,
+  key: Record<string, string>,
+): Promise<RevocationGeneration> {
+  try {
+    const read = await credentialReadClient.send(
+      new GetCommand({
+        TableName: table,
+        Key: key,
+        ConsistentRead: true,
+        ProjectionExpression: 'revocation_generation',
+      }),
+    );
+    return storedRevocationGeneration(read.Item);
+  } catch (error) {
+    handleDynamoError(error);
+  }
+}
+
 // Debug: show resolved config in development
 if (process.env.NODE_ENV === 'development') {
   console.log('[DynamoDB] Resolved config', {
@@ -128,17 +284,20 @@ const TABLE_NAMES = {
     process.env.SAVED_SENTENCES_TABLE_NAME ||
     'vela-saved-sentences',
   TTS_SETTINGS: process.env.TTS_SETTINGS_TABLE_NAME || 'vela-tts-settings',
+  LLM_CREDENTIALS: process.env.LLM_CREDENTIALS_TABLE_NAME || 'vela-llm-credentials',
   USER_VOCABULARY_PROGRESS:
     process.env.USER_VOCABULARY_PROGRESS_TABLE_NAME || 'vela-user-vocabulary-progress',
 };
 
-// Helper function to handle DynamoDB errors
-function handleDynamoError(error: any): never {
-  console.error('DynamoDB Error:', error);
-  if (error.name === 'ConditionalCheckFailedException') {
+// Helper function to handle DynamoDB errors. SDK failures can contain sensitive
+// request details in their names/messages, so logs and propagated errors use
+// fixed safe shapes rather than raw service exceptions.
+function handleDynamoError(error: unknown): never {
+  console.error('DynamoDB Error:', sanitizeError(error, 'dynamodb'));
+  if (isConditionalCheckFailedError(error)) {
     throw new Error('Item not found or condition not met');
   }
-  throw new Error(`DynamoDB operation failed: ${error.message}`);
+  throw new Error('DynamoDB operation failed');
 }
 
 function isConditionalCheckFailedError(error: unknown): error is { name: string } {
@@ -887,11 +1046,134 @@ export const savedSentences = {
   create: myDictionaries.create,
 };
 
+// LLM credential operations. These records contain only KMS ciphertext and
+// timestamps; plaintext keys never enter this repository.
+export interface LlmCredentialRecord {
+  user_id: string;
+  provider: string;
+  encrypted_api_key: Uint8Array;
+  revocation_generation?: RevocationGeneration;
+}
+
+export const llmCredentials = {
+  async listMetadata(
+    userId: string,
+  ): Promise<Array<{ provider: string; generation: RevocationGeneration; configured: boolean }>> {
+    try {
+      const rows: Array<{
+        provider: string;
+        generation: RevocationGeneration;
+        configured: boolean;
+      }> = [];
+      let lastEvaluatedKey: Record<string, unknown> | undefined;
+      do {
+        const response = await credentialReadClient.send(
+          new QueryCommand({
+            TableName: TABLE_NAMES.LLM_CREDENTIALS,
+            KeyConditionExpression: 'user_id = :userId',
+            ProjectionExpression: '#provider, revocation_generation, encrypted_api_key',
+            ExpressionAttributeNames: { '#provider': 'provider' },
+            ExpressionAttributeValues: { ':userId': userId },
+            ConsistentRead: true,
+            ExclusiveStartKey: lastEvaluatedKey,
+          }),
+        );
+        for (const item of response.Items ?? []) {
+          if (typeof item.provider !== 'string') continue;
+          rows.push({
+            provider: item.provider,
+            generation: storedRevocationGeneration(item),
+            configured:
+              item.encrypted_api_key instanceof Uint8Array && item.encrypted_api_key.byteLength > 0,
+          });
+        }
+        lastEvaluatedKey = response.LastEvaluatedKey as Record<string, unknown> | undefined;
+      } while (lastEvaluatedKey);
+      return rows;
+    } catch (error) {
+      handleDynamoError(error);
+    }
+  },
+
+  async get(userId: string, provider: string): Promise<LlmCredentialRecord | undefined> {
+    try {
+      const command = new GetCommand({
+        TableName: TABLE_NAMES.LLM_CREDENTIALS,
+        Key: { user_id: userId, provider },
+        ConsistentRead: true,
+        ProjectionExpression: 'user_id, #provider, encrypted_api_key, revocation_generation',
+        ExpressionAttributeNames: { '#provider': 'provider' },
+      });
+      const response = await credentialReadClient.send(command);
+      const item = response.Item as LlmCredentialRecord | undefined;
+      if (item && Object.hasOwn(item, 'revocation_generation')) {
+        item.revocation_generation = storedRevocationGeneration(item);
+      }
+      return item;
+    } catch (error) {
+      handleDynamoError(error);
+    }
+  },
+
+  /** Fresh consistent read of only the revocation fence for this slot. */
+  async getRevocationGeneration(userId: string, provider: string): Promise<RevocationGeneration> {
+    return readRevocationGeneration(TABLE_NAMES.LLM_CREDENTIALS, {
+      user_id: userId,
+      provider,
+    });
+  },
+
+  async put(credential: {
+    user_id: string;
+    provider: string;
+    encrypted_api_key: Uint8Array;
+    expectedGeneration: RevocationGeneration;
+  }): Promise<void> {
+    // Validate required user_id before the storage catch so caller input errors
+    // are not misclassified as DynamoDB failures.
+    if (!credential.user_id || typeof credential.user_id !== 'string') {
+      throw new Error('user_id is required and must be a string');
+    }
+    try {
+      const now = Date.now();
+      const condition = generationCondition(credential.expectedGeneration);
+      const command = new UpdateCommand({
+        TableName: TABLE_NAMES.LLM_CREDENTIALS,
+        Key: { user_id: credential.user_id, provider: credential.provider },
+        UpdateExpression:
+          'SET encrypted_api_key = :encrypted_api_key, updated_at = :updated_at, created_at = if_not_exists(created_at, :created_at)',
+        ConditionExpression: condition.ConditionExpression,
+        ExpressionAttributeValues: {
+          ...condition.values,
+          ':encrypted_api_key': credential.encrypted_api_key,
+          ':updated_at': now,
+          ':created_at': now,
+        },
+      });
+      await credentialClient.send(command);
+    } catch (error) {
+      if (isConditionalCheckFailedError(error)) throw new CredentialConflictError();
+      handleDynamoError(error);
+    }
+  },
+
+  async delete(userId: string, provider: string): Promise<void> {
+    if (!userId || typeof userId !== 'string') {
+      throw new Error('user_id is required and must be a string');
+    }
+    await removeCredential(
+      TABLE_NAMES.LLM_CREDENTIALS,
+      { user_id: userId, provider },
+      'encrypted_api_key',
+    );
+  },
+};
+
 // TTS Settings operations
 interface TTSSSettings {
   user_id: string;
   provider: string;
-  api_key: string;
+  encrypted_api_key: Uint8Array;
   voice_id: string | null;
   model: string | null;
   created_at?: number;
@@ -901,114 +1183,152 @@ interface TTSSSettings {
 /** Result of retaining a stored key without rewriting it. */
 export type TtsKeyRetentionResult = 'retained' | 'stale';
 
+const TTS_SETTINGS_READ_PROJECTION = {
+  ProjectionExpression:
+    'user_id, #provider, encrypted_api_key, api_key, voice_id, #model, revocation_generation',
+  ExpressionAttributeNames: { '#provider': 'provider', '#model': 'model' },
+};
+
 export const ttsSettings = {
-  async get(userId: string) {
+  async getSettings(userId: string) {
     try {
-      const command = new GetCommand({
-        TableName: TABLE_NAMES.TTS_SETTINGS,
-        Key: { user_id: userId },
-        // Strongly consistent: POST /settings readers (the client's post-save
-        // refetch and the blank-key retention check) must observe the write
-        // they just confirmed, not a pre-write replica.
-        ConsistentRead: true,
-      });
-      const response = await docClient.send(command);
+      const response = await credentialReadClient.send(
+        new GetCommand({
+          TableName: TABLE_NAMES.TTS_SETTINGS,
+          Key: { user_id: userId },
+          ConsistentRead: true,
+          ...TTS_SETTINGS_READ_PROJECTION,
+        }),
+      );
       return response.Item;
     } catch (error) {
       handleDynamoError(error);
     }
   },
 
-  async put(settings: Omit<TTSSSettings, 'created_at' | 'updated_at'>) {
+  async get(userId: string) {
     try {
-      // Validate required user_id
-      if (!settings.user_id || typeof settings.user_id !== 'string') {
-        throw new Error('user_id is required and must be a string');
-      }
-
-      const now = Date.now();
-
-      // Use UpdateCommand with if_not_exists so created_at is preserved on updates
-      const command = new UpdateCommand({
+      const command = new GetCommand({
         TableName: TABLE_NAMES.TTS_SETTINGS,
-        Key: { user_id: settings.user_id },
-        UpdateExpression:
-          'SET #provider = :provider, api_key = :api_key, voice_id = :voice_id, #model = :model, updated_at = :updated_at, created_at = if_not_exists(created_at, :created_at)',
-        ExpressionAttributeNames: {
-          '#provider': 'provider',
-          '#model': 'model',
-        },
-        ExpressionAttributeValues: {
-          ':provider': settings.provider,
-          ':api_key': settings.api_key,
-          ':voice_id': settings.voice_id,
-          ':model': settings.model,
-          ':updated_at': now,
-          ':created_at': now,
-        },
+        Key: { user_id: userId },
+        ConsistentRead: true,
+        ...TTS_SETTINGS_READ_PROJECTION,
       });
-      await docClient.send(command);
+      const response = await credentialReadClient.send(command);
+      if (response.Item && Object.hasOwn(response.Item, 'revocation_generation')) {
+        response.Item.revocation_generation = storedRevocationGeneration(response.Item);
+      }
+      return response.Item;
     } catch (error) {
       handleDynamoError(error);
     }
   },
 
-  /**
-   * Save provider/voice/model without rewriting the credential, only while the
-   * row still carries the observed provider and key. DynamoDB evaluates the
-   * condition atomically, so a blank-key save cannot restore a key or provider
-   * that another request replaced after this request's read. A failed condition
-   * returns `'stale'` instead of throwing; the key is never logged here.
-   */
-  async putRetainingKey(settings: {
-    user_id: string;
-    provider: string;
-    expected_api_key: string;
-    voice_id: string | null;
-    model: string | null;
-  }): Promise<TtsKeyRetentionResult> {
+  async put(
+    settings: Omit<TTSSSettings, 'created_at' | 'updated_at'> & {
+      expectedGeneration: RevocationGeneration;
+    },
+  ) {
+    // Validate required user_id before the storage catch so caller input errors
+    // are not misclassified as DynamoDB failures.
+    if (!settings.user_id || typeof settings.user_id !== 'string') {
+      throw new Error('user_id is required and must be a string');
+    }
     try {
-      // Validate required user_id
-      if (!settings.user_id || typeof settings.user_id !== 'string') {
-        throw new Error('user_id is required and must be a string');
-      }
-
       const now = Date.now();
-      // Rows saved before multi-provider support have no `provider` attribute
-      // (or a null/empty value) and are surfaced as ElevenLabs on read.
-      const providerCondition =
-        settings.provider === 'elevenlabs'
-          ? '(#provider = :provider OR attribute_not_exists(#provider) OR attribute_type(#provider, :nullType) OR #provider = :emptyProvider)'
-          : '#provider = :provider';
+      const condition = generationCondition(settings.expectedGeneration);
 
+      // One atomic write replaces the ciphertext and non-secret settings while
+      // removing any residual legacy plaintext field.
       const command = new UpdateCommand({
         TableName: TABLE_NAMES.TTS_SETTINGS,
         Key: { user_id: settings.user_id },
         UpdateExpression:
-          'SET #provider = :provider, voice_id = :voice_id, #model = :model, updated_at = :updated_at, created_at = if_not_exists(created_at, :created_at)',
-        ConditionExpression: `${providerCondition} AND api_key = :expected_api_key`,
+          'SET #provider = :provider, encrypted_api_key = :encrypted_api_key, voice_id = :voice_id, #model = :model, updated_at = :updated_at, created_at = if_not_exists(created_at, :created_at) REMOVE api_key',
+        ConditionExpression: condition.ConditionExpression,
         ExpressionAttributeNames: {
           '#provider': 'provider',
           '#model': 'model',
         },
         ExpressionAttributeValues: {
+          ...condition.values,
           ':provider': settings.provider,
-          ':expected_api_key': settings.expected_api_key,
+          ':encrypted_api_key': settings.encrypted_api_key,
           ':voice_id': settings.voice_id,
           ':model': settings.model,
           ':updated_at': now,
           ':created_at': now,
-          ...(settings.provider === 'elevenlabs'
-            ? { ':nullType': 'NULL', ':emptyProvider': '' }
-            : {}),
         },
       });
-      await docClient.send(command);
+      await credentialClient.send(command);
+    } catch (error) {
+      if (isConditionalCheckFailedError(error)) throw new CredentialConflictError();
+      handleDynamoError(error);
+    }
+  },
+
+  /** Fresh consistent read of only the revocation fence for this row. */
+  async getRevocationGeneration(userId: string): Promise<RevocationGeneration> {
+    return readRevocationGeneration(TABLE_NAMES.TTS_SETTINGS, { user_id: userId });
+  },
+
+  /**
+   * Save provider/voice/model without rewriting the credential, only while the
+   * row still carries the selected provider, some ciphertext, and the
+   * revocation generation the caller read. DynamoDB evaluates the condition
+   * atomically; ciphertext equality is deliberately absent so same-provider
+   * rotation does not conflict with a metadata save.
+   */
+  async putRetainingKey(settings: {
+    user_id: string;
+    provider: string;
+    voice_id: string | null;
+    model: string | null;
+    expectedGeneration: RevocationGeneration;
+  }): Promise<TtsKeyRetentionResult> {
+    if (!settings.user_id || typeof settings.user_id !== 'string') {
+      throw new Error('user_id is required and must be a string');
+    }
+    try {
+      const now = Date.now();
+      const condition = generationCondition(settings.expectedGeneration);
+      const command = new UpdateCommand({
+        TableName: TABLE_NAMES.TTS_SETTINGS,
+        Key: { user_id: settings.user_id },
+        UpdateExpression:
+          'SET #provider = :provider, voice_id = :voice_id, #model = :model, updated_at = :updated_at, created_at = if_not_exists(created_at, :created_at)',
+        ConditionExpression: `#provider = :provider AND attribute_exists(encrypted_api_key) AND ${condition.ConditionExpression}`,
+        ExpressionAttributeNames: {
+          '#provider': 'provider',
+          '#model': 'model',
+        },
+        ExpressionAttributeValues: {
+          ...condition.values,
+          ':provider': settings.provider,
+          ':voice_id': settings.voice_id,
+          ':model': settings.model,
+          ':updated_at': now,
+          ':created_at': now,
+        },
+      });
+      await credentialClient.send(command);
       return 'retained';
     } catch (error) {
       if (isConditionalCheckFailedError(error)) return 'stale';
       handleDynamoError(error);
     }
+  },
+
+  /** Remove credential material and advance the per-user fence. */
+  async deleteKey(userId: string): Promise<void> {
+    if (!userId || typeof userId !== 'string') {
+      throw new Error('user_id is required and must be a string');
+    }
+    await removeCredential(
+      TABLE_NAMES.TTS_SETTINGS,
+      { user_id: userId },
+      'encrypted_api_key, api_key',
+    );
   },
 };
 

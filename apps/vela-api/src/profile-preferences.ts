@@ -17,20 +17,20 @@ const DEFAULT_LESSON_DURATION_MINUTES = 6;
 const DEFAULT_DAILY_GOAL = 30;
 
 const LlmEffortSchema = z.enum(LLM_EFFORT_LEVELS);
-const LlmKeySchema = z.string().min(1).max(4096);
 const LlmModelSchema = z.string().min(1).max(512);
 const MAX_THINKING_OVERRIDES = MAX_LLM_THINKING_OVERRIDES;
 
-const LlmPreferencesSchema = z.object({
-  keys: z.partialRecord(z.enum(LLM_PROVIDERS), LlmKeySchema),
-  thinking: z
-    .record(LlmModelSchema, LlmEffortSchema)
-    .refine((entries) => Object.keys(entries).length <= MAX_THINKING_OVERRIDES),
-  defaultModel: z.object({
-    provider: z.enum(LLM_PROVIDERS),
-    model: LlmModelSchema,
-  }),
-}) satisfies z.ZodType<LlmPreferences>;
+const LlmPreferencesSchema = z
+  .object({
+    thinking: z
+      .record(LlmModelSchema, LlmEffortSchema)
+      .refine((entries) => Object.keys(entries).length <= MAX_THINKING_OVERRIDES),
+    defaultModel: z.object({
+      provider: z.enum(LLM_PROVIDERS),
+      model: LlmModelSchema,
+    }),
+  })
+  .strict() satisfies z.ZodType<LlmPreferences>;
 
 export const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -41,20 +41,9 @@ const isKnownProvider = (val: unknown): val is LlmProvider =>
 const isEffortLevel = (val: unknown): val is LlmEffort =>
   typeof val === 'string' && (LLM_EFFORT_LEVELS as readonly string[]).includes(val);
 
-// Lenient on reads: one malformed provider key or thinking entry should never drop the
-// entire llm preferences map and cause saved keys to be lost on the next save.
+// Lenient reads retain valid non-secret LLM preferences when an entry is malformed.
 const LlmPreferencesReadSchema = z.preprocess((val) => {
   if (!isPlainObject(val)) return undefined;
-
-  const rawKeys = isPlainObject(val.keys) ? val.keys : {};
-  const cleanedKeys: Partial<Record<LlmProvider, string>> = {};
-  for (const [k, v] of Object.entries(rawKeys)) {
-    if (isKnownProvider(k) && LlmKeySchema.safeParse(v).success) {
-      cleanedKeys[k] = v as string;
-    } else {
-      console.warn('Ignoring invalid llm.keys entry');
-    }
-  }
 
   const rawThinking = isPlainObject(val.thinking) ? val.thinking : {};
   const cleanedThinking: Record<string, LlmEffort> = {};
@@ -73,7 +62,6 @@ const LlmPreferencesReadSchema = z.preprocess((val) => {
   if (!isPlainObject(val.defaultModel) || !isKnownProvider(val.defaultModel.provider)) {
     console.warn('Replacing invalid llm.defaultModel with the Google default');
     return {
-      keys: cleanedKeys,
       thinking: cleanedThinking,
       defaultModel: { provider: 'google', model: LLM_PROVIDER_REGISTRY.google.defaultModel },
     };
@@ -87,17 +75,24 @@ const LlmPreferencesReadSchema = z.preprocess((val) => {
   };
 
   return {
-    keys: cleanedKeys,
     thinking: cleanedThinking,
     defaultModel: cleanedDefaultModel,
   };
 }, LlmPreferencesSchema.optional().catch(undefined));
 
-// Writes that omit llm keep the raw stored subtree; an explicit llm replacement is
-// authoritative, so deleted keys and overrides stay deleted.
+// Writes that omit llm preserve the stored subtree verbatim, removing only
+// credential fields. Sanitizing here would rewrite a provider/model this build
+// does not recognize (e.g. after a rollback) on an unrelated save.
 export const preserveStoredLlm = (next: Record<string, unknown>, stored: unknown) => {
   if (!isPlainObject(stored) || !('llm' in stored)) return;
-  if (next.llm === undefined) next.llm = stored.llm;
+  if (next.llm !== undefined) return;
+  if (!isPlainObject(stored.llm)) {
+    next.llm = stored.llm;
+    return;
+  }
+  const llm = { ...stored.llm };
+  delete llm.keys;
+  next.llm = llm;
 };
 
 const isSameJsonValue = (a: unknown, b: unknown): boolean => {
@@ -123,18 +118,6 @@ const isSameJsonValue = (a: unknown, b: unknown): boolean => {
   );
 };
 
-// Returns true when stored llm.keys contains a valid key for a provider this
-// build does not recognize (e.g. after a rollback across a provider change),
-// meaning the GET view dropped that key and is not complete.
-export const hasUnrecognizedLlmKey = (preferences: unknown): boolean => {
-  if (!isPlainObject(preferences) || !isPlainObject(preferences.llm)) return false;
-  const rawKeys = preferences.llm.keys;
-  if (!isPlainObject(rawKeys)) return false;
-  return Object.entries(rawKeys).some(
-    ([provider, key]) => !isKnownProvider(provider) && typeof key === 'string' && key.length > 0,
-  );
-};
-
 // Returns true when a markerless PUT's `llm` matches what GET would return for
 // the stored profile's `llm` subtree (old tabs send their full cached preferences
 // on unrelated saves such as darkMode or dailyGoal).
@@ -147,14 +130,13 @@ export const llmMatchesReadSnapshot = (sentLlm: unknown, storedPreferences: unkn
   return isSameJsonValue(sentLlm, readLlm);
 };
 
-// Sanitizes raw preferences for a read/response and reports whether the
-// resulting LLM view is complete (no unrecognized provider keys were dropped).
+// Sanitizes raw preferences and marks the resulting non-secret LLM view complete.
 export const sanitizePreferencesForRead = (rawPreferences: unknown) => {
   const parsed = PreferencesReadSchema.safeParse(normalizePreferences(rawPreferences));
   if (!parsed.success) return null;
   return {
     preferences: parsed.data,
-    isCompleteLlmSnapshot: !hasUnrecognizedLlmKey(rawPreferences),
+    isCompleteLlmSnapshot: true,
   };
 };
 
@@ -184,7 +166,12 @@ const PreferencesShape = {
 
 // Strip unknown keys on writes (PUT) to prevent arbitrary/unexpected keys being stored
 // while still accepting legacy data with extra fields.
-export const PreferencesSchema = z.object(PreferencesShape).strip();
+export const PreferencesSchema = z
+  .object({
+    ...PreferencesShape,
+    llm_keys: z.never().optional(),
+  })
+  .strip();
 
 // Lenient on reads (GET) to prevent legacy keys in DynamoDB from causing 500s.
 // This strips unknown keys while still validating known keys.
@@ -217,7 +204,7 @@ const normalizeRequiredPreferenceNumber = (
     parsedValue = Number.NaN;
   }
   if (!Number.isFinite(parsedValue)) {
-    console.warn(`Invalid ${fieldName}: using fallback ${fallback}`, value);
+    console.warn(`Invalid ${fieldName}: using fallback ${fallback}`);
     return fallback;
   }
   const normalized = Math.trunc(parsedValue);

@@ -1,13 +1,11 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
-import { getTTSSettings, saveTTSSettings } from '@/services/ttsService';
+import { useQuery } from '@tanstack/vue-query';
+import { getTTSSettings } from '@/services/ttsService';
 import { ttsKeys } from '@vela/common';
 import { useAuthStore } from '@/stores/auth';
 import { storeToRefs } from 'pinia';
 import { computed } from 'vue';
 
-/**
- * Hook to fetch TTS settings for the current user
- */
+/** Hook to fetch TTS settings for the current user. */
 export function useTTSSettingsQuery() {
   const authStore = useAuthStore();
   const { user } = storeToRefs(authStore);
@@ -17,35 +15,15 @@ export function useTTSSettingsQuery() {
 
   return useQuery({
     queryKey,
-    queryFn: () => getTTSSettings(),
-    staleTime: 5 * 60 * 1000, // 5 minutes - TTS settings change infrequently
-    gcTime: 10 * 60 * 1000, // 10 minutes
-    enabled,
-  });
-}
-
-export interface TTSSettingsPayload {
-  provider: string;
-  /** Omitted to keep the same provider's saved key. */
-  apiKey?: string | undefined;
-  voiceId?: string | undefined;
-  model?: string | undefined;
-}
-
-/**
- * Hook to update TTS settings
- */
-export function useUpdateTTSSettingsMutation() {
-  const queryClient = useQueryClient();
-  const authStore = useAuthStore();
-  const { user } = storeToRefs(authStore);
-
-  return useMutation({
-    mutationFn: ({ provider, apiKey, voiceId, model }: TTSSettingsPayload) =>
-      saveTTSSettings(provider, apiKey, voiceId, model),
-    onSuccess: () => {
-      // Invalidate TTS settings to refetch updated data
-      queryClient.invalidateQueries({ queryKey: ttsKeys.settings(user.value?.id ?? null) });
+    queryFn: ({ queryKey }) => {
+      const expectedUserId = queryKey[2];
+      if (typeof expectedUserId !== 'string') {
+        throw new Error('Authentication required. Please sign in.');
+      }
+      return getTTSSettings(expectedUserId);
     },
+    staleTime: 5 * 60 * 1000,
+    gcTime: 10 * 60 * 1000,
+    enabled,
   });
 }

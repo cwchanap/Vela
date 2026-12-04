@@ -2,6 +2,7 @@ import { test as base, expect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import {
   ExpectedPreferencesVersionSchema,
+  isPlainObject,
   llmMatchesReadSnapshot,
   normalizePreferences,
   PREFERENCES_READ_CONTRACT,
@@ -11,6 +12,12 @@ import {
   sanitizePreferencesForRead,
 } from '../../../vela-api/src/profile-preferences';
 import type { BrowserContext, Page, Route } from '@playwright/test';
+import { parseCredentialGeneration } from '../../../vela-api/src/validation';
+import {
+  resolveTtsSelection,
+  TTS_PROVIDER_REGISTRY,
+  TTS_PROVIDERS,
+} from '@vela/common/contracts/tts';
 import {
   SYNTHETIC_COGNITO_ENV,
   SYNTHETIC_USER_A,
@@ -21,12 +28,8 @@ import {
 const AUTH_KEY_PREFIX = 'CognitoIdentityServiceProvider';
 const SESSION_BOOTSTRAP_KEY = 'e2e.syntheticSessionEntries';
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-const PROVIDER_LABELS: Record<string, string> = {
-  google: 'Google',
-  openai: 'OpenAI',
-  anthropic: 'Anthropic',
-  openrouter: 'OpenRouter',
-};
+// Mirrors MAX_API_KEY_BYTES in vela-api/src/credentials.ts.
+const MAX_API_KEY_BYTES = 4096;
 
 const base64url = (value: unknown): string =>
   Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -130,9 +133,15 @@ export interface MockDictionaryEntry {
 }
 
 export interface MockLlmPreferences {
-  keys?: Record<string, string>;
   thinking?: Record<string, string>;
   defaultModel?: { provider: string; model: string };
+}
+
+export interface MockTtsSettingsRow {
+  provider: string;
+  voiceId: string | null;
+  model: string | null;
+  hasApiKey: boolean;
 }
 
 export interface MockChatThread {
@@ -156,7 +165,6 @@ export interface MockChatMessage {
 
 export interface MockApi {
   profiles: Map<string, MockProfile>;
-  serverKeyProviders: string[] | null;
   expectedAuthorization: string | null;
   authHeaders: Array<{ method: string; path: string; authorization: string | null }>;
   profilePuts: Array<Record<string, unknown>>;
@@ -175,12 +183,28 @@ export interface MockApi {
     cachedInputTokens: number;
     cacheWriteTokens: number;
   };
-  ttsSettings: {
-    provider: string;
-    voiceId: string | null;
-    model: string | null;
-    hasApiKey: boolean;
-  };
+  /**
+   * Per-user LLM credential store mirroring the server table: the mapped value
+   * stands in for ciphertext and is never returned by any route. Seeds use a
+   * sentinel; submitted drafts are kept only for write assertions.
+   */
+  llmCredentials: Map<string, Map<string, string>>;
+  llmGenerations: Map<string, Map<string, number>>;
+  llmCredentialPuts: Array<{ userId: string; provider: string; apiKey: string }>;
+  llmCredentialDeletes: Array<{ userId: string; provider: string }>;
+  /** When set, GET /api/credentials/llm fails with this status. */
+  credentialStatusError: number | null;
+  /** When set, PUT/DELETE /api/credentials/llm/* fail with this status. */
+  credentialWriteError: number | null;
+  /** Per-user TTS settings rows mirroring the server table. */
+  ttsRows: Map<string, MockTtsSettingsRow>;
+  ttsGenerations: Map<string, number>;
+  /** Last TTS key submitted per user, for write assertions only. Never returned. */
+  ttsSubmittedKeys: Map<string, string>;
+  ttsSettingsPosts: Array<{ userId: string; body: Record<string, unknown> }>;
+  ttsKeyDeletes: Array<{ userId: string }>;
+  /** When set, GET /api/tts/settings fails with this status. */
+  ttsSettingsGetError: number | null;
   /**
    * Read contract advertised on profile responses. Set to null to simulate an
    * API deployed before the contract or an unsafe refetch.
@@ -194,6 +218,11 @@ export interface MockApi {
   /** When true, PUT /profiles/update omits `profile` from the response body. */
   omitPutProfile: boolean;
   seedProfile(_user: SyntheticUser, _preferences?: Record<string, unknown>): MockProfile;
+  /** Mark LLM providers as configured without a plaintext value (ciphertext stand-in). */
+  seedLlmCredentials(_user: SyntheticUser, _providers: string[]): void;
+  seedTtsSettings(_user: SyntheticUser, _settings: Partial<MockTtsSettingsRow>): MockTtsSettingsRow;
+  ttsSettingsFor(_user: SyntheticUser): MockTtsSettingsRow | undefined;
+  configuredLlmProviders(_user: SyntheticUser): string[];
   seedThread(
     _user: SyntheticUser,
     _thread: Partial<MockChatThread> & { ThreadId: string },
@@ -230,10 +259,13 @@ const makeProfile = (user: SyntheticUser, preferences?: Record<string, unknown>)
   updated_at: '2026-01-01T00:00:00.000Z',
 });
 
+// Value stored for seeded credentials: a ciphertext stand-in, never a key a
+// test submitted, so assertions can distinguish seeded state from writes.
+const SEEDED_CREDENTIAL = 'mock-seeded-ciphertext';
+
 const createMockApi = (): MockApi => {
   const state: MockApi = {
     profiles: new Map(),
-    serverKeyProviders: ['google', 'openrouter'],
     expectedAuthorization: null,
     authHeaders: [],
     profilePuts: [],
@@ -247,7 +279,18 @@ const createMockApi = (): MockApi => {
     dictionaryEntries: [],
     chatReply: 'Mock AI reply (synthetic)',
     chatUsage: { inputTokens: 5, outputTokens: 7, cachedInputTokens: 0, cacheWriteTokens: 0 },
-    ttsSettings: { provider: 'elevenlabs', voiceId: null, model: null, hasApiKey: false },
+    llmCredentials: new Map(),
+    llmGenerations: new Map(),
+    llmCredentialPuts: [],
+    llmCredentialDeletes: [],
+    credentialStatusError: null,
+    credentialWriteError: null,
+    ttsRows: new Map(),
+    ttsGenerations: new Map(),
+    ttsSubmittedKeys: new Map(),
+    ttsSettingsPosts: [],
+    ttsKeyDeletes: [],
+    ttsSettingsGetError: null,
     readContract: PREFERENCES_READ_CONTRACT,
     putReadContract: 'inherit',
     omitPutProfile: false,
@@ -255,6 +298,36 @@ const createMockApi = (): MockApi => {
       const profile = makeProfile(user, preferences);
       state.profiles.set(user.userId, profile);
       return profile;
+    },
+    seedLlmCredentials(user, providers) {
+      let userCredentials = state.llmCredentials.get(user.userId);
+      if (!userCredentials) {
+        userCredentials = new Map();
+        state.llmCredentials.set(user.userId, userCredentials);
+      }
+      for (const provider of providers) {
+        userCredentials.set(provider, SEEDED_CREDENTIAL);
+      }
+    },
+    seedTtsSettings(user, settings) {
+      const row: MockTtsSettingsRow = {
+        provider: 'elevenlabs',
+        voiceId: null,
+        model: null,
+        hasApiKey: false,
+        ...settings,
+      };
+      state.ttsRows.set(user.userId, row);
+      if (row.hasApiKey && !state.ttsSubmittedKeys.has(user.userId)) {
+        state.ttsSubmittedKeys.set(user.userId, SEEDED_CREDENTIAL);
+      }
+      return row;
+    },
+    ttsSettingsFor(user) {
+      return state.ttsRows.get(user.userId);
+    },
+    configuredLlmProviders(user) {
+      return [...(state.llmCredentials.get(user.userId)?.keys() ?? [])];
     },
     seedThread(user, thread) {
       const now = Date.now();
@@ -348,7 +421,7 @@ const analyzeSseBody = (body: Record<string, unknown>): string => {
 
 const KNOWN_USERS = [SYNTHETIC_USER_A, SYNTHETIC_USER_B];
 
-const authenticateRequest = (authorization: string | null): SyntheticUser | null => {
+export const authenticateRequest = (authorization: string | null): SyntheticUser | null => {
   const token = /^Bearer (.+)$/.exec(authorization ?? '')?.[1];
   if (!token) return null;
   const segments = token.split('.');
@@ -445,7 +518,20 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
     if (body.preferences !== undefined) {
       if (body.expected_preferences_version === undefined)
         return jsonResponse(route, { error: 'Reload your profile' }, 428);
-      const parsed = PreferencesSchema.safeParse(body.preferences);
+      let preferencesInput = body.preferences;
+      if (
+        body.llm_write_contract === undefined &&
+        isPlainObject(preferencesInput) &&
+        isPlainObject(preferencesInput.llm)
+      ) {
+        const keys = preferencesInput.llm.keys;
+        if (isPlainObject(keys) && Object.keys(keys).length === 0) {
+          const llm = { ...preferencesInput.llm };
+          delete llm.keys;
+          preferencesInput = { ...preferencesInput, llm };
+        }
+      }
+      const parsed = PreferencesSchema.safeParse(preferencesInput);
       if (!parsed.success) return jsonResponse(route, { error: 'Invalid preferences' }, 400);
       parsedPreferences = parsed.data as Record<string, unknown>;
       // A tab that read an older API cannot prove its LLM snapshot is
@@ -487,16 +573,106 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
     });
   }
 
-  if (path === '/api/llm-chat/capabilities' && method === 'GET') {
-    if (state.serverKeyProviders === null) {
-      return jsonResponse(route, { error: 'Capabilities unavailable' }, 500);
+  const credentialsLlmMatch = /^\/api\/credentials\/llm(?:\/([^/]+))?$/.exec(path);
+  if (credentialsLlmMatch) {
+    const provider = decodeURIComponent(credentialsLlmMatch[1] ?? '');
+    if (!credentialsLlmMatch[1] && method === 'GET') {
+      // Mirror the route: status is metadata only, ordered by the provider registry.
+      if (state.credentialStatusError !== null) {
+        return jsonResponse(
+          route,
+          { error: 'Credential service unavailable' },
+          state.credentialStatusError,
+        );
+      }
+      const configured = new Set(state.llmCredentials.get(authUser.userId)?.keys() ?? []);
+      const ordered = ['google', 'openai', 'anthropic', 'openrouter'].filter((p) =>
+        configured.has(p),
+      );
+      const generations = state.llmGenerations.get(authUser.userId);
+      return jsonResponse(route, {
+        configuredProviders: ordered,
+        revocationGenerations: Object.fromEntries(
+          ['google', 'openai', 'anthropic', 'openrouter'].map((p) => [
+            p,
+            generations?.get(p) ?? null,
+          ]),
+        ),
+      });
     }
-    return jsonResponse(route, { serverKeyProviders: [...state.serverKeyProviders] });
+    if (credentialsLlmMatch[1] && method === 'PUT') {
+      if (!['google', 'openai', 'anthropic', 'openrouter'].includes(provider)) {
+        return jsonResponse(route, { error: 'Unsupported LLM provider' }, 400);
+      }
+      const body = readJsonBody(route);
+      const apiKey = typeof body.apiKey === 'string' ? body.apiKey : '';
+      if (!apiKey.trim()) {
+        return jsonResponse(route, { error: 'Invalid API key' }, 400);
+      }
+      const expectedGeneration = parseCredentialGeneration(body.expectedGeneration);
+      if (expectedGeneration === undefined) {
+        return jsonResponse(route, { error: 'Invalid credential generation' }, 400);
+      }
+      if (state.credentialWriteError !== null) {
+        return jsonResponse(
+          route,
+          { error: 'Credential service unavailable' },
+          state.credentialWriteError,
+        );
+      }
+      if (
+        expectedGeneration !== (state.llmGenerations.get(authUser.userId)?.get(provider) ?? null)
+      ) {
+        return jsonResponse(route, { error: 'Credential changed. Refresh and try again.' }, 409);
+      }
+      let userCredentials = state.llmCredentials.get(authUser.userId);
+      if (!userCredentials) {
+        userCredentials = new Map();
+        state.llmCredentials.set(authUser.userId, userCredentials);
+      }
+      userCredentials.set(provider, apiKey);
+      state.llmCredentialPuts.push({ userId: authUser.userId, provider, apiKey });
+      return jsonResponse(route, { provider, configured: true });
+    }
+    if (credentialsLlmMatch[1] && method === 'DELETE') {
+      if (!['google', 'openai', 'anthropic', 'openrouter'].includes(provider)) {
+        return jsonResponse(route, { error: 'Unsupported LLM provider' }, 400);
+      }
+      if (state.credentialWriteError !== null) {
+        return jsonResponse(
+          route,
+          { error: 'Credential service unavailable' },
+          state.credentialWriteError,
+        );
+      }
+      state.llmCredentials.get(authUser.userId)?.delete(provider);
+      let generations = state.llmGenerations.get(authUser.userId);
+      if (!generations) {
+        generations = new Map();
+        state.llmGenerations.set(authUser.userId, generations);
+      }
+      generations.set(provider, (generations.get(provider) ?? 0) + 1);
+      state.llmCredentialDeletes.push({ userId: authUser.userId, provider });
+      return jsonResponse(route, { provider, configured: false });
+    }
   }
 
   if (path === '/api/llm-chat' && method === 'POST') {
     const body = readJsonBody(route);
     state.chatBodies.push(body);
+    // Mirror the server contract: request-body keys are rejected outright and
+    // inference resolves only the caller's stored credential.
+    if ('apiKey' in body) {
+      return jsonResponse(route, { error: 'apiKey: API keys must be configured in Settings' }, 400);
+    }
+    const provider = typeof body.provider === 'string' ? body.provider : '';
+    if (!state.llmCredentials.get(authUser.userId)?.has(provider)) {
+      return jsonResponse(
+        route,
+        { error: 'LLM API key not configured. Add a key in Settings.', code: 'llm_not_configured' },
+        400,
+      );
+    }
     return jsonResponse(route, {
       text: state.chatReply,
       usage: { ...state.chatUsage },
@@ -694,10 +870,18 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
   if (path === '/api/my-dictionaries/analyze' && method === 'POST') {
     const body = readJsonBody(route);
     state.analyzeBodies.push(body);
-    if (typeof body.apiKey !== 'string' || body.apiKey.length === 0) {
-      const provider = typeof body.provider === 'string' ? body.provider : 'google';
-      const label = PROVIDER_LABELS[provider] ?? provider;
-      return jsonResponse(route, { error: `Missing API key for ${label} provider` }, 400);
+    // Mirror the server contract: request-body keys are rejected outright and
+    // analysis resolves only the caller's stored credential.
+    if ('apiKey' in body) {
+      return jsonResponse(route, { error: 'API keys must be configured in Settings' }, 400);
+    }
+    const provider = typeof body.provider === 'string' ? body.provider : '';
+    if (!state.llmCredentials.get(authUser.userId)?.has(provider)) {
+      return jsonResponse(
+        route,
+        { error: 'LLM API key not configured. Add a key in Settings.', code: 'llm_not_configured' },
+        400,
+      );
     }
     return route.fulfill({
       status: 200,
@@ -706,17 +890,108 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
     });
   }
 
-  if (path === '/api/tts/settings' && method === 'GET') {
-    return jsonResponse(route, { ...state.ttsSettings });
+  if (
+    (path === '/api/tts/settings' || path === '/api/tts/settings/selection') &&
+    method === 'GET'
+  ) {
+    if (path === '/api/tts/settings' && state.ttsSettingsGetError !== null) {
+      return jsonResponse(
+        route,
+        { error: 'Credential service temporarily unavailable. Please try again.' },
+        state.ttsSettingsGetError,
+      );
+    }
+    // Mirror the route: status derives only from ciphertext presence, and
+    // absent rows resolve to the ElevenLabs defaults. Never returns key material.
+    const row = state.ttsRows.get(authUser.userId);
+    const providerValue = row?.provider || 'elevenlabs';
+    const provider = (TTS_PROVIDERS as readonly string[]).includes(providerValue)
+      ? (providerValue as (typeof TTS_PROVIDERS)[number])
+      : 'elevenlabs';
+    return jsonResponse(route, {
+      hasApiKey: row?.hasApiKey === true,
+      ...(path === '/api/tts/settings'
+        ? { revocationGeneration: state.ttsGenerations.get(authUser.userId) ?? null }
+        : {}),
+      ...resolveTtsSelection(provider, row?.model ?? null, row?.voiceId ?? null),
+    });
   }
 
   if (path === '/api/tts/settings' && method === 'POST') {
     const body = readJsonBody(route);
-    const provider = typeof body.provider === 'string' ? body.provider : 'elevenlabs';
-    // Mirror the API route: a blank/omitted key retains the stored key only
-    // for the provider that owns it; any other provider needs a new key.
+    state.ttsSettingsPosts.push({ userId: authUser.userId, body });
+    const invalidConfiguration = (error: string) =>
+      jsonResponse(route, { error, code: 'tts_invalid_provider_configuration' }, 400);
+    const provider = typeof body.provider === 'string' ? body.provider : '';
+    if (!(TTS_PROVIDERS as readonly string[]).includes(provider)) {
+      return invalidConfiguration('Invalid enum value');
+    }
+    // Mirror SaveTTSSettingsSchema: request validation runs before the
+    // handler's fence, so a malformed save is a 400 even against a stale
+    // generation — apiKey must be a string when present (null is rejected,
+    // not treated as retention), voiceId/model are string|null, and new
+    // writes must name a supported model and voice for the provider.
+    if (body.apiKey !== undefined && typeof body.apiKey !== 'string') {
+      return invalidConfiguration('Invalid input: expected string for apiKey');
+    }
+    if (body.voiceId !== undefined && body.voiceId !== null && typeof body.voiceId !== 'string') {
+      return invalidConfiguration('Invalid input: expected string for voiceId');
+    }
+    if (body.model !== undefined && body.model !== null && typeof body.model !== 'string') {
+      return invalidConfiguration('Invalid input: expected string for model');
+    }
+    const providerInfo = TTS_PROVIDER_REGISTRY[provider as (typeof TTS_PROVIDERS)[number]];
+    const voiceId = typeof body.voiceId === 'string' ? body.voiceId : null;
+    const model = typeof body.model === 'string' ? body.model : null;
+    if (model !== null && !providerInfo.models.some(({ id }) => id === model)) {
+      return invalidConfiguration('Unsupported TTS model');
+    }
+    if (
+      voiceId !== null &&
+      providerInfo.voices !== null &&
+      !providerInfo.voices.includes(voiceId)
+    ) {
+      return invalidConfiguration('Unsupported TTS voice');
+    }
+    // Mirror the API route: every save — key-bearing or settings-only — must
+    // carry a parseable revocation fence before any retention or conflict check.
     const providedKey = typeof body.apiKey === 'string' && body.apiKey.trim().length > 0;
-    if (!providedKey && !(state.ttsSettings.provider === provider && state.ttsSettings.hasApiKey)) {
+    const expectedGeneration = parseCredentialGeneration(body.expectedGeneration);
+    if (expectedGeneration === undefined) {
+      return jsonResponse(
+        route,
+        { error: 'Invalid credential generation', code: 'tts_settings_conflict' },
+        400,
+      );
+    }
+    // Mirror encryptApiKey's size guard on the key-bearing path: it runs
+    // after generation parsing and before the conditional write's fence, so
+    // an oversized key is a 400 even against a stale generation.
+    if (
+      providedKey &&
+      Buffer.byteLength((body.apiKey as string).trim(), 'utf8') > MAX_API_KEY_BYTES
+    ) {
+      return invalidConfiguration('Invalid TTS API key');
+    }
+    const existing = state.ttsRows.get(authUser.userId);
+    // Mirror the route's ordering: the revocation fence is checked before
+    // retention classification, so a stale save conflicts even when the row
+    // no longer offers a retainable key.
+    if (expectedGeneration !== (state.ttsGenerations.get(authUser.userId) ?? null)) {
+      return jsonResponse(
+        route,
+        {
+          error: providedKey
+            ? 'TTS settings changed. Refresh and try again.'
+            : 'TTS settings changed while saving. Please reload and try again.',
+          code: 'tts_settings_conflict',
+        },
+        409,
+      );
+    }
+    // A blank/omitted key retains the stored key only for the provider that
+    // owns it; any other provider needs a new key.
+    if (!providedKey && !(existing?.provider === provider && existing.hasApiKey)) {
       return jsonResponse(
         route,
         {
@@ -726,13 +1001,23 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
         400,
       );
     }
-    state.ttsSettings = {
-      provider,
-      voiceId: typeof body.voiceId === 'string' ? body.voiceId : null,
-      model: typeof body.model === 'string' ? body.model : null,
-      hasApiKey: true,
-    };
+    state.ttsRows.set(authUser.userId, { provider, voiceId, model, hasApiKey: true });
+    if (providedKey) {
+      state.ttsSubmittedKeys.set(authUser.userId, (body.apiKey as string).trim());
+    }
     return jsonResponse(route, { success: true, message: 'TTS settings saved successfully' });
+  }
+
+  if (path === '/api/tts/settings/key' && method === 'DELETE') {
+    // Removal advances the independent TTS fence, including for absent rows.
+    state.ttsKeyDeletes.push({ userId: authUser.userId });
+    const existing = state.ttsRows.get(authUser.userId);
+    if (existing) {
+      state.ttsRows.set(authUser.userId, { ...existing, hasApiKey: false });
+    }
+    state.ttsSubmittedKeys.delete(authUser.userId);
+    state.ttsGenerations.set(authUser.userId, (state.ttsGenerations.get(authUser.userId) ?? 0) + 1);
+    return jsonResponse(route, { success: true });
   }
 
   if (path === '/api/dictionary/lookup' && method === 'GET') {
@@ -765,6 +1050,37 @@ const installMocks = async (context: BrowserContext, state: MockApi): Promise<vo
   await context.route('**/api/**', (route) => handleApiRoute(state, route));
 };
 
+export const installSyntheticAuth = async (
+  context: BrowserContext,
+  state: MockApi,
+  user: SyntheticUser,
+  tokens = makeSyntheticTokens(user),
+): Promise<void> => {
+  await context.addInitScript(
+    ({ bootstrapKey, authKeyPrefix, entries }) => {
+      try {
+        const staged = window.localStorage.getItem(bootstrapKey);
+        const sessionEntries = staged ? (JSON.parse(staged) as Array<[string, string]>) : entries;
+        const staleKeys: string[] = [];
+        for (let i = 0; i < window.localStorage.length; i += 1) {
+          const key = window.localStorage.key(i);
+          if (key && key.startsWith(authKeyPrefix)) staleKeys.push(key);
+        }
+        for (const key of staleKeys) window.localStorage.removeItem(key);
+        for (const [key, value] of sessionEntries) window.localStorage.setItem(key, value);
+      } catch {
+        return;
+      }
+    },
+    {
+      bootstrapKey: SESSION_BOOTSTRAP_KEY,
+      authKeyPrefix: AUTH_KEY_PREFIX,
+      entries: buildSessionEntries(user, tokens),
+    },
+  );
+  await installMocks(context, state);
+};
+
 export interface SyntheticAuthFixtures {
   apiMock: MockApi;
   authedPage: Page;
@@ -777,33 +1093,7 @@ export const test = base.extend<SyntheticAuthFixtures>({
   authedPage: async ({ context, page, apiMock }, use) => {
     const tokens = makeSyntheticTokens(SYNTHETIC_USER_A);
     apiMock.expectedAuthorization = `Bearer ${tokens.idToken}`;
-    await context.addInitScript(
-      ({ bootstrapKey, authKeyPrefix, entries }) => {
-        try {
-          const staged = window.localStorage.getItem(bootstrapKey);
-          const sessionEntries = staged ? (JSON.parse(staged) as Array<[string, string]>) : entries;
-          const staleKeys: string[] = [];
-          for (let i = 0; i < window.localStorage.length; i += 1) {
-            const key = window.localStorage.key(i);
-            if (key && key.startsWith(authKeyPrefix)) staleKeys.push(key);
-          }
-          for (const key of staleKeys) {
-            window.localStorage.removeItem(key);
-          }
-          for (const [key, value] of sessionEntries) {
-            window.localStorage.setItem(key, value);
-          }
-        } catch {
-          return;
-        }
-      },
-      {
-        bootstrapKey: SESSION_BOOTSTRAP_KEY,
-        authKeyPrefix: AUTH_KEY_PREFIX,
-        entries: buildSessionEntries(SYNTHETIC_USER_A, tokens),
-      },
-    );
-    await installMocks(context, apiMock);
+    await installSyntheticAuth(context, apiMock, SYNTHETIC_USER_A, tokens);
     await use(page);
   },
 });

@@ -38,7 +38,17 @@
               :pair="chat.activeModel"
               :options="modelOptions"
               :thinking="chat.thinkingOverride"
-              :disabled="chat.isLoading || chat.modelPatchPending || chat.threadSelectPending"
+              :disabled="
+                chat.isLoading ||
+                chat.modelPatchPending ||
+                chat.threadSelectPending ||
+                credentialsPending ||
+                credentialsError
+              "
+              :credential-state="credentialState"
+              :provider-configured="activeProviderConfigured"
+              :has-pending-reply="!!chat.pendingCredentialReply"
+              @retry-credentials="retryCredentialStatus()"
               @update:pair="onModelSelect"
               @update:thinking="onThinkingSelect"
             />
@@ -118,16 +128,16 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue';
 import { useQuasar } from 'quasar';
-import { useQueryClient } from '@tanstack/vue-query';
+import { onlineManager, useQueryClient } from '@tanstack/vue-query';
 import {
   chatKeys,
   LLM_PROVIDERS,
   LLM_PROVIDER_REGISTRY,
   type LlmEffort,
-  type LlmMessage,
   type LlmModelPair,
+  type LlmProvider,
 } from '@vela/common';
-import { useChatStore } from '../../stores/chat';
+import { useChatStore, type SavedTurnGeneration } from '../../stores/chat';
 import { useLLMSettingsStore, type LlmSelection } from '../../stores/llmSettings';
 import { useAuthStore } from '../../stores/auth';
 import ChatMessageList from './components/ChatMessageList.vue';
@@ -142,7 +152,7 @@ import {
   useSaveChatMessage,
   useChatMessages,
 } from '../../composables/queries';
-import { useServerKeyProviders } from '../../composables/queries/useServerKeyProviders';
+import { useConfiguredLlmProviders } from '../../composables/queries/useConfiguredLlmProviders';
 import type { ChatThreadSummaryDTO } from '../../services/chatHistoryService';
 import { llmClient, describeLlmError } from '../../services/llm';
 import { isAccountChangedError } from '../../utils/httpClient';
@@ -159,7 +169,14 @@ const chat = useChatStore();
 const llmSettings = useLLMSettingsStore();
 const auth = useAuthStore();
 const queryClient = useQueryClient();
-const { serverKeyProviders } = useServerKeyProviders();
+const {
+  credentialStatusQuery,
+  configuredProviders,
+  ensureProviderConfigured,
+  refreshConfiguredProviders,
+  isPending: credentialsPending,
+  isError: credentialsError,
+} = useConfiguredLlmProviders();
 
 // Greeting message constant
 const GREETING_MESSAGE =
@@ -237,6 +254,9 @@ const reseedUntouchedSeed = () => {
   if (
     !current ||
     !chat.activeModelIsSeed ||
+    // An in-flight send already committed this seed: the persisted turn and
+    // the picker must keep the pair the send captured, not a hydrated default.
+    chat.isLoading ||
     chat.isPersistedThread ||
     chat.messages.some((m) => m.type === 'user') ||
     (current.provider === next.provider && current.model === next.model)
@@ -265,7 +285,7 @@ watch(
 );
 
 const modelOptions = computed<LlmModelOption[]>(() => {
-  const options = buildLlmModelOptions(llmSettings.llm.keys, serverKeyProviders.value);
+  const options = buildLlmModelOptions(configuredProviders.value);
   const pair = chat.activeModel;
   if (pair) {
     const value = pairToOptionValue(pair.provider, pair.model);
@@ -335,6 +355,7 @@ const onModelSelect = async (pair: LlmModelPair) => {
   // generation-guarded transitions that are already in flight must not land
   // over it once it resolves.
   const opGen = chat.nextGeneration();
+  chat.clearPendingCredentialReply();
   const patchToken = chat.startModelPatch();
   try {
     await updateThreadMutation.mutateAsync({
@@ -513,6 +534,7 @@ const selectThread = async (t: ChatThreadSummaryDTO) => {
   if (chat.isLoading || chat.modelPatchPending || isDeletePending(t.ThreadId)) return;
   const uid = getUserId();
   const opGen = chat.nextGeneration();
+  chat.clearPendingCredentialReply();
   const sessionGen = auth.sessionGeneration;
   // The pending lock lives in the store: a route remount must not drop it
   // and let a model pick race the in-flight restore.
@@ -576,35 +598,278 @@ const selectThread = async (t: ChatThreadSummaryDTO) => {
   }
 };
 
-// Availability must hold on the current snapshot both before saving and
+const credentialState = computed<'checking' | 'error' | 'ready'>(() => {
+  if (credentialsPending.value) return 'checking';
+  if (credentialsError.value) return 'error';
+  return 'ready';
+});
+const configuredFor = (provider: LlmProvider) =>
+  credentialState.value === 'ready' && configuredProviders.value.includes(provider);
+const activeProviderConfigured = computed(() =>
+  chat.activeModel ? configuredFor(chat.activeModel.provider) : false,
+);
+
+// Availability must hold on a fresh settled snapshot both before saving and
 // again immediately before generate: the awaited save gives Settings time to
-// change (e.g. a removed key), and there is no silent fallback to a server
-// key that capabilities have not confirmed.
-const ensureSendable = (pair: LlmModelPair, selection: LlmSelection): boolean => {
-  if (!selection.apiKey && !serverKeyProviders.value.includes(selection.provider)) {
+// change (e.g. a removed key), and there is no silent shared-server-key
+// fallback when the user's credential status is unconfirmed or missing.
+const ensureSendable = async (
+  pair: LlmModelPair,
+  selection: LlmSelection,
+  useFreshRead = true,
+  verifiedProviders?: LlmProvider[],
+): Promise<boolean> => {
+  if (credentialsPending.value) {
     $q.notify({
-      type: 'warning',
-      message: `No API key for ${
-        LLM_PROVIDER_REGISTRY[selection.provider].label
-      } and no confirmed server key. Add a key in Settings or retry the availability check.`,
+      type: 'info',
+      message: 'Checking saved API keys. Try again in a moment.',
     });
     return false;
   }
-  // A retired/unknown stored model id is display-only even with a provider
-  // key: block the send (before saving) while keeping the selection visible.
-  if (!isPairAvailable(modelOptions.value, pair)) {
+  if (credentialsError.value) {
     $q.notify({
       type: 'warning',
-      message: `The ${LLM_PROVIDER_REGISTRY[selection.provider].label} model ${selection.model} is no longer available. Pick another model in the header.`,
+      message: 'API key status could not be checked. Retry the check before sending.',
+    });
+    return false;
+  }
+  // Callers that just awaited a settled status read pass useFreshRead=false
+  // with the verified provider list: the snapshot is already fresh and a
+  // missing provider is confirmed. 'unknown' means the check itself could
+  // not complete — inconclusive, never a confirmed miss.
+  let providerReady: boolean;
+  let providerUnconfirmed = false;
+  if (useFreshRead) {
+    const check = await ensureProviderConfigured(selection.provider);
+    providerReady = check === 'configured';
+    providerUnconfirmed = check === 'unknown';
+  } else if (verifiedProviders !== undefined) {
+    providerReady = verifiedProviders.includes(selection.provider);
+  } else {
+    providerReady = configuredProviders.value.includes(selection.provider);
+  }
+  if (!providerReady) {
+    $q.notify({
+      type: 'warning',
+      message:
+        providerUnconfirmed || credentialsError.value
+          ? 'API key status could not be checked. Retry the check before sending.'
+          : `No API key saved for ${
+              LLM_PROVIDER_REGISTRY[selection.provider].label
+            }. Add one in Settings.`,
+    });
+    return false;
+  }
+  // A retired/unknown stored model id is display-only even with a configured
+  // provider credential: block the send while keeping the selection visible.
+  if (!isPairAvailable(buildLlmModelOptions([pair.provider]), pair)) {
+    $q.notify({
+      type: 'warning',
+      message: `The ${LLM_PROVIDER_REGISTRY[selection.provider].label} model ${selection.model} is retired or unsupported. Pick another model in the header.`,
     });
     return false;
   }
   return true;
 };
 
+// A credential-status failure can happen after the user turn has already been
+// committed. Keep that exact continuation so the picker retry can finish the
+// reply instead of forcing the user to append the same turn a second time.
+const samePendingReply = (a: SavedTurnGeneration, b: SavedTurnGeneration) =>
+  a.opGen === b.opGen && a.sessionGen === b.sessionGen && a.threadId === b.threadId;
+
+const pendingReplyIsLive = (pending: SavedTurnGeneration) => {
+  const current = chat.pendingCredentialReply;
+  return (
+    !!current &&
+    samePendingReply(current, pending) &&
+    auth.sessionGeneration === pending.sessionGen &&
+    chat.chatId === pending.threadId
+  );
+};
+
+const clearPendingCredentialReply = (savedTurn: SavedTurnGeneration) => {
+  const current = chat.pendingCredentialReply;
+  if (current && samePendingReply(current, savedTurn)) chat.clearPendingCredentialReply();
+};
+
+const generateSavedTurn = async (savedTurn: SavedTurnGeneration): Promise<void> => {
+  const { saveCid, uid, activePair, thinkingOverride, turns, requestMessages, userSaved } =
+    savedTurn;
+  const isStale = () => isStaleOperation(savedTurn.opGen, savedTurn.sessionGen);
+  const systemPrompt =
+    'You are a helpful Japanese learning assistant. Keep responses concise and friendly. When relevant, include romaji for Japanese text.';
+
+  // Resolve the request selection and the explicit override together,
+  // immediately before generation: Settings key/effort edits during the
+  // awaited save above must not leak into this request.
+  const requestSelection = llmSettings.selectionFor(activePair);
+  // One verified status read: a Settings save can supersede a raw refetch,
+  // so the settled path waits for the replacement read and consumes only a
+  // non-invalidated snapshot instead of abandoning a persisted turn.
+  const verifiedProviders = await refreshConfiguredProviders();
+  // The awaited read is another suspension point: A→B and even A→B→A
+  // must not start paid generation or surface guidance in the replacement
+  // session merely because the subject string matches again.
+  if (isStale()) return;
+  if (verifiedProviders === undefined) {
+    const currentPending = chat.pendingCredentialReply;
+    const preserveSavedPending =
+      !savedTurn.userSaved &&
+      !!currentPending &&
+      currentPending.userSaved &&
+      pendingReplyIsLive(currentPending);
+    if (!preserveSavedPending) chat.setPendingCredentialReply(savedTurn);
+    $q.notify({
+      type: 'warning',
+      message: 'API key status could not be checked. Retry the check before sending.',
+    });
+    return;
+  }
+  // The recovery only covers an inconclusive status read. Once a read
+  // verifies — even when it declines generation — the pending continuation
+  // has been consumed and must not fire from a later unrelated retry.
+  clearPendingCredentialReply(savedTurn);
+  if (!(await ensureSendable(activePair, requestSelection, false, verifiedProviders))) return;
+  // The awaited check is the last suspension point before paid generation:
+  // re-verify the operation identity so a superseded send never generates.
+  if (isStale()) return;
+  const thinking = thinkingOverride ?? requestSelection.thinking;
+  // Snapshot immediately before generate: cache evidence is dated from
+  // request start, not response completion.
+  const requestStartedAt = Date.now();
+  const resp = await llmClient.generate(
+    {
+      provider: requestSelection.provider,
+      model: requestSelection.model,
+      ...(thinking ? { thinking } : {}),
+      system: systemPrompt,
+      messages: requestMessages.map((message) => ({ ...message })),
+    },
+    uid,
+  );
+  if (isStale()) return;
+
+  // A successful-but-empty reply must not be stored: an empty assistant
+  // turn would make the next request fail content min(1) validation.
+  if (!resp.text.trim()) {
+    throw new Error('The AI returned an empty response. Please try again.');
+  }
+
+  chat.addMessage({ type: 'ai', content: resp.text });
+  turns.push({ message: resp.text, isUser: false });
+
+  // Cache evidence only on positive reads/writes, and only for providers
+  // with a prompt-cache TTL: otherwise clear the timer and omit lastLlmAt
+  // so the assistant-save transaction REMOVEs any old timestamp. A failed
+  // history save below may keep this local estimate but claims nothing.
+  const usage = resp.usage;
+  const hasCacheEvidence = !!usage && (usage.cachedInputTokens > 0 || usage.cacheWriteTokens > 0);
+  const assistantLastLlmAt =
+    hasCacheEvidence && LLM_PROVIDER_REGISTRY[activePair.provider].cacheTtlSeconds !== null
+      ? requestStartedAt
+      : undefined;
+  chat.setCacheStartedAt(assistantLastLlmAt ?? null);
+
+  // Skip the assistant save when the user save failed: the message would be
+  // written without a companion user turn or surviving thread metadata.
+  if (userSaved) {
+    const assistantSave = await persistMessage(
+      saveCid,
+      uid,
+      resp.text,
+      false,
+      isStale,
+      activePair,
+      assistantLastLlmAt,
+      requestStartedAt,
+    );
+    if (assistantSave === 'gone') {
+      await restartDeletedChat(
+        uid,
+        turns,
+        isStale,
+        activePair,
+        assistantLastLlmAt,
+        requestStartedAt,
+      );
+    }
+  }
+};
+
+const reportSendFailure = (e: unknown, isStale: () => boolean) => {
+  if (isStale()) return;
+  console.error(e);
+  const message = describeLlmError(e, 'Failed to get AI response');
+  chat.setError(message);
+  $q.notify({ type: 'negative', message });
+};
+
+const finishSendAttempt = async (isStale: () => boolean) => {
+  if (isStale()) return;
+  chat.setTyping(false);
+  chat.setLoading(false);
+  // A declined send committed no turn: retry the untouched-seed check
+  // here so hydration deferred by the in-flight lock is not lost until
+  // remount. A committed turn already vetoes the reseed on its own.
+  reseedUntouchedSeed();
+  await scrollToBottom();
+};
+
+const resumePendingReply = async (pending: SavedTurnGeneration) => {
+  if (chat.isLoading || chat.modelPatchPending) return;
+  if (!pendingReplyIsLive(pending)) {
+    clearPendingCredentialReply(pending);
+    return;
+  }
+  if (!onlineManager.isOnline()) {
+    $q.notify({
+      type: 'warning',
+      message: 'You are offline. Reconnect to retry the pending reply.',
+    });
+    return;
+  }
+  // The retry is itself the current chat operation. Re-keying the recovery
+  // lets a preflight-declined or unsaved replacement send leave the original
+  // continuation retryable while still superseding older in-flight work.
+  const opGen = chat.nextGeneration();
+  const resumedTurn = { ...pending, opGen };
+  chat.setPendingCredentialReply(resumedTurn);
+  const isStale = () => isStaleOperation(resumedTurn.opGen, resumedTurn.sessionGen);
+  chat.clearError();
+  chat.setLoading(true);
+  chat.setTyping(true);
+  try {
+    await generateSavedTurn(resumedTurn);
+  } catch (e: unknown) {
+    reportSendFailure(e, isStale);
+  } finally {
+    await finishSendAttempt(isStale);
+  }
+};
+
+const retryCredentialStatus = () => {
+  const pending = chat.pendingCredentialReply;
+  if (!pending) {
+    void credentialStatusQuery.refetch();
+    return;
+  }
+  void resumePendingReply(pending);
+};
+
 const onSend = async (draft: string) => {
   const content = draft.trim();
-  if (!content || chat.isLoading || chat.modelPatchPending) return;
+  if (!content || chat.isLoading || chat.modelPatchPending || chat.threadSelectPending) return;
+
+  const pending = chat.pendingCredentialReply;
+  const pendingContent = pending?.turns[0]?.isUser ? pending.turns[0].message : undefined;
+  if (pending && pendingReplyIsLive(pending) && pendingContent === content) {
+    // The first attempt already appended and saved this user turn. Treat an
+    // identical resend as the retry for that turn, not as a new turn.
+    input.value = '';
+    await resumePendingReply(pending);
+    return;
+  }
 
   chat.clearError();
 
@@ -617,18 +882,48 @@ const onSend = async (draft: string) => {
   const activePair: LlmModelPair = chat.activeModel ?? { ...llmSettings.llm.defaultModel };
   const thinkingOverride = chat.thinkingOverride;
   const activeSelection = llmSettings.selectionFor(activePair);
-  if (!ensureSendable(activePair, activeSelection)) return;
-
-  const opGen = chat.nextGeneration();
+  // The credential refresh inside ensureSendable awaits. Do not claim a new
+  // chat operation for a send that is declined before committing: doing so
+  // would supersede both thread restores and any older pending reply for no
+  // replacement turn. The loading lock below bars user-driven operations while
+  // those checks run; the baseline generation still guards unconventional
+  // mutations before the commit point.
+  const generationBeforeChecks = chat.generation;
   const sessionGen = auth.sessionGeneration;
-  const isStale = () => isStaleOperation(opGen, sessionGen);
-  chat.addMessage({ type: 'user', content });
-  input.value = '';
+  const contextChangedBeforeCommit = () =>
+    chat.generation !== generationBeforeChecks || auth.sessionGeneration !== sessionGen;
+  // The live input can diverge from the submitted draft while the credential
+  // check awaits; only an untouched draft is cleared below.
+  const submittedInput = input.value;
+  let isStale = contextChangedBeforeCommit;
+  // Claim the loading lock before the first await: every mutating control —
+  // model pick, thread select, new chat, delete, repeat send — gates on
+  // isLoading, so the credential refresh cannot be raced by a mid-check
+  // selection change.
   chat.setLoading(true);
-  chat.setTyping(true);
-  await scrollToBottom();
-
   try {
+    // The credential check awaits inside the lock: every exit — decline,
+    // throw or supersession — must release it from the finally below.
+    if (!(await ensureSendable(activePair, activeSelection))) return;
+    if (isStale()) return;
+    // Generation needs the network and the history save would pause until
+    // reconnect: decline before committing the turn, matching the
+    // credential-miss path above.
+    if (!onlineManager.isOnline()) {
+      $q.notify({
+        type: 'warning',
+        message: 'You are offline. Reconnect to send a message.',
+      });
+      return;
+    }
+    if (contextChangedBeforeCommit()) return;
+    const opGen = chat.nextGeneration();
+    isStale = () => isStaleOperation(opGen, sessionGen);
+    chat.addMessage({ type: 'user', content });
+    if (input.value === submittedInput) input.value = '';
+    chat.setTyping(true);
+    await scrollToBottom();
+
     const turns: Array<{ message: string; isUser: boolean }> = [{ message: content, isUser: true }];
     let saveCid = cid;
     const firstSave = await persistMessage(saveCid, uid, content, true, isStale, activePair);
@@ -638,7 +933,12 @@ const onSend = async (draft: string) => {
       userSaved = restarted !== null;
       if (restarted !== null) saveCid = restarted;
     }
+    // A durable replacement turn supersedes the older recovery continuation.
+    // Declined sends and unsaved local attempts must not erase that retry path,
+    // and a save that settles after an account switch must not erase the
+    // replacement session's own continuation.
     if (userSaved && !isStale()) {
+      chat.clearPendingCredentialReply();
       // Cancel any in-flight list GET first: with no cached data a bare
       // invalidate dedupes into that pending snapshot, which can predate this
       // turn's row (initial load) and would then never carry it. Cancelling
@@ -651,93 +951,26 @@ const onSend = async (draft: string) => {
     }
     if (isStale()) return;
 
-    const systemPrompt =
-      'You are a helpful Japanese learning assistant. Keep responses concise and friendly. When relevant, include romaji for Japanese text.';
-
-    const history: LlmMessage[] = chat.messages.map((m) => ({
-      role: m.type === 'user' ? 'user' : 'assistant',
-      content: m.content,
-    }));
-
-    // Resolve the request selection and the explicit override together,
-    // immediately before generation: Settings key/effort edits during the
-    // awaited save above must not leak into this request.
-    const requestSelection = llmSettings.selectionFor(activePair);
-    if (!ensureSendable(activePair, requestSelection)) return;
-    const thinking = thinkingOverride ?? requestSelection.thinking;
-    // Snapshot immediately before generate: cache evidence is dated from
-    // request start, not response completion.
-    const requestStartedAt = Date.now();
-    const resp = await llmClient.generate(
-      {
-        provider: requestSelection.provider,
-        model: requestSelection.model,
-        apiKey: requestSelection.apiKey,
-        ...(thinking ? { thinking } : {}),
-        system: systemPrompt,
-        messages: history,
-      },
+    const savedTurn: SavedTurnGeneration = {
+      saveCid,
+      threadId: chat.chatId ?? saveCid,
       uid,
-    );
-    if (isStale()) return;
-
-    // A successful-but-empty reply must not be stored: an empty assistant
-    // turn would make the next request fail content min(1) validation.
-    if (!resp.text.trim()) {
-      throw new Error('The AI returned an empty response. Please try again.');
-    }
-
-    chat.addMessage({ type: 'ai', content: resp.text });
-    turns.push({ message: resp.text, isUser: false });
-
-    // Cache evidence only on positive reads/writes, and only for providers
-    // with a prompt-cache TTL: otherwise clear the timer and omit lastLlmAt
-    // so the assistant-save transaction REMOVEs any old timestamp. A failed
-    // history save below may keep this local estimate but claims nothing.
-    const usage = resp.usage;
-    const hasCacheEvidence = !!usage && (usage.cachedInputTokens > 0 || usage.cacheWriteTokens > 0);
-    const assistantLastLlmAt =
-      hasCacheEvidence && LLM_PROVIDER_REGISTRY[activePair.provider].cacheTtlSeconds !== null
-        ? requestStartedAt
-        : undefined;
-    chat.setCacheStartedAt(assistantLastLlmAt ?? null);
-
-    // Skip the assistant save when the user save failed: the message would be
-    // written without a companion user turn or surviving thread metadata.
-    if (userSaved) {
-      const assistantSave = await persistMessage(
-        saveCid,
-        uid,
-        resp.text,
-        false,
-        isStale,
-        activePair,
-        assistantLastLlmAt,
-        requestStartedAt,
-      );
-      if (assistantSave === 'gone') {
-        await restartDeletedChat(
-          uid,
-          turns,
-          isStale,
-          activePair,
-          assistantLastLlmAt,
-          requestStartedAt,
-        );
-      }
-    }
+      activePair: { ...activePair },
+      thinkingOverride,
+      opGen,
+      sessionGen,
+      turns,
+      requestMessages: chat.messages.map((m) => ({
+        role: m.type === 'user' ? 'user' : 'assistant',
+        content: m.content,
+      })),
+      userSaved,
+    };
+    await generateSavedTurn(savedTurn);
   } catch (e: unknown) {
-    if (isStale()) return;
-    console.error(e);
-    const message = describeLlmError(e, 'Failed to get AI response');
-    chat.setError(message);
-    $q.notify({ type: 'negative', message });
+    reportSendFailure(e, isStale);
   } finally {
-    if (!isStale()) {
-      chat.setTyping(false);
-      chat.setLoading(false);
-      await scrollToBottom();
-    }
+    await finishSendAttempt(isStale);
   }
 };
 
@@ -785,6 +1018,7 @@ const deleteThread = async () => {
   const uid = getUserId();
   const isActiveThread = chat.chatId === thread.ThreadId;
   const opGen = isActiveThread ? chat.nextGeneration() : chat.generation;
+  if (isActiveThread) chat.clearPendingCredentialReply();
   const sessionGen = auth.sessionGeneration;
   const dialogToken = dialogGen.value;
   const key = deleteKey(sessionGen, uid, thread.ThreadId);

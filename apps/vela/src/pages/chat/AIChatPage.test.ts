@@ -10,16 +10,24 @@ const mockIconSet = {
   field: { clear: 'clear', error: 'warning' },
   chip: { remove: 'cancel', selected: 'check' },
 };
-import { VueQueryPlugin, QueryClient, focusManager } from '@tanstack/vue-query';
-import { chatKeys } from '@vela/common';
+import { VueQueryPlugin, QueryClient, focusManager, onlineManager } from '@tanstack/vue-query';
+import { chatKeys, llmKeys } from '@vela/common';
 import AIChatPage from './AIChatPage.vue';
 import { useChatStore } from '../../stores/chat';
 import { useLLMSettingsStore } from '../../stores/llmSettings';
 import { useAuthStore } from '../../stores/auth';
 import * as llmModule from '../../services/llm';
-import type { LlmResponse, LlmUsage } from '@vela/common';
+import { refreshCredentialMetadata } from '../../utils/credentialOperations';
+import type { LlmCredentialStatus, LlmProvider, LlmResponse, LlmUsage } from '@vela/common';
 import type { ChatThreadSummaryDTO } from '../../services/chatHistoryService';
 import * as awsAmplify from 'aws-amplify/auth';
+
+const credentialStatusFixture = (
+  configuredProviders: LlmProvider[] = ['google', 'openai', 'anthropic', 'openrouter'],
+): LlmCredentialStatus => ({
+  configuredProviders,
+  revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+});
 
 // Mock modules
 vi.mock('aws-amplify/auth', () => ({
@@ -30,7 +38,10 @@ vi.mock('../../services/llm', () => ({
   llmClient: {
     generate: vi.fn(),
     analyzeSentenceStream: vi.fn(),
-    capabilities: vi.fn(),
+    credentialStatus: vi.fn().mockResolvedValue({
+      configuredProviders: ['google', 'openai', 'anthropic', 'openrouter'],
+      revocationGenerations: { google: null, openai: null, anthropic: null, openrouter: null },
+    }),
   },
   describeLlmError: vi.fn((error: unknown, fallback: string) =>
     error instanceof Error && error.message ? error.message : fallback,
@@ -284,6 +295,10 @@ describe('AIChatPage', () => {
     // Create fresh Pinia instance for test isolation
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    // clearAllMocks leaves unused one-shot implementations behind; a slower
+    // send path must not inherit a rejection queued by the previous test.
+    vi.mocked(llmModule.llmClient.credentialStatus).mockReset();
+    vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue(credentialStatusFixture());
 
     // Reset store state for test isolation
     const chatStore = useChatStore();
@@ -355,6 +370,10 @@ describe('AIChatPage', () => {
     vi.restoreAllMocks();
     // Restore original fetch to prevent test pollution
     global.fetch = originalFetch;
+    // An offline pin must never leak into later tests' refetches.
+    onlineManager.setOnline(true);
+    // A hidden-tab pin must never leak into later tests' focus handling.
+    focusManager.setFocused(undefined);
   });
 
   // Type definition for mock user
@@ -712,6 +731,7 @@ describe('AIChatPage', () => {
       const chatStore = useChatStore();
 
       await sendMessage('Test message');
+      await vi.waitFor(() => expect(llmModule.llmClient.generate).toHaveBeenCalled());
       await wrapper.vm.$nextTick();
 
       // At this point, LLM is processing and typing indicator should be visible
@@ -732,12 +752,11 @@ describe('AIChatPage', () => {
       const chatStore = useChatStore();
 
       await sendMessage('Hello AI');
-      await flushPromises();
-
-      const messages = chatStore.messages;
-      expect(messages.some((m) => m.content === 'This is AI response' && m.type === 'ai')).toBe(
-        true,
-      );
+      await vi.waitFor(() => {
+        expect(
+          chatStore.messages.some((m) => m.content === 'This is AI response' && m.type === 'ai'),
+        ).toBe(true);
+      });
     });
 
     it('should reject an empty AI response instead of storing an invalid empty turn', async () => {
@@ -826,6 +845,87 @@ describe('AIChatPage', () => {
       );
       expect(chatStore.messages.some((m) => m.content === 'Reply despite save failure')).toBe(true);
       expect(threadFetches().length).toBe(1);
+    });
+
+    it('surfaces an error and unlocks when the connection drops before the history save dispatches', async () => {
+      saveFailures.user = true;
+      mockLLMResponse('Reply despite mid-send disconnect');
+      mountComponent();
+      const chatStore = useChatStore();
+      await flushPromises();
+
+      // Drop the connection after the send commits but before the history
+      // save's mutation dispatches: an online-only mutation pauses with the
+      // composer locked and no error.
+      const setTypingOriginal = chatStore.setTyping.bind(chatStore);
+      vi.spyOn(chatStore, 'setTyping').mockImplementation((typing: boolean) => {
+        if (typing) onlineManager.setOnline(false);
+        setTypingOriginal(typing);
+      });
+
+      await sendMessage('mid-send disconnect');
+      await vi.waitFor(() => expect(chatStore.isLoading).toBe(false), { timeout: 3000 });
+      await flushPromises();
+
+      // The save failed fast instead of pausing: the failure surfaced, the
+      // send still completed, and the composer unlocked.
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'warning', message: 'Failed to save chat history' }),
+      );
+      expect(
+        chatStore.messages.some((m) => m.content === 'Reply despite mid-send disconnect'),
+      ).toBe(true);
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      onlineManager.setOnline(true);
+    });
+
+    it('surfaces a failed save while hidden and offline and leaves no paused mutation', async () => {
+      // The production client retries mutations once; mirror that here so a
+      // hidden-tab pause would strand the send (the shared test client runs
+      // mutations with retry unset). retryDelay 0 keeps any resume instant.
+      queryClient = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+          mutations: { retry: 1, retryDelay: 0 },
+        },
+      });
+      const saveGate = deferred<void>();
+      saveDelay = saveGate.promise;
+      mockLLMResponse('Reply despite hidden offline save');
+      mountComponent();
+      const chatStore = useChatStore();
+      await flushPromises();
+
+      const sendPromise = sendMessage('hidden offline save');
+      await vi.waitFor(() => {
+        expect(saveBodies.some((body) => body.is_user === true)).toBe(true);
+      });
+
+      // The save is on the wire when the tab hides and the connection drops;
+      // fail the attempt, then return to the tab while still offline. A
+      // retried mutation pauses on the focus gate and only reconnect resumes
+      // it — the composer would stay locked with no error.
+      onlineManager.setOnline(false);
+      focusManager.setFocused(false);
+      saveGate.reject(new Error('network down'));
+      await sendPromise;
+      await vi.waitFor(() => expect(chatStore.isLoading).toBe(false), { timeout: 3000 });
+      focusManager.setFocused(true);
+      await flushPromises();
+
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'warning', message: 'Failed to save chat history' }),
+      );
+      // The save settled on its first failure — no retry exists to pause,
+      // so no paused mutation lingers in the cache.
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(queryClient.isMutating()).toBe(0);
+      expect(
+        chatStore.messages.some((m) => m.content === 'Reply despite hidden offline save'),
+      ).toBe(true);
+      onlineManager.setOnline(true);
+      focusManager.setFocused(undefined);
     });
 
     it('should keep the AI reply when the assistant save fails', async () => {
@@ -1781,34 +1881,6 @@ describe('AIChatPage', () => {
       expect(chatStore.messages.some((m) => m.content === 'slow thread body')).toBe(false);
     });
 
-    it('does not let a pending selection overwrite an in-flight send', async () => {
-      threadRows = [createMockThread({ ThreadId: 't-1', title: 'Slow thread' })];
-      messageRows = [createMockMessage('late thread body', false, 0, 't-1')];
-      const slow = deferred<void>();
-      messagesDelays['t-1'] = slow.promise;
-      const llmGate = deferred<LlmResponse>();
-      vi.spyOn(llmModule.llmClient, 'generate').mockReturnValueOnce(llmGate.promise);
-
-      mountComponent();
-      const chatStore = useChatStore();
-      await flushPromises();
-
-      await wrapper.find('[data-testid="llm-chat-thread-item"]').trigger('click');
-      await sendMessage('Send while selecting');
-      await flushPromises();
-
-      slow.resolve();
-      await flushPromises();
-
-      expect(chatStore.messages.some((m) => m.content === 'late thread body')).toBe(false);
-      expect(chatStore.messages.some((m) => m.content === 'Send while selecting')).toBe(true);
-      expect(chatStore.chatId).not.toBe('t-1');
-
-      llmGate.resolve({ text: 'busy reply' });
-      await flushPromises();
-      expect(chatStore.messages.some((m) => m.content === 'busy reply')).toBe(true);
-    });
-
     it('does not apply an LLM reply that resolves after switching accounts', async () => {
       const llmGate = deferred<LlmResponse>();
       vi.spyOn(llmModule.llmClient, 'generate').mockReturnValueOnce(llmGate.promise);
@@ -1862,6 +1934,48 @@ describe('AIChatPage', () => {
       await flushPromises();
       expect(chatStore.isLoading).toBe(false);
       expect(chatStore.messages.some((m) => m.content === 'B reply')).toBe(true);
+    });
+
+    it('keeps the replacement session pending reply when a stale user save lands', async () => {
+      const configured = credentialStatusFixture();
+      // Mount (A), A pre-send, B mount, B pre-send, then B's post-save read
+      // fails so B keeps its own recovery continuation.
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'));
+      const saveGate = deferred<void>();
+      saveDelay = saveGate.promise;
+
+      mountComponent();
+      const chatStore = useChatStore();
+      await flushPromises();
+
+      await sendMessage('pending under account A');
+      await vi.waitFor(() => {
+        expect(saveBodies.some((body) => body.is_user === true)).toBe(true);
+      });
+
+      await switchToAccountB();
+      // A's request captured the gate when it was issued; B's saves resolve now.
+      saveDelay = null;
+
+      await sendMessage('pending under account B');
+      await vi.waitFor(() => {
+        expect(chatStore.pendingCredentialReply?.uid).toBe('user-b');
+      });
+
+      saveGate.resolve();
+      await flushPromises();
+
+      expect(chatStore.pendingCredentialReply?.uid).toBe('user-b');
+      expect(
+        chatStore.messages.filter(
+          (m) => m.type === 'user' && m.content === 'pending under account B',
+        ),
+      ).toHaveLength(1);
     });
 
     it('does not apply a pending selection that resolves after switching accounts', async () => {
@@ -2874,10 +2988,9 @@ describe('AIChatPage', () => {
       expect(authStore).toBeDefined();
     });
 
-    it('should pass the current provider/model/key snapshot explicitly on send', async () => {
+    it('should pass the current provider/model snapshot explicitly on send', async () => {
       const llmSettings = useLLMSettingsStore();
       llmSettings.llm = {
-        keys: { google: 'snapshot-key' },
         thinking: {},
         defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
       };
@@ -2895,7 +3008,6 @@ describe('AIChatPage', () => {
         {
           provider: 'google',
           model: 'gemini-3.8-flash',
-          apiKey: 'snapshot-key',
           system: expect.stringContaining('Japanese learning assistant'),
           messages: expect.arrayContaining([{ role: 'user', content: 'Snapshot test' }]),
         },
@@ -2910,7 +3022,6 @@ describe('AIChatPage', () => {
     it('should send only the explicitly saved thinking override on send', async () => {
       const llmSettings = useLLMSettingsStore();
       llmSettings.llm = {
-        keys: { google: 'snapshot-key' },
         thinking: { 'gemini-3.8-flash': 'high' },
         defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
       };
@@ -2928,7 +3039,6 @@ describe('AIChatPage', () => {
         expect.objectContaining({
           provider: 'google',
           model: 'gemini-3.8-flash',
-          apiKey: 'snapshot-key',
           thinking: 'high',
         }),
         'user-123',
@@ -2937,9 +3047,7 @@ describe('AIChatPage', () => {
   });
 
   describe('Chat model picker', () => {
-    const enableOpenai = () => {
-      useLLMSettingsStore().llm.keys.openai = 'test-openai-key';
-    };
+    const enableOpenai = () => {};
 
     it('seeds the Settings default model into a fresh chat on mount', async () => {
       mountComponent();
@@ -2962,7 +3070,6 @@ describe('AIChatPage', () => {
           difficulty: 'Beginner' as const,
           notifications: false,
           llm: {
-            keys: { openai: 'test-openai-key' },
             thinking: {},
             defaultModel: { provider: 'openai', model: 'gpt-6.1-sol' },
           },
@@ -3073,7 +3180,6 @@ describe('AIChatPage', () => {
       await flushPromises();
       // The seeded default needs a key or the send is blocked before any
       // message is added.
-      useLLMSettingsStore().llm.keys.google = 'test-google-key';
       // A failed first save leaves isPersistedThread false: only the user
       // turn's presence may veto the reseed.
       saveFailures.user = true;
@@ -3127,7 +3233,6 @@ describe('AIChatPage', () => {
 
     it('groups an unavailable current model with its provider instead of appending at the end', async () => {
       enableOpenai();
-      useLLMSettingsStore().llm.keys.google = 'test-google-key';
       threadRows = [
         createMockThread({
           ThreadId: 'thread-retired-google',
@@ -3188,9 +3293,9 @@ describe('AIChatPage', () => {
       expect(chatStore.activeModel).toEqual(anthropicRow);
       expect(chatStore.cacheStartedAt).toBe(1700000000000);
       expect(chatStore.isPersistedThread).toBe(true);
-      // The stored provider has no key in this test: the picker must show the
-      // unavailable-current option instead of silently substituting a model.
-      expect(wrapper.find('[data-testid="chat-model-unavailable"]').exists()).toBe(true);
+      // The stored provider is configured in this test, so the picker has no
+      // unavailable-current warning.
+      expect(wrapper.find('[data-testid="chat-model-unavailable"]').exists()).toBe(false);
     });
 
     it('clears the ephemeral thinking choice when selecting a thread', async () => {
@@ -3526,7 +3631,7 @@ describe('AIChatPage', () => {
       const second = calls[1]![0];
       expect(second.provider).toBe('openai');
       expect(second.model).toBe('gpt-6.1-sol');
-      expect(second.apiKey).toBe('test-openai-key');
+      expect(second).not.toHaveProperty('apiKey');
       // Greeting + user1 + ai1 + user2: the transcript is fully preserved.
       expect(second.messages.map((m) => m.role)).toEqual([
         'assistant',
@@ -3569,14 +3674,13 @@ describe('AIChatPage', () => {
 
       // Settings edits while the awaited user save is still in flight.
       const llmSettingsStore = useLLMSettingsStore();
-      llmSettingsStore.llm.keys.google = 'rotated-key';
       llmSettingsStore.llm.thinking['gemini-3.8-flash'] = 'high';
 
       saveDeferred.resolve();
       await flushPromises();
 
       const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
-      expect(payload.apiKey).toBe('rotated-key');
+      expect(payload).not.toHaveProperty('apiKey');
       expect(payload.thinking).toBe('high');
     });
 
@@ -3606,7 +3710,7 @@ describe('AIChatPage', () => {
       expect(notifyCreateSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           type: 'warning',
-          message: expect.stringContaining('no longer available'),
+          message: expect.stringContaining('retired or unsupported'),
         }),
       );
       // The unusable selection stays visible; nothing silently substituted.
@@ -3614,16 +3718,493 @@ describe('AIChatPage', () => {
       expect(wrapper.find('[data-testid="chat-model-unavailable"]').exists()).toBe(true);
     });
 
-    it('blocks sending without a user key or confirmed server key and hints at settings', async () => {
-      const llmSettingsStore = useLLMSettingsStore();
-      llmSettingsStore.llm = {
-        keys: {},
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      };
-      vi.mocked(llmModule.llmClient.capabilities).mockRejectedValue(new Error('down'));
-      // Re-establish the send spy: prior restores leave the factory vi.fn
-      // non-recording, matching the file's other send-assertion tests.
+    it('pauses sends while credential status is pending/error and retries from the picker', async () => {
+      const statusGate = deferred<LlmCredentialStatus>();
+      vi.mocked(llmModule.llmClient.credentialStatus).mockImplementationOnce(
+        () => statusGate.promise,
+      );
+      mockLLMResponse();
+      mountComponent();
+
+      await flushPromises();
+      await sendMessage('still checking');
+      await flushPromises();
+      expect(saveFetches().length).toBe(0);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'info',
+          message: expect.stringContaining('Checking saved API keys'),
+        }),
+      );
+
+      statusGate.reject(new Error('status offline'));
+      await flushPromises();
+      await sendMessage('status failed');
+      await flushPromises();
+      expect(saveFetches().length).toBe(0);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('API key status could not be checked'),
+        }),
+      );
+
+      const retry = wrapper.find('[data-testid="chat-retry-credential-status"]');
+      expect(retry.exists()).toBe(true);
+      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValueOnce(
+        credentialStatusFixture(['google']),
+      );
+      await retry.trigger('click');
+      await flushPromises();
+
+      await sendMessage('retry succeeds');
+      await flushPromises();
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+    });
+
+    it('resumes generation for the saved turn when the credential-status retry succeeds', async () => {
+      const configured = credentialStatusFixture();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValueOnce(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('recover after status failure');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(chatStore.messages.filter((m) => m.type === 'user')).toHaveLength(1);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('API key status could not be checked'),
+        }),
+      );
+
+      const retry = wrapper.find('[data-testid="chat-retry-credential-status"]');
+      expect(retry.exists()).toBe(true);
+      await retry.trigger('click');
+      await flushPromises();
+
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(4);
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(chatStore.messages.filter((m) => m.type === 'user')).toHaveLength(1);
+      const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
+      expect(
+        payload.messages.filter(
+          (m) => m.role === 'user' && m.content === 'recover after status failure',
+        ),
+      ).toHaveLength(1);
+    });
+
+    it('shows retry for a pending reply when the status wait times out behind a stuck refetch', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const configured = credentialStatusFixture();
+        let resolveStuckStatus!: (_value: typeof configured) => void;
+        const stuckStatus = new Promise<typeof configured>((resolve) => {
+          resolveStuckStatus = resolve;
+        });
+        vi.mocked(llmModule.llmClient.credentialStatus)
+          .mockResolvedValueOnce(configured)
+          .mockResolvedValueOnce(configured)
+          .mockImplementationOnce(() => stuckStatus)
+          .mockResolvedValue(configured);
+        mockLLMResponse();
+        mountComponent();
+        await flushPromises();
+
+        await sendMessage('timeout pending text');
+        await flushPromises();
+        expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(3);
+
+        await vi.advanceTimersByTimeAsync(30_000);
+        await flushPromises();
+
+        expect(notifyCreateSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: 'warning',
+            message: expect.stringContaining('API key status could not be checked'),
+          }),
+        );
+        expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+        const retry = wrapper.find('[data-testid="chat-retry-credential-status"]');
+        expect(retry.exists()).toBe(true);
+
+        resolveStuckStatus(configured);
+        await flushPromises();
+        await retry.trigger('click');
+        await flushPromises();
+
+        const chatStore = useChatStore();
+        expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+        expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+        expect(
+          chatStore.messages.filter(
+            (m) => m.type === 'user' && m.content === 'timeout pending text',
+          ),
+        ).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('retries the pending reply when the same text is sent again instead of appending it', async () => {
+      const configured = credentialStatusFixture();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValueOnce(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('same pending text');
+      await flushPromises();
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+
+      await sendMessage('same pending text');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(
+        chatStore.messages.filter((m) => m.type === 'user' && m.content === 'same pending text'),
+      ).toHaveLength(1);
+    });
+
+    it('keeps the pending reply retry when a different send is declined before committing', async () => {
+      const configured = credentialStatusFixture();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValue(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('saved turn awaiting status retry');
+      await flushPromises();
+      const chatStore = useChatStore();
+      expect(chatStore.pendingCredentialReply).not.toBeNull();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+
+      await sendMessage('a different message');
+      await flushPromises();
+
+      expect(chatStore.pendingCredentialReply).not.toBeNull();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(
+        chatStore.messages.filter((m) => m.type === 'user' && m.content === 'a different message'),
+      ).toHaveLength(0);
+
+      await wrapper.find('[data-testid="chat-retry-credential-status"]').trigger('click');
+      await flushPromises();
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+    });
+
+    it('retries a pending reply with its original history instead of later unsaved turns', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const configured = credentialStatusFixture();
+        let resolveStuckStatus!: (_value: typeof configured) => void;
+        const stuckStatus = new Promise<typeof configured>((resolve) => {
+          resolveStuckStatus = resolve;
+        });
+        vi.mocked(llmModule.llmClient.credentialStatus)
+          .mockResolvedValueOnce(configured)
+          .mockResolvedValueOnce(configured)
+          .mockImplementationOnce(() => stuckStatus)
+          .mockResolvedValue(configured);
+        vi.mocked(llmModule.llmClient.generate)
+          .mockResolvedValueOnce({ text: 'unsaved turn B reply' } as LlmResponse)
+          .mockResolvedValue({ text: 'recovered turn A reply' } as LlmResponse);
+        mountComponent();
+        await flushPromises();
+
+        await sendMessage('saved turn A');
+        await flushPromises();
+        await vi.advanceTimersByTimeAsync(30_000);
+        await flushPromises();
+
+        const chatStore = useChatStore();
+        expect(chatStore.pendingCredentialReply).not.toBeNull();
+        expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+
+        // The stuck read can still land after the waiter times out. That
+        // restores a usable credential snapshot without consuming the pending
+        // continuation, so a later send may pass preflight.
+        resolveStuckStatus(configured);
+        await flushPromises();
+
+        saveFailures.user = true;
+        await sendMessage('unsaved turn B');
+        await flushPromises();
+
+        expect(chatStore.pendingCredentialReply).not.toBeNull();
+        expect(chatStore.messages.some((m) => m.content === 'unsaved turn B')).toBe(true);
+        expect(chatStore.messages.some((m) => m.content === 'unsaved turn B reply')).toBe(true);
+        expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+
+        await wrapper.find('[data-testid="chat-retry-credential-status"]').trigger('click');
+        await flushPromises();
+
+        expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(2);
+        const retryPayload = vi.mocked(llmModule.llmClient.generate).mock.calls[1]![0];
+        expect(
+          retryPayload.messages.filter((m) => m.role === 'user').map((m) => m.content),
+        ).toEqual(['saved turn A']);
+        expect(retryPayload.messages.some((m) => m.content === 'unsaved turn B')).toBe(false);
+        expect(retryPayload.messages.some((m) => m.content === 'unsaved turn B reply')).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('preserves a saved pending reply when a later unsaved turn also fails its credential check', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const configured = credentialStatusFixture();
+        let resolveStuckStatus!: (_value: typeof configured) => void;
+        const stuckStatus = new Promise<typeof configured>((resolve) => {
+          resolveStuckStatus = resolve;
+        });
+        vi.mocked(llmModule.llmClient.credentialStatus)
+          .mockResolvedValueOnce(configured)
+          .mockResolvedValueOnce(configured)
+          .mockImplementationOnce(() => stuckStatus)
+          .mockResolvedValueOnce(configured)
+          .mockRejectedValueOnce(new Error('status read failed'))
+          .mockResolvedValue(configured);
+        vi.mocked(llmModule.llmClient.generate).mockResolvedValue({
+          text: 'recovered turn A reply',
+        } as LlmResponse);
+        mountComponent();
+        await flushPromises();
+
+        await sendMessage('saved turn A');
+        await flushPromises();
+        await vi.advanceTimersByTimeAsync(30_000);
+        await flushPromises();
+
+        const chatStore = useChatStore();
+        expect(chatStore.pendingCredentialReply?.turns[0]?.message).toBe('saved turn A');
+        expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+
+        resolveStuckStatus(configured);
+        await flushPromises();
+
+        saveFailures.user = true;
+        await sendMessage('unsaved turn B');
+        await flushPromises();
+
+        expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+        expect(chatStore.messages.some((m) => m.content === 'unsaved turn B')).toBe(true);
+        expect(chatStore.pendingCredentialReply?.turns[0]?.message).toBe('saved turn A');
+        expect(chatStore.pendingCredentialReply?.userSaved).toBe(true);
+
+        await wrapper.find('[data-testid="chat-retry-credential-status"]').trigger('click');
+        await flushPromises();
+
+        expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+        const retryPayload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
+        expect(
+          retryPayload.messages.filter((m) => m.role === 'user').map((m) => m.content),
+        ).toEqual(['saved turn A']);
+        expect(retryPayload.messages.some((m) => m.content === 'unsaved turn B')).toBe(false);
+        expect(
+          saveBodies.filter(
+            (body) => body.is_user === false && body.message === 'recovered turn A reply',
+          ),
+        ).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('blocks sending while a thread restore is in flight', async () => {
+      threadRows = [createMockThread({ ThreadId: 'thread-1' })];
+      messageRows = [createMockMessage('Saved history', true)];
+      const messagesGate = deferred<void>();
+      messagesDelays['thread-1'] = messagesGate.promise;
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await wrapper.find('[data-testid="llm-chat-thread-item"]').trigger('click');
+      await flushPromises();
+      expect(useChatStore().threadSelectPending).toBe(true);
+
+      await sendMessage('send during thread restore');
+      await flushPromises();
+
+      expect(saveFetches()).toHaveLength(0);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(useChatStore().messages.some((m) => m.content === 'send during thread restore')).toBe(
+        false,
+      );
+      expect(
+        (wrapper.find('[data-testid="llm-chat-input"]').element as HTMLInputElement).value,
+      ).toBe('send during thread restore');
+
+      messagesGate.resolve();
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(chatStore.threadSelectPending).toBe(false);
+      expect(chatStore.chatId).toBe('thread-1');
+      expect(chatStore.messages.some((m) => m.content === 'Saved history')).toBe(true);
+    });
+
+    it('keeps the pending reply retry when its retry is attempted offline', async () => {
+      const configured = credentialStatusFixture();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValue(configured);
+      mockLLMResponse();
+      vi.mocked(llmModule.llmClient.generate).mockRejectedValueOnce(
+        new TypeError('network offline'),
+      );
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('pending retry offline text');
+      await flushPromises();
+      expect(useChatStore().pendingCredentialReply).not.toBeNull();
+
+      onlineManager.setOnline(false);
+      await wrapper.find('[data-testid="chat-retry-credential-status"]').trigger('click');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(chatStore.pendingCredentialReply).not.toBeNull();
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(wrapper.find('[data-testid="chat-retry-credential-status"]').exists()).toBe(true);
+    });
+
+    it('rechecks a cached configured provider before saving a new user turn', async () => {
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture(['google']))
+        .mockResolvedValue(credentialStatusFixture([]));
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('key removed since the cached status');
+      await flushPromises();
+
+      expect(saveFetches()).toHaveLength(0);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(useChatStore().messages.some((m) => m.type === 'user')).toBe(false);
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('No API key saved for Google'),
+        }),
+      );
+    });
+
+    it('keeps pending reply recovery across a page remount', async () => {
+      const configured = credentialStatusFixture();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValue(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('remount pending text');
+      await flushPromises();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+
+      wrapper.unmount();
+      mountComponent();
+      await flushPromises();
+      await sendMessage('remount pending text');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(
+        chatStore.messages.filter((m) => m.type === 'user' && m.content === 'remount pending text'),
+      ).toHaveLength(1);
+    });
+
+    it('does not resume a pending reply after the thread changes', async () => {
+      const configured = credentialStatusFixture();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValue(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('abandon after thread change');
+      await flushPromises();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+
+      await wrapper.find('[data-testid="llm-chat-new"]').trigger('click');
+      await flushPromises();
+      const retry = wrapper.find('[data-testid="chat-retry-credential-status"]');
+      expect(retry.exists()).toBe(true);
+      await retry.trigger('click');
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+    });
+
+    it('does not resume a pending reply after the session changes', async () => {
+      const configured = credentialStatusFixture();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(configured)
+        .mockResolvedValueOnce(configured)
+        .mockRejectedValueOnce(new Error('status read failed'))
+        .mockResolvedValue(configured);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('abandon after session change');
+      await flushPromises();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+
+      signIn(createMockUser({ id: 'user-999', email: 'other@example.com' }));
+      await flushPromises();
+      expect(wrapper.find('[data-testid="chat-retry-credential-status"]').exists()).toBe(false);
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(saveBodies.filter((body) => body.is_user === true)).toHaveLength(1);
+    });
+
+    it('blocks sending with a confirmed missing credential and hints at settings', async () => {
+      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue(
+        credentialStatusFixture([]),
+      );
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -3633,25 +4214,46 @@ describe('AIChatPage', () => {
 
       expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
       expect(saveFetches().length).toBe(0);
+      // Mount read plus exactly one refresh-on-miss; the send is declined
+      // before the pre-generate recheck because the provider stays missing.
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(2);
       expect(notifyCreateSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           type: 'warning',
-          message: expect.stringContaining('No API key for Google'),
+          message: expect.stringContaining('No API key saved for Google'),
         }),
       );
     });
 
-    it('rechecks key availability before generate when the key is removed during the awaited save', async () => {
+    it('refreshes credential status once before sending when the cached snapshot misses the provider', async () => {
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture([]))
+        .mockResolvedValue(credentialStatusFixture(['google']));
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('key saved after the status read');
+      await flushPromises();
+
+      // Mount read, the refresh-on-miss, and the pre-generate recheck.
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(3);
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
+      expect(payload.provider).toBe('google');
+      expect(payload).not.toHaveProperty('apiKey');
+    });
+
+    it('rechecks credential status before generate when the key is removed during the awaited save', async () => {
       const llmSettingsStore = useLLMSettingsStore();
       llmSettingsStore.llm = {
-        keys: { anthropic: 'test-anthropic-key' },
         thinking: {},
         defaultModel: { provider: 'anthropic', model: 'claude-opus-5-5' },
       };
-      // Only Google is server-key eligible: it must not authorize Anthropic.
-      vi.mocked(llmModule.llmClient.capabilities).mockResolvedValue({
-        serverKeyProviders: ['google'],
-      });
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture(['anthropic']))
+        .mockResolvedValueOnce(credentialStatusFixture(['anthropic']))
+        .mockResolvedValue(credentialStatusFixture([]));
       mockLLMResponse();
       mountComponent();
       await flushPromises();
@@ -3660,8 +4262,6 @@ describe('AIChatPage', () => {
       saveDelay = saveGate.promise;
       const sendPromise = sendMessage('key removed mid-save');
       await flushPromises();
-      // Removal (not rotation) while the user save is in flight.
-      delete llmSettingsStore.llm.keys.anthropic;
       saveGate.resolve();
       await sendPromise;
       await flushPromises();
@@ -3670,7 +4270,7 @@ describe('AIChatPage', () => {
       expect(notifyCreateSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           type: 'warning',
-          message: expect.stringContaining('No API key for Anthropic'),
+          message: expect.stringContaining('No API key saved for Anthropic'),
         }),
       );
       expect(saveBodies.some((b) => b.is_user === true)).toBe(true);
@@ -3678,28 +4278,329 @@ describe('AIChatPage', () => {
       expect(useChatStore().isLoading).toBe(false);
     });
 
-    it('sends without a user key when capabilities confirm the server key', async () => {
-      const llmSettingsStore = useLLMSettingsStore();
-      llmSettingsStore.llm = {
-        keys: {},
-        thinking: {},
-        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
-      };
-      vi.mocked(llmModule.llmClient.capabilities).mockResolvedValue({
-        serverKeyProviders: ['google'],
-      });
+    it('abandons a superseded send after the awaited credential-status refetch', async () => {
+      const statusGate = deferred<LlmCredentialStatus>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture(['google']))
+        .mockImplementationOnce(() => statusGate.promise)
+        .mockResolvedValue(credentialStatusFixture(['google']));
       mockLLMResponse();
       mountComponent();
       await flushPromises();
 
-      await sendMessage('via server key');
+      const sendPromise = sendMessage('stale after status refetch');
+      await vi.waitFor(() => {
+        expect(
+          vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+
+      // A→B→A restores the same subject, so only the session/operation
+      // generation can identify this send as superseded.
+      signIn(createMockUser({ id: 'user-999', email: 'other@example.com' }));
+      signIn(mockUser);
+      await flushPromises();
+      statusGate.resolve(credentialStatusFixture(['google']));
+      await sendPromise;
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(saveBodies.some((body) => body.is_user === false)).toBe(false);
+    });
+
+    it('preserves draft edits made while the credential check is in flight', async () => {
+      const statusGate = deferred<LlmCredentialStatus>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture([]))
+        .mockImplementationOnce(() => statusGate.promise)
+        .mockResolvedValue(credentialStatusFixture(['google']));
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('first draft');
+      await vi.waitFor(() => {
+        expect(
+          vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+      // The composer emits the trimmed draft; text entered during the awaited
+      // check must survive the send's input clear.
+      wrapper!
+        .findComponent({ name: 'ChatComposer' })
+        .vm.$emit('update:modelValue', 'first draft plus more');
+      statusGate.resolve(credentialStatusFixture(['google']));
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      const input = wrapper!.find('[data-testid="llm-chat-input"]');
+      expect((input.element as HTMLInputElement).value).toBe('first draft plus more');
+    });
+
+    it('holds the loading lock through the credential check so a model pick cannot interleave', async () => {
+      const statusGate = deferred<LlmCredentialStatus>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture([]))
+        .mockImplementationOnce(() => statusGate.promise)
+        .mockResolvedValue(credentialStatusFixture(['google']));
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      await sendMessage('model race');
+      await vi.waitFor(() => {
+        expect(
+          vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+      expect(chatStore.isLoading).toBe(true);
+
+      await chooseModel('openai::gpt-6.1-sol');
+      expect(chatStore.activeModel).toEqual({
+        provider: 'google',
+        model: 'gemini-3.8-flash',
+      });
+
+      statusGate.resolve(credentialStatusFixture(['google']));
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
+      expect(payload.provider).toBe('google');
+      expect(chatStore.isLoading).toBe(false);
+    });
+
+    it('releases the send lock instead of hanging when the status refetch pauses offline', async () => {
+      vi.mocked(llmModule.llmClient.credentialStatus).mockResolvedValue(
+        credentialStatusFixture([]),
+      );
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+      onlineManager.setOnline(false);
+
+      await sendMessage('offline send');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(chatStore.isLoading).toBe(false);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('No API key saved for Google'),
+        }),
+      );
+      // The cached miss declined before committing: no turn, no save.
+      expect(chatStore.messages.some((m) => m.type === 'user')).toBe(false);
+      expect(saveBodies.some((body) => body.is_user === true)).toBe(false);
+      // Offline: no refetch is attempted — the cached miss is judged directly.
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(1);
+    });
+
+    it('declines an offline send before committing the turn on a cached credential hit', async () => {
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+      onlineManager.setOnline(false);
+
+      await sendMessage('offline cached hit');
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(chatStore.isLoading).toBe(false);
+      // Generation cannot succeed offline and the history mutation would
+      // pause until reconnect: the turn must never be committed.
+      expect(chatStore.messages.some((m) => m.type === 'user')).toBe(false);
+      expect(saveBodies.some((body) => body.is_user === true)).toBe(false);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('offline'),
+        }),
+      );
+      // The draft survives for reconnect.
+      const input = wrapper!.find('[data-testid="llm-chat-input"]');
+      expect((input.element as HTMLInputElement).value).toBe('offline cached hit');
+    });
+
+    it('keeps the send-committed model when profile hydration lands during the credential check', async () => {
+      const statusGate = deferred<LlmCredentialStatus>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture([]))
+        .mockImplementationOnce(() => statusGate.promise)
+        .mockResolvedValue(credentialStatusFixture());
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      const sendPromise = sendMessage('hydrate mid-check');
+      await vi.waitFor(() => {
+        expect(
+          vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+
+      // Profile hydration lands while the refresh-on-miss read is in flight:
+      // the untouched seed must not follow the new default mid-send, or the
+      // persisted turn and the picker would disagree on the model.
+      const authStore = useAuthStore();
+      authStore.user = createMockUser({
+        preferences: {
+          dailyGoal: 20,
+          difficulty: 'Beginner',
+          notifications: false,
+          llm: {
+            keys: { google: 'test-google-key' },
+            thinking: {},
+            defaultModel: { provider: 'openai', model: 'gpt-6.1-sol' },
+          },
+        },
+      });
+      await flushPromises();
+      statusGate.resolve(credentialStatusFixture(['google']));
+      await sendPromise;
+      await flushPromises();
+
+      const chatStore = useChatStore();
+      expect(chatStore.activeModel).toEqual({
+        provider: 'google',
+        model: 'gemini-3.8-flash',
+      });
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
+      expect(payload.provider).toBe('google');
+      const userSave = saveBodies.find((body) => body.is_user === true);
+      expect(userSave!.model).toEqual({ provider: 'google', model: 'gemini-3.8-flash' });
+    });
+
+    it('waits for the Settings replacement read instead of generating on a superseded snapshot', async () => {
+      const statusGate = deferred<LlmCredentialStatus>();
+      const replacementGate = deferred<LlmCredentialStatus>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture())
+        .mockResolvedValueOnce(credentialStatusFixture())
+        .mockImplementationOnce(() => statusGate.promise)
+        .mockImplementationOnce(() => replacementGate.promise)
+        .mockResolvedValue(credentialStatusFixture([]));
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      const sendPromise = sendMessage('settings removes key mid-check');
+      await vi.waitFor(() => {
+        expect(vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length).toBe(3);
+      });
+
+      // A Settings save's tracked refresh cancels the send's pre-generate
+      // refetch and queues a replacement read that reports the removed key.
+      void refreshCredentialMetadata(queryClient, llmKeys.credentials('user-123'));
+      statusGate.resolve(credentialStatusFixture(['google']));
+      await flushPromises();
+      replacementGate.resolve(credentialStatusFixture([]));
+      await sendPromise;
+      await flushPromises();
+
+      // The turn was persisted before the decline, but generation must wait
+      // for the verified snapshot: the provider is confirmed missing now.
+      expect(saveBodies.some((body) => body.is_user === true)).toBe(true);
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'warning',
+          message: expect.stringContaining('No API key saved for Google'),
+        }),
+      );
+      expect(useChatStore().isLoading).toBe(false);
+    });
+
+    it('reseeds the untouched default after a declined send releases the lock', async () => {
+      const authStore = useAuthStore();
+      authStore.user = null;
+      await flushPromises();
+      // A cached miss routes the send's credential check through a gated
+      // refetch, so hydration can land while the send holds the loading lock.
+      const statusGate = deferred<LlmCredentialStatus>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture([]))
+        .mockImplementationOnce(() => statusGate.promise);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+      const chatStore = useChatStore();
+      expect(chatStore.activeModel).toEqual({
+        provider: 'google',
+        model: 'gemini-3.8-flash',
+      });
+
+      const sendPromise = sendMessage('declined send');
+      await vi.waitFor(() => {
+        expect(
+          vi.mocked(llmModule.llmClient.credentialStatus).mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+
+      // Hydration lands mid-preflight: the watcher skips the reseed while
+      // the send holds isLoading, so the decline path must retry it when the
+      // lock is released instead of leaving the stale seed until remount.
+      authStore.user = hydratedUser();
+      await flushPromises();
+      statusGate.resolve(credentialStatusFixture([]));
+      await sendPromise;
+      await flushPromises();
+
+      expect(llmModule.llmClient.generate).not.toHaveBeenCalled();
+      expect(chatStore.messages.some((m) => m.type === 'user')).toBe(false);
+      expect(chatStore.activeModel).toEqual(openaiPair);
+    });
+
+    it('joins a Settings replacement read instead of superseding it', async () => {
+      const statusGate = deferred<LlmCredentialStatus>();
+      vi.mocked(llmModule.llmClient.credentialStatus)
+        .mockResolvedValueOnce(credentialStatusFixture())
+        .mockImplementationOnce(() => statusGate.promise);
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      // A Settings save's tracked refresh is mid-replacement-read when the
+      // send reaches its pre-generate credential check.
+      const tracked = refreshCredentialMetadata(queryClient, llmKeys.credentials('user-123'));
+      await vi.waitFor(() => {
+        expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(2);
+      });
+
+      const sendPromise = sendMessage('join settings read');
+      await sendPromise;
+      await flushPromises();
+      // The shared read is still gated, so the send's refetch could only
+      // have joined it — never started a third fetch.
+      statusGate.resolve(credentialStatusFixture());
+      await flushPromises();
+
+      // Joining meant no superseding pre-save fetch; the third read is the
+      // required post-save verification before generation.
+      expect(vi.mocked(llmModule.llmClient.credentialStatus)).toHaveBeenCalledTimes(3);
+      await expect(tracked).resolves.toEqual(credentialStatusFixture());
+      expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
+      expect(useChatStore().isLoading).toBe(false);
+    });
+
+    it('sends a configured provider without any client-held key', async () => {
+      mockLLMResponse();
+      mountComponent();
+      await flushPromises();
+
+      await sendMessage('via server credential');
       await flushPromises();
 
       expect(llmModule.llmClient.generate).toHaveBeenCalledTimes(1);
       const payload = vi.mocked(llmModule.llmClient.generate).mock.calls[0]![0];
       expect(payload.provider).toBe('google');
       expect(payload.model).toBe('gemini-3.8-flash');
-      expect(payload.apiKey).toBeUndefined();
+      expect(payload).not.toHaveProperty('apiKey');
     });
 
     it('resets the model state and reseeds the default on an account switch', async () => {
@@ -3779,9 +4680,7 @@ describe('AIChatPage', () => {
       vi.spyOn(llmModule.llmClient, 'generate').mockResolvedValue({ text, usage });
     };
 
-    const enableAnthropic = () => {
-      useLLMSettingsStore().llm.keys.anthropic = 'test-anthropic-key';
-    };
+    const enableAnthropic = () => {};
 
     const cacheChip = () => wrapper!.find('[data-testid="chat-cache-reminder"]');
     const assistantSaveBody = () => saveBodies.find((b) => b.is_user === false);
@@ -4018,8 +4917,18 @@ describe('AIChatPage', () => {
 
     it('restores a recent persisted window on thread selection and hides a stale historical one', async () => {
       threadRows = [
-        createMockThread({ ThreadId: 'thread-1', model: anthropicRow, lastLlmAt: T0 - 60_000 }),
-        createMockThread({ ThreadId: 'thread-2', model: anthropicRow, lastLlmAt: T0 - 601_000 }),
+        createMockThread({
+          ThreadId: 'thread-1',
+          model: anthropicRow,
+          lastLlmAt: T0 - 60_000,
+          updatedAt: T0,
+        }),
+        createMockThread({
+          ThreadId: 'thread-2',
+          model: anthropicRow,
+          lastLlmAt: T0 - 601_000,
+          updatedAt: T0 - 1_000,
+        }),
       ];
       messageRows = [createMockMessage('Hello', true)];
       await mountWithFakeTime();
@@ -4038,7 +4947,6 @@ describe('AIChatPage', () => {
 
     it('clears the timer on a saved-thread model change without an extra PATCH or stale optimistic timestamp', async () => {
       enableAnthropic();
-      useLLMSettingsStore().llm.keys.openai = 'test-openai-key';
       threadRows = [
         createMockThread({ ThreadId: 'thread-1', model: anthropicRow, lastLlmAt: T0 - 60_000 }),
       ];
@@ -4309,9 +5217,7 @@ describe('AIChatPage', () => {
       vi.spyOn(llmModule.llmClient, 'generate').mockResolvedValue({ text, usage });
     };
 
-    const enableAnthropic = () => {
-      useLLMSettingsStore().llm.keys.anthropic = 'test-anthropic-key';
-    };
+    const enableAnthropic = () => {};
 
     afterEach(() => {
       vi.useRealTimers();
@@ -4503,7 +5409,6 @@ describe('AIChatPage', () => {
     // re-opened, re-modelled thread.
     it('keeps cache evidence off the thread when a save callback outlives a session reset and a model change', async () => {
       enableAnthropic();
-      useLLMSettingsStore().llm.keys.openai = 'test-openai-key';
       threadRows = [
         createMockThread({
           ThreadId: 't-1',

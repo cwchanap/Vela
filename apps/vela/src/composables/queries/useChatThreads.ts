@@ -441,6 +441,14 @@ export function useSaveChatMessage() {
   const queryClient = useQueryClient();
 
   return useMutation({
+    // Interactive sends hold the composer lock on this save. networkMode
+    // 'always' keeps an offline dispatch from pausing at start, and retry
+    // false keeps a failed attempt from pausing on the unconditional focus
+    // gate while the tab is hidden — either pause would strand the send
+    // with no error. The append is not idempotent either, so fail fast: the
+    // caller surfaces the failure and unlocks.
+    networkMode: 'always',
+    retry: false,
     mutationFn: (variables: {
       threadId: string;
       userId: string;

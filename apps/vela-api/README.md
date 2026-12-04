@@ -2,6 +2,12 @@
 
 A Hono-based API for the Vela Japanese Learning App, migrated from the original worker code.
 
+## Testing
+
+Use Bun 1.4.4 to match the API CI job. Run `bun run test:unit` or
+`bun run test:coverage` from this directory. Both commands isolate test files
+so module mocks stay within their own suites.
+
 ## Features
 
 - **LLM Chat API**: Google Gemini, OpenAI, Anthropic, and OpenRouter chat generation (requires authentication)
@@ -28,16 +34,82 @@ Send chat requests to LLM providers (Google Gemini, OpenAI, Anthropic, or OpenRo
     {"role": "assistant", "content": "Hi there!"}
   ],
   "thinking": "low",
-  "maxTokens": 4096,
-  "apiKey": "user-provided key (required for OpenAI/Anthropic)"
+  "maxTokens": 4096
 }
 ```
 
-- Provider, model, and thinking values are validated against the shared `@vela/common` registry; unsupported values are rejected with 400 naming the rejected model. OpenRouter accepts any model ID. `temperature` is no longer accepted.
+- Provider, model, and thinking values are validated against the shared `@vela/common` registry; unsupported values are rejected with 400. Fixed-registry model errors list supported model IDs without reflecting the rejected input. OpenRouter accepts any model ID. `temperature` is no longer accepted.
 - Leading non-user messages (e.g. the web chat greeting) are stripped and all system instructions are combined server-side.
 - `maxTokens` is capped at the chat budget (4096).
-- Credentials: the user-provided `apiKey` takes precedence; Google and OpenRouter fall back to the server-side key only for authenticated requests. OpenAI and Anthropic always require a user-provided key.
+- Credentials: the authenticated user's saved provider credential is resolved on the server. Request-body `apiKey` is rejected; a missing credential returns 400 with `llm_not_configured`, and no shared server-funded fallback is used.
 - Responds with `{ "text": string, "usage": { "inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens" } }`. Vendor payloads, thinking traces, and API keys are never echoed.
+
+### LLM Credential API
+
+**Requires Authentication**: Valid Cognito ID token in the `Authorization: Bearer <token>` header. Responses expose metadata only; a submitted key is never returned.
+
+**GET /api/credentials/llm**
+
+Returns the caller's provider configuration state with `Cache-Control: private, no-store`:
+
+```json
+{
+  "configuredProviders": ["openai"],
+  "revocationGenerations": {
+    "google": null,
+    "openai": 0,
+    "anthropic": null,
+    "openrouter": null
+  }
+}
+```
+
+**PUT /api/credentials/llm/:provider**
+
+Save or replace the caller's key for one provider (`google`, `openai`, `anthropic`, or `openrouter`). The key is encrypted with KMS before storage. `expectedGeneration` must be the generation returned by the status read (`null` for an unfenced or absent slot); a stale generation returns 409 instead of overwriting a newer credential state.
+
+```json
+{
+  "apiKey": "provider-api-key",
+  "expectedGeneration": null
+}
+```
+
+Returns `{ "provider": "openai", "configured": true }`.
+
+**DELETE /api/credentials/llm/:provider**
+
+Remove the caller's key for one provider and advance that slot's revocation generation so saves racing the removal cannot resurrect superseded plaintext. Returns `{ "provider": "openai", "configured": false }`.
+
+### TTS Settings API
+
+**Requires Authentication**: Valid Cognito ID token in the `Authorization: Bearer <token>` header. TTS credentials are independent from LLM credentials, even for the same provider.
+
+**GET /api/tts/settings**
+
+Returns metadata-only TTS settings with `Cache-Control: private, no-store`: `provider`, `model`, `voiceId`, `hasApiKey`, and `revocationGeneration`. Key material is never included.
+
+**GET /api/tts/settings/selection**
+
+Returns only `provider`, `model`, `voiceId`, and `hasApiKey`. This fence-independent selection read lets cached audio remain available when the credential fence itself is corrupt.
+
+**POST /api/tts/settings**
+
+Save TTS provider settings. A nonempty `apiKey` is KMS-encrypted and replaces the stored TTS credential; a blank or omitted key retains the existing ciphertext only when it belongs to the same provider. `expectedGeneration` is required and stale generations return 409.
+
+```json
+{
+  "provider": "openai",
+  "apiKey": "provider-api-key",
+  "expectedGeneration": null,
+  "voiceId": "alloy",
+  "model": "gpt-realtime-2.1-mini"
+}
+```
+
+**DELETE /api/tts/settings/key**
+
+Remove TTS credential material while preserving provider/model/voice settings. The revocation generation advances so a concurrent settings save cannot retain or replay the removed key. Returns `{ "success": true }`.
 
 ### Chat History API
 
@@ -108,15 +180,12 @@ Delete a saved sentence.
 
 The following environment variables are required:
 
-### LLM Chat
+### LLM Credentials
 
-**Server-side API keys (recommended):**
+LLM provider keys are user-supplied through the authenticated Settings credential endpoints and stored encrypted. The API does not use shared server-side `GOOGLE_API_KEY` or `OPENROUTER_API_KEY` fallbacks.
 
-- `GOOGLE_API_KEY`: Google Gemini API key for all users (optional)
-- `OPENROUTER_API_KEY`: OpenRouter API key for all users (optional)
-
-If server-side API keys are configured, they will be used for all requests. Users can optionally provide their own API keys in the request body to override server defaults.
-
+- `LLM_CREDENTIALS_TABLE_NAME`: optional DynamoDB table override for per-user/per-provider LLM credential ciphertext; the table resolver defaults to `vela-llm-credentials`, while deployed CDK injects the concrete table name
+- `CREDENTIALS_KMS_KEY_ARN`: required KMS key used to encrypt and decrypt credential submissions; credential operations fail closed when absent
 - `APP_NAME`: Application name for OpenRouter headers
 
 ### AWS Configuration
@@ -145,6 +214,22 @@ If server-side API keys are configured, they will be used for all requests. User
 Local development allows generated browser-extension origins when no extension IDs are configured.
 Production deploys must set `CORS_ALLOWED_EXTENSION_IDS` for the published extension.
 
+## Legacy credential cleanup
+
+`scripts/remove-legacy-api-keys.ts` removes retired plaintext credential fields without reading or printing their values: `preferences.llm.keys` and `preferences.llm_keys` in the profiles table, plus `api_key` in the TTS settings table. It uses strongly consistent scans and conditional REMOVE-only writes, reports aggregate counts only, and pins production runs to a 12-digit AWS account.
+
+Run it from the repository root. First perform a dry run:
+
+```bash
+bun --no-env-file apps/vela-api/scripts/remove-legacy-api-keys.ts \
+  --region us-east-1 \
+  --profiles-table vela-profiles \
+  --tts-table vela-tts-settings \
+  --expected-account 123456789012
+```
+
+After reviewing the dry-run counts, repeat the same command with `--apply`, then run one final dry run and require zero remaining legacy fields. `--endpoint` is restricted to explicit loopback HTTP URLs for DynamoDB Local fixture runs.
+
 ## Development
 
 ```bash
@@ -169,4 +254,13 @@ This API replaces the original Cloudflare Worker implementation and migrates:
 2. **Chat History functionality** from `apps/vela/src/api/chat-history.ts`
 3. **Worker routing** from `packages/cdk/worker/index.ts`
 
-All endpoints maintain the same interface for backward compatibility with the frontend application.
+Most endpoints maintain their existing frontend interface. The server-side BYOK cutover intentionally changed credential handling: ordinary inference requests no longer accept API keys, and saved keys are managed only through the authenticated credential/TTS settings endpoints.
+
+Authenticated `GET /api/tts/settings/selection` returns only `provider`, `model`,
+`voiceId`, and `hasApiKey`, with a strongly consistent, private no-store read.
+It excludes the revocation generation and key material, so cached-audio lookup
+remains usable if a corrupt fence prevents `GET /api/tts/settings` from
+returning credential status. It is not a precondition for a key save: those
+still require a valid generation from the status endpoint. A corrupt fence also
+fails closed for same-provider settings-only retention (409) and DELETE (503);
+both require a valid generation or a repaired row.

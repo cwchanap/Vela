@@ -299,7 +299,7 @@ test.describe('Vela API E2E Tests', () => {
 
   test.describe('LLM Chat API', () => {
     test('should reject unauthenticated requests with 401 before validation', async () => {
-      const response = await fetch(`${API_BASE_URL}/api/llm-chat/`, {
+      const response = await fetch(`${API_BASE_URL}/api/llm-chat`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -323,7 +323,7 @@ test.describe('Vela API E2E Tests', () => {
           messages: [{ role: 'user', content: 'Hello' }],
         };
 
-        const response = await fetch(`${API_BASE_URL}/api/llm-chat/`, {
+        const response = await fetch(`${API_BASE_URL}/api/llm-chat`, {
           method: 'POST',
           headers: await authHeaders(),
           body: JSON.stringify(requestBody),
@@ -342,7 +342,7 @@ test.describe('Vela API E2E Tests', () => {
           model: 'test-model',
         };
 
-        const response = await fetch(`${API_BASE_URL}/api/llm-chat/`, {
+        const response = await fetch(`${API_BASE_URL}/api/llm-chat`, {
           method: 'POST',
           headers: await authHeaders(),
           body: JSON.stringify(requestBody),
@@ -360,7 +360,7 @@ test.describe('Vela API E2E Tests', () => {
           messages: [{ role: 'invalid-role', content: 'Hello' }],
         };
 
-        const response = await fetch(`${API_BASE_URL}/api/llm-chat/`, {
+        const response = await fetch(`${API_BASE_URL}/api/llm-chat`, {
           method: 'POST',
           headers: await authHeaders(),
           body: JSON.stringify(requestBody),
@@ -373,14 +373,14 @@ test.describe('Vela API E2E Tests', () => {
         expect(data.error).toContain('messages.0.role:');
       });
 
-      test('should reject stale model ids with the rejected model in the message', async () => {
+      test('should reject stale model ids without reflecting the rejected input', async () => {
         const requestBody = {
           provider: 'google',
           model: 'gemini-2.5-flash-lite',
           messages: [{ role: 'user', content: 'Hello, test message' }],
         };
 
-        const response = await fetch(`${API_BASE_URL}/api/llm-chat/`, {
+        const response = await fetch(`${API_BASE_URL}/api/llm-chat`, {
           method: 'POST',
           headers: await authHeaders(),
           body: JSON.stringify(requestBody),
@@ -389,26 +389,10 @@ test.describe('Vela API E2E Tests', () => {
         expect(response.status).toBe(400);
         const data = await response.json();
         expect(data.error).toContain('Unsupported model');
-        expect(data.error).toContain('gemini-2.5-flash-lite');
-      });
-
-      test('should require a user API key for Anthropic chat', async () => {
-        // OpenAI/Anthropic have no server-key fallback, so this stays a local
-        // validation failure regardless of server environment configuration.
-        const requestBody = {
-          provider: 'anthropic',
-          messages: [{ role: 'user', content: 'Hello, test message' }],
-        };
-
-        const response = await fetch(`${API_BASE_URL}/api/llm-chat/`, {
-          method: 'POST',
-          headers: await authHeaders(),
-          body: JSON.stringify(requestBody),
-        });
-
-        expect(response.status).toBe(400);
-        const data = await response.json();
-        expect(data.error).toContain('Missing API key for Anthropic provider');
+        expect(data.error).toContain('Supported models:');
+        expect(data.error).toContain('gemini-3.8-flash');
+        expect(data.error).toContain('gemini-4-argon');
+        expect(data.error).not.toContain('gemini-2.5-flash-lite');
       });
     });
   });
@@ -416,7 +400,7 @@ test.describe('Vela API E2E Tests', () => {
   test.describe('CORS handling', () => {
     const corsEndpoints = [
       { name: 'chat-history', path: '/api/chat-history/save', expectedMethod: 'GET' },
-      { name: 'llm-chat', path: '/api/llm-chat/', expectedMethod: 'POST' },
+      { name: 'llm-chat', path: '/api/llm-chat', expectedMethod: 'POST' },
     ] as const;
 
     for (const { name, path, expectedMethod } of corsEndpoints) {
