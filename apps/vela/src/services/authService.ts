@@ -125,27 +125,43 @@ interface ProfileApiRecord {
   last_activity?: string | null;
   preferences?: Record<string, unknown>;
   preferences_version?: string | null;
+  profile_revision?: number;
   preferences_read_contract?: string | null;
   created_at?: string;
   updated_at?: string;
 }
 
-const normalizeProfileRecord = (record: ProfileApiRecord): Profile => ({
-  id: record.user_id,
-  username: record.username ?? null,
-  email: record.email ?? null,
-  avatar_url: record.avatar_url ?? null,
-  native_language: record.native_language ?? 'en',
-  current_level: record.current_level ?? 1,
-  total_experience: record.total_experience ?? 0,
-  learning_streak: record.learning_streak ?? 0,
-  last_activity: record.last_activity ?? null,
-  preferences: (record.preferences ?? {}) as unknown as Profile['preferences'],
-  preferences_version: record.preferences_version ?? null,
-  preferences_read_contract: record.preferences_read_contract ?? null,
-  created_at: record.created_at ?? '',
-  updated_at: record.updated_at ?? '',
-});
+const isNonNegativeSafeInteger = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+// Fixed diagnostic for a committed save whose returned projection failed
+// normalization. Never includes the payload.
+const INVALID_SAVE_PROFILE_WARNING = 'Discarding invalid profile returned by a successful save';
+
+const normalizeProfileRecord = (record: ProfileApiRecord): Profile => {
+  // The server normalizes absent stored revisions to 0; a response without a
+  // valid one is malformed metadata, not revision 0.
+  if (!isNonNegativeSafeInteger(record.profile_revision)) {
+    throw new Error('Invalid profile revision');
+  }
+  return {
+    id: record.user_id,
+    username: record.username ?? null,
+    email: record.email ?? null,
+    avatar_url: record.avatar_url ?? null,
+    native_language: record.native_language ?? 'en',
+    current_level: record.current_level ?? 1,
+    total_experience: record.total_experience ?? 0,
+    learning_streak: record.learning_streak ?? 0,
+    last_activity: record.last_activity ?? null,
+    preferences: (record.preferences ?? {}) as unknown as Profile['preferences'],
+    preferences_version: record.preferences_version ?? null,
+    profile_revision: record.profile_revision,
+    preferences_read_contract: record.preferences_read_contract ?? null,
+    created_at: record.created_at ?? '',
+    updated_at: record.updated_at ?? '',
+  };
+};
 
 class AuthService {
   /**
@@ -310,11 +326,23 @@ class AuthService {
         }),
       });
 
-      const preferencesOmitted =
-        data.profile != null && !Object.hasOwn(data.profile, 'preferences');
+      if (data.profile == null) {
+        return { success: true, profile: null };
+      }
+      // Normalization of a committed save's projection is separate from the
+      // transport/write failure above: the write happened, so report success
+      // without an authoritative profile rather than a failed save.
+      let profile: Profile;
+      try {
+        profile = normalizeProfileRecord(data.profile);
+      } catch {
+        console.warn(INVALID_SAVE_PROFILE_WARNING);
+        return { success: true, profile: null };
+      }
+      const preferencesOmitted = !Object.hasOwn(data.profile, 'preferences');
       return {
         success: true,
-        profile: data.profile ? normalizeProfileRecord(data.profile) : null,
+        profile,
         ...(preferencesOmitted ? { preferencesOmitted: true } : {}),
       };
     } catch (error) {

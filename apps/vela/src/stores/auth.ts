@@ -18,6 +18,8 @@ export interface User {
   native_language: string;
   preferences: UserPreferences;
   preferences_version?: string | null;
+  /** Server-owned snapshot counter carried through from the API profile. */
+  profile_revision: number;
   preferences_read_contract?: string | null;
   last_activity?: string | undefined;
   created_at: string;
@@ -75,12 +77,24 @@ const clearPendingAuthRedirect = () => {
   }
 };
 
-interface ProfileFingerprint {
-  username?: string | null;
-  avatar_url?: string | null;
-  native_language?: string;
-  preferences?: Record<string, unknown>;
-}
+/**
+ * The one acceptance rule for server profile snapshots. A higher server
+ * revision wins as a WHOLE snapshot; a lower revision is stale; an equal
+ * revision is the same visible row, so a complete marked projection may
+ * complete an incomplete tracked snapshot, but a late equal/lower incomplete
+ * response can never degrade a complete accepted snapshot.
+ */
+export const compareProfileRevisions = (
+  incoming: Profile,
+  tracked: Profile | null,
+): 'accept' | 'ignore' => {
+  if (tracked === null || tracked.id !== incoming.id) return 'accept';
+  if (incoming.profile_revision > tracked.profile_revision) return 'accept';
+  if (incoming.profile_revision < tracked.profile_revision) return 'ignore';
+  const incomingComplete = incoming.preferences_read_contract === PREFERENCES_READ_CONTRACT;
+  const trackedComplete = tracked.preferences_read_contract === PREFERENCES_READ_CONTRACT;
+  return incomingComplete && !trackedComplete ? 'accept' : 'ignore';
+};
 
 type PreferencesUpdater = (_current: UserPreferences) => Partial<UserPreferences>;
 
@@ -88,291 +102,6 @@ type PreferencesPatch = Record<string, unknown> | PreferencesUpdater;
 
 type ProfilePatch = Omit<ProfileData, 'preferences'> & {
   preferences?: PreferencesPatch | undefined;
-};
-
-// Distinguish deletion from an unchanged field in acknowledgment fingerprints.
-const REMOVED_VALUE: unique symbol = Symbol('removed');
-
-const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const isSameJsonValue = (a: unknown, b: unknown): boolean => {
-  if (a === b) return true;
-  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
-    return false;
-  }
-  if (Array.isArray(a) || Array.isArray(b)) {
-    return (
-      Array.isArray(a) &&
-      Array.isArray(b) &&
-      a.length === b.length &&
-      a.every((item, index) => isSameJsonValue(item, b[index]))
-    );
-  }
-  const aRecord = a as Record<string, unknown>;
-  const bRecord = b as Record<string, unknown>;
-  return (
-    Object.keys(aRecord).every((key) => isSameJsonValue(aRecord[key], bRecord[key])) &&
-    Object.keys(bRecord).every((key) => isSameJsonValue(aRecord[key], bRecord[key]))
-  );
-};
-
-const diffToFingerprint = (
-  baseline: unknown,
-  committed: unknown,
-  path: readonly string[],
-): unknown => {
-  // The provider and model form one selection, even when only one changed.
-  const isAtomic = path.length === 2 && path[0] === 'llm' && path[1] === 'defaultModel';
-  if (!isAtomic && isPlainRecord(committed)) {
-    const base = isPlainRecord(baseline) ? baseline : {};
-    const node: Record<string, unknown> = {};
-    let changed = false;
-    for (const key of new Set([...Object.keys(base), ...Object.keys(committed)])) {
-      const child = diffToFingerprint(base[key], committed[key], [...path, key]);
-      if (child !== undefined) {
-        node[key] = child;
-        changed = true;
-      }
-    }
-    return changed ? node : undefined;
-  }
-  if (isSameJsonValue(baseline, committed)) return undefined;
-  return committed === undefined ? REMOVED_VALUE : committed;
-};
-
-const fingerprintFromPatch = (
-  source: Profile,
-  patch: ProfileData,
-  baseline: Profile,
-): ProfileFingerprint => {
-  const fingerprint: ProfileFingerprint = {};
-  if (patch.username !== undefined) fingerprint.username = source.username;
-  if (patch.avatar_url !== undefined) fingerprint.avatar_url = source.avatar_url;
-  if (patch.native_language !== undefined) fingerprint.native_language = source.native_language;
-  if (patch.preferences) {
-    const baselinePreferences = baseline.preferences as unknown as
-      Record<string, unknown> | undefined;
-    const sourcePreferences = source.preferences as unknown as Record<string, unknown> | undefined;
-    const preferences: Record<string, unknown> = {};
-    for (const key of Object.keys(patch.preferences)) {
-      const child = diffToFingerprint(baselinePreferences?.[key], sourcePreferences?.[key], [key]);
-      if (child !== undefined) preferences[key] = child;
-    }
-    if (Object.keys(preferences).length > 0) fingerprint.preferences = preferences;
-  }
-  return fingerprint;
-};
-
-const coversFingerprintNode = (recordValue: unknown, node: unknown): boolean => {
-  if (node === REMOVED_VALUE) return recordValue === undefined;
-  if (isPlainRecord(node)) {
-    const record = isPlainRecord(recordValue) ? recordValue : {};
-    return Object.entries(node).every(([key, child]) => coversFingerprintNode(record[key], child));
-  }
-  return isSameJsonValue(recordValue, node);
-};
-
-const recordCoversFingerprint = (record: Profile, fingerprint: ProfileFingerprint): boolean => {
-  if (
-    fingerprint.username !== undefined &&
-    !isSameJsonValue(record.username, fingerprint.username)
-  ) {
-    return false;
-  }
-  if (
-    fingerprint.avatar_url !== undefined &&
-    !isSameJsonValue(record.avatar_url, fingerprint.avatar_url)
-  ) {
-    return false;
-  }
-  if (
-    fingerprint.native_language !== undefined &&
-    !isSameJsonValue(record.native_language, fingerprint.native_language)
-  ) {
-    return false;
-  }
-  if (fingerprint.preferences) {
-    return coversFingerprintNode(record.preferences, fingerprint.preferences);
-  }
-  return true;
-};
-
-const retainFingerprintNode = (recordValue: unknown, node: unknown): unknown => {
-  if (isPlainRecord(node)) {
-    const record = isPlainRecord(recordValue) ? recordValue : {};
-    const retained: Record<string, unknown> = {};
-    let kept = false;
-    for (const [key, child] of Object.entries(node)) {
-      const retainedChild = retainFingerprintNode(record[key], child);
-      if (retainedChild !== undefined) {
-        retained[key] = retainedChild;
-        kept = true;
-      }
-    }
-    return kept ? retained : undefined;
-  }
-  return coversFingerprintNode(recordValue, node) ? node : undefined;
-};
-
-const retainedFingerprint = (
-  record: Profile,
-  fingerprint: ProfileFingerprint | null,
-): ProfileFingerprint | null => {
-  if (!fingerprint) return null;
-  const retained: ProfileFingerprint = {};
-  if (
-    fingerprint.username !== undefined &&
-    isSameJsonValue(record.username, fingerprint.username)
-  ) {
-    retained.username = fingerprint.username;
-  }
-  if (
-    fingerprint.avatar_url !== undefined &&
-    isSameJsonValue(record.avatar_url, fingerprint.avatar_url)
-  ) {
-    retained.avatar_url = fingerprint.avatar_url;
-  }
-  if (
-    fingerprint.native_language !== undefined &&
-    isSameJsonValue(record.native_language, fingerprint.native_language)
-  ) {
-    retained.native_language = fingerprint.native_language;
-  }
-  if (fingerprint.preferences) {
-    const kept = retainFingerprintNode(record.preferences, fingerprint.preferences);
-    if (kept !== undefined) retained.preferences = kept as Record<string, unknown>;
-  }
-  return Object.keys(retained).length > 0 ? retained : null;
-};
-
-const reconcileFingerprintNode = (
-  tracked: unknown,
-  node: unknown,
-  baseline: unknown,
-): { applied: unknown; resolved: unknown } => {
-  if (isPlainRecord(node)) {
-    if (tracked !== undefined && !isPlainRecord(tracked)) {
-      return { applied: tracked, resolved: tracked };
-    }
-    const base = isPlainRecord(tracked) ? tracked : {};
-    const baselineBase = isPlainRecord(baseline) ? baseline : {};
-    const applied: Record<string, unknown> = { ...base };
-    const resolved: Record<string, unknown> = {};
-    let hasResolved = false;
-    for (const [key, child] of Object.entries(node)) {
-      const childResult = reconcileFingerprintNode(base[key], child, baselineBase[key]);
-      if (childResult.applied === REMOVED_VALUE) {
-        delete applied[key];
-      } else {
-        applied[key] = childResult.applied;
-      }
-      if (childResult.resolved !== undefined) {
-        resolved[key] = childResult.resolved;
-        hasResolved = true;
-      }
-    }
-    return { applied, resolved: hasResolved ? resolved : undefined };
-  }
-  if (node === REMOVED_VALUE) {
-    return tracked === undefined
-      ? { applied: REMOVED_VALUE, resolved: REMOVED_VALUE }
-      : { applied: tracked, resolved: tracked };
-  }
-  if (tracked === undefined) {
-    return baseline === undefined
-      ? { applied: node, resolved: node }
-      : { applied: REMOVED_VALUE, resolved: REMOVED_VALUE };
-  }
-  if (isSameJsonValue(tracked, node)) {
-    return { applied: node, resolved: node };
-  }
-  return { applied: tracked, resolved: tracked };
-};
-
-const reconcileScalar = (applied: unknown, fallback: unknown): unknown =>
-  applied === REMOVED_VALUE ? fallback : applied;
-
-const reconcileAcknowledgedProfile = (
-  tracked: Profile,
-  fingerprint: ProfileFingerprint,
-  baseline: Profile,
-): { profile: Profile; fingerprint: ProfileFingerprint | null } => {
-  const username =
-    fingerprint.username !== undefined
-      ? reconcileFingerprintNode(tracked.username, fingerprint.username, baseline.username)
-      : { applied: tracked.username, resolved: undefined };
-  const avatarUrl =
-    fingerprint.avatar_url !== undefined
-      ? reconcileFingerprintNode(tracked.avatar_url, fingerprint.avatar_url, baseline.avatar_url)
-      : { applied: tracked.avatar_url, resolved: undefined };
-  const nativeLanguage =
-    fingerprint.native_language !== undefined
-      ? reconcileFingerprintNode(
-          tracked.native_language,
-          fingerprint.native_language,
-          baseline.native_language,
-        )
-      : { applied: tracked.native_language, resolved: undefined };
-  const preferences =
-    fingerprint.preferences !== undefined
-      ? reconcileFingerprintNode(tracked.preferences, fingerprint.preferences, baseline.preferences)
-      : { applied: tracked.preferences, resolved: undefined };
-  const resolvedFingerprint: ProfileFingerprint = {};
-  if (username.resolved !== undefined) {
-    resolvedFingerprint.username = username.resolved as string | null;
-  }
-  if (avatarUrl.resolved !== undefined) {
-    resolvedFingerprint.avatar_url = avatarUrl.resolved as string | null;
-  }
-  if (nativeLanguage.resolved !== undefined) {
-    resolvedFingerprint.native_language = nativeLanguage.resolved as string;
-  }
-  if (preferences.resolved !== undefined) {
-    resolvedFingerprint.preferences = preferences.resolved as Record<string, unknown>;
-  }
-  return {
-    profile: {
-      ...tracked,
-      username: reconcileScalar(username.applied, tracked.username) as string | null,
-      avatar_url: reconcileScalar(avatarUrl.applied, tracked.avatar_url) as string | null,
-      native_language: reconcileScalar(nativeLanguage.applied, tracked.native_language) as string,
-      preferences: preferences.applied as Profile['preferences'],
-    },
-    fingerprint: Object.keys(resolvedFingerprint).length > 0 ? resolvedFingerprint : null,
-  };
-};
-
-const mergeFingerprintNodes = (base: unknown, next: unknown): unknown => {
-  if (isPlainRecord(base) && isPlainRecord(next)) {
-    const merged: Record<string, unknown> = { ...base };
-    for (const [key, value] of Object.entries(next)) {
-      merged[key] = Object.prototype.hasOwnProperty.call(merged, key)
-        ? mergeFingerprintNodes(merged[key], value)
-        : value;
-    }
-    return merged;
-  }
-  return next !== undefined ? next : base;
-};
-
-const mergeFingerprints = (
-  base: ProfileFingerprint | null,
-  next: ProfileFingerprint | null,
-): ProfileFingerprint | null => {
-  const merged: ProfileFingerprint = {};
-  const username = next?.username !== undefined ? next.username : base?.username;
-  if (username !== undefined) merged.username = username;
-  const avatarUrl = next?.avatar_url !== undefined ? next.avatar_url : base?.avatar_url;
-  if (avatarUrl !== undefined) merged.avatar_url = avatarUrl;
-  const nativeLanguage =
-    next?.native_language !== undefined ? next.native_language : base?.native_language;
-  if (nativeLanguage !== undefined) merged.native_language = nativeLanguage;
-  const preferences = mergeFingerprintNodes(base?.preferences, next?.preferences);
-  if (isPlainRecord(preferences) && Object.keys(preferences).length > 0) {
-    merged.preferences = preferences;
-  }
-  return Object.keys(merged).length > 0 ? merged : null;
 };
 
 export const useAuthStore = defineStore('auth', () => {
@@ -389,14 +118,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   let lastAcknowledgedProfile: {
     profile: Profile;
-    fingerprint: ProfileFingerprint | null;
     generation: number;
-    // preferences_version tokens replaced by acknowledged saves. DynamoDB
-    // replicates attribute updates independently, so a read can observe a
-    // later unrelated write (e.g. game progress — newer updated_at) while
-    // still serving the pre-save preferences_version. Such a read is
-    // provably pre-save and must not replace the acknowledged profile.
-    supersededPreferencesVersions: Set<string | null>;
     /** True while local preferences are a display-only snapshot from an incomplete PUT projection. */
     preferencesOmitted: boolean;
   } | null = null;
@@ -483,6 +205,7 @@ export const useAuthStore = defineStore('auth', () => {
     native_language: profile.native_language,
     preferences: profile.preferences as unknown as UserPreferences,
     preferences_version: profile.preferences_version ?? null,
+    profile_revision: profile.profile_revision,
     preferences_read_contract: profile.preferences_read_contract ?? null,
     last_activity: profile.last_activity || undefined,
     created_at: profile.created_at,
@@ -501,6 +224,7 @@ export const useAuthStore = defineStore('auth', () => {
     last_activity: source.last_activity ?? null,
     preferences: source.preferences,
     preferences_version: source.preferences_version ?? null,
+    profile_revision: source.profile_revision,
     preferences_read_contract: source.preferences_read_contract ?? null,
     created_at: source.created_at,
     updated_at: source.updated_at,
@@ -514,79 +238,25 @@ export const useAuthStore = defineStore('auth', () => {
     preferences: (data.preferences ?? base.preferences) as unknown as Profile['preferences'],
   });
 
+  /**
+   * Run a save acknowledgment (or any server snapshot) through the revision
+   * rule. An ignored late equal/lower acknowledgment leaves the tracked
+   * snapshot and the displayed user untouched.
+   */
   const registerAcknowledgedProfile = (
     acknowledged: Profile,
-    patch: ProfileData,
-    baseline: Profile,
     generation: number,
     preferencesOmitted = false,
   ) => {
-    const fingerprint = fingerprintFromPatch(acknowledged, patch, baseline);
-    if (preferencesOmitted && fingerprint?.preferences !== undefined) {
-      delete fingerprint.preferences;
-    }
     const tracked = lastAcknowledgedProfile;
-    const trackedApplies =
+    const applies =
       tracked !== null &&
       tracked.generation === generation &&
       tracked.profile.id === acknowledged.id;
-    // A preference save that passed its version CAS is the direct successor of
-    // the version it replaced. When the tracked profile still carries that base
-    // version, the acknowledgment is newer in commit order even if updated_at
-    // says otherwise — unrelated writes (e.g. game progress) move updated_at
-    // without touching preferences_version.
-    const acknowledgedSucceedsTracked =
-      trackedApplies &&
-      (acknowledged.preferences_version ?? null) !== null &&
-      (acknowledged.preferences_version ?? null) !==
-        (tracked.profile.preferences_version ?? null) &&
-      (tracked.profile.preferences_version ?? null) === (baseline.preferences_version ?? null);
-    const supersededPreferencesVersions = new Set(
-      trackedApplies ? tracked.supersededPreferencesVersions : [],
-    );
-    if ((acknowledged.preferences_version ?? null) !== (baseline.preferences_version ?? null)) {
-      supersededPreferencesVersions.add(baseline.preferences_version ?? null);
-    }
-    // API timestamps are ISO UTC strings, so lexical order is chronological.
-    if (
-      trackedApplies &&
-      !acknowledgedSucceedsTracked &&
-      (tracked.profile.updated_at > acknowledged.updated_at ||
-        (tracked.profile.updated_at === acknowledged.updated_at &&
-          recordCoversFingerprint(tracked.profile, fingerprint)))
-    ) {
-      const reconciled = reconcileAcknowledgedProfile(tracked.profile, fingerprint, baseline);
-      // These preferences are retained from the tracked snapshot, so its read
-      // contract must travel with them: a marked acknowledgment of different
-      // preferences cannot mark this snapshot complete.
-      const reconciledProfile = {
-        ...reconciled.profile,
-        preferences_read_contract: tracked.profile.preferences_read_contract ?? null,
-      };
-      lastAcknowledgedProfile = {
-        profile: reconciledProfile,
-        fingerprint: mergeFingerprints(tracked.fingerprint, reconciled.fingerprint),
-        generation,
-        supersededPreferencesVersions,
-        // The tracked snapshot won reconciliation, so its completeness state
-        // wins with it. An older/equal omitted acknowledgement cannot turn an
-        // already accepted complete snapshot display-only.
-        preferencesOmitted: tracked.preferencesOmitted,
-      };
-      setUser(userFromProfile(reconciledProfile));
+    if (compareProfileRevisions(acknowledged, applies ? tracked.profile : null) === 'ignore') {
       return;
     }
-    const retained = trackedApplies ? retainedFingerprint(acknowledged, tracked.fingerprint) : null;
-    if (preferencesOmitted && retained?.preferences !== undefined) {
-      delete retained.preferences;
-    }
-    lastAcknowledgedProfile = {
-      profile: acknowledged,
-      fingerprint: mergeFingerprints(retained, fingerprint),
-      generation,
-      supersededPreferencesVersions,
-      preferencesOmitted,
-    };
+    lastAcknowledgedProfile = { profile: acknowledged, generation, preferencesOmitted };
     setUser(userFromProfile(acknowledged));
   };
 
@@ -670,49 +340,31 @@ export const useAuthStore = defineStore('auth', () => {
 
       if (profile && session.value?.user?.id === userId && sessionGeneration.value === generation) {
         const tracked = lastAcknowledgedProfile;
-        let effectiveProfile = profile;
-        let rejectedRecoveryRead = false;
+        const trackedApplies =
+          tracked !== null && tracked.generation === generation && tracked.profile.id === userId;
         if (
-          tracked === null ||
-          tracked.generation !== generation ||
-          tracked.profile.id !== userId
+          compareProfileRevisions(profile, trackedApplies ? tracked.profile : null) === 'accept'
         ) {
+          // An accepted but unmarked read keeps the omitted-preferences
+          // recovery pending: only a complete marked snapshot unlocks
+          // preference writes, never an unmarked read or cache echo.
+          const stillRecovering =
+            trackedApplies &&
+            tracked.preferencesOmitted === true &&
+            profile.preferences_read_contract !== PREFERENCES_READ_CONTRACT;
           lastAcknowledgedProfile = {
             profile,
-            fingerprint: null,
             generation,
-            supersededPreferencesVersions: new Set(),
-            preferencesOmitted: false,
+            preferencesOmitted: stillRecovering,
           };
-        } else if (
-          tracked.supersededPreferencesVersions.has(profile.preferences_version ?? null) ||
-          profile.updated_at < tracked.profile.updated_at ||
-          (profile.updated_at === tracked.profile.updated_at &&
-            tracked.fingerprint !== null &&
-            !recordCoversFingerprint(profile, tracked.fingerprint)) ||
-          (tracked.preferencesOmitted &&
-            profile.preferences_read_contract !== PREFERENCES_READ_CONTRACT)
-        ) {
-          effectiveProfile = tracked.profile;
-          rejectedRecoveryRead = tracked.preferencesOmitted;
-        } else {
-          lastAcknowledgedProfile = {
-            profile,
-            fingerprint: retainedFingerprint(profile, tracked.fingerprint),
-            generation,
-            supersededPreferencesVersions: tracked.supersededPreferencesVersions,
-            preferencesOmitted: false,
-          };
-        }
-
-        // Do not turn a rejected recovery read back into fresh cache data; the
-        // next retry must hit the network rather than accepting its own echo.
-        if (!rejectedRecoveryRead) {
-          queryClient.setQueryData(queryKey, effectiveProfile);
-        }
-
-        setUser(userFromProfile(effectiveProfile));
-        if (rejectedRecoveryRead) {
+          queryClient.setQueryData(queryKey, profile);
+          setUser(userFromProfile(profile));
+          if (stillRecovering) {
+            setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
+          }
+        } else if (recoveryPending) {
+          // A late equal/lower read cannot satisfy recovery; the displayed
+          // snapshot stands and the next retry must hit the network again.
           setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
         }
       }
@@ -853,6 +505,7 @@ export const useAuthStore = defineStore('auth', () => {
         let mergedProfileData: ProfileData = profileFields;
         let lastReplacesLlm = false;
         let response;
+        let preWriteTracked: typeof lastAcknowledgedProfile = null;
         for (let attempt = 0; attempt < 2; attempt++) {
           const resolvedPreferences: Record<string, unknown> | undefined =
             typeof preferencesPatch === 'function'
@@ -894,6 +547,7 @@ export const useAuthStore = defineStore('auth', () => {
                     ? { llm_write_contract: PREFERENCES_READ_CONTRACT }
                     : {}),
                 };
+          preWriteTracked = lastAcknowledgedProfile;
           response = await authService.updateUserProfile(userId, mergedProfileData);
           if (response.status !== 409 || attempt !== 0 || resolvedPreferences === undefined) break;
 
@@ -901,13 +555,19 @@ export const useAuthStore = defineStore('auth', () => {
           if (!fresh || sessionGeneration.value !== generation || user.value?.id !== userId) {
             return false;
           }
+          const tracked = lastAcknowledgedProfile;
+          const trackedApplies =
+            tracked !== null && tracked.generation === generation && tracked.profile.id === userId;
+          if (
+            compareProfileRevisions(fresh, trackedApplies ? tracked.profile : null) === 'ignore'
+          ) {
+            // The conflict read is provably stale; it cannot provide a safe
+            // replay baseline.
+            return false;
+          }
           lastAcknowledgedProfile = {
             profile: fresh,
-            fingerprint: null,
             generation,
-            supersededPreferencesVersions: new Set(
-              lastAcknowledgedProfile?.supersededPreferencesVersions ?? [],
-            ),
             preferencesOmitted: false,
           };
           queryClient.setQueryData(authKeys.profile(userId), fresh);
@@ -955,22 +615,33 @@ export const useAuthStore = defineStore('auth', () => {
                     },
                   }
                 : mergedProfileData;
-            const acknowledgedBase: Profile =
-              response.profile ?? applyProfileData(profileFromUser(current), fallbackProfileData);
-            const acknowledged: Profile = response.preferencesOmitted
-              ? {
-                  ...acknowledgedBase,
-                  preferences: current.preferences,
-                  preferences_read_contract: null,
-                }
-              : acknowledgedBase;
-            registerAcknowledgedProfile(
-              acknowledged,
-              resolvedProfileData,
-              profileFromUser(current),
-              generation,
-              response.preferencesOmitted === true,
-            );
+            if (response.profile != null) {
+              // Returned valid-revision profile (possibly without preferences):
+              // the revision rule decides against the tracked snapshot.
+              const acknowledged: Profile = response.preferencesOmitted
+                ? {
+                    ...response.profile,
+                    preferences: current.preferences,
+                    preferences_read_contract: null,
+                  }
+                : response.profile;
+              registerAcknowledgedProfile(
+                acknowledged,
+                generation,
+                response.preferencesOmitted === true,
+              );
+            } else {
+              // No profile at all: the save committed but the projection is
+              // unusable. The optimistic fallback is display-only — never
+              // advance the watermark, set the omitted lock, or cache it; the
+              // previous revision and UUID stand so the next preference write
+              // conflicts and refetches before replaying.
+              if (lastAcknowledgedProfile === preWriteTracked) {
+                setUser(
+                  userFromProfile(applyProfileData(profileFromUser(current), fallbackProfileData)),
+                );
+              }
+            }
             queryClient.invalidateQueries({ queryKey: authKeys.profile(userId) });
             await loadUserProfile(userId);
           }
