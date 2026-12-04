@@ -48,8 +48,10 @@ const readOwn = (container: object, key: PropertyKey): unknown =>
 /**
  * R19: writes create own data properties even for `__proto__`/`constructor`
  * keys — plain assignment would trigger the prototype's `__proto__` setter.
+ * ONE helper for records, array clones, scalars and the llm seed; exported
+ * so tests can prove setter resistance at the write itself.
  */
-const defineOwn = (target: Record<string, unknown>, key: string, value: unknown): void => {
+export const defineOwn = (target: object, key: string, value: unknown): void => {
   Object.defineProperty(target, key, {
     value,
     writable: true,
@@ -90,9 +92,11 @@ const cloneJsonValue = (value: unknown): unknown => {
   if (Array.isArray(value)) {
     const out = new Array<unknown>(value.length);
     // R19: own indices only — `.map` would clone an inherited index as own
-    // data; a hole stays a hole.
+    // data; a hole stays a hole, and each copied index is written as own
+    // data (String(i) is the array-index key form) so no inherited numeric
+    // setter can intercept the write. length is pre-sized by `new Array`.
     for (let i = 0; i < value.length; i += 1) {
-      if (Object.hasOwn(value, i)) out[i] = cloneJsonValue(value[i]);
+      if (Object.hasOwn(value, i)) defineOwn(out, String(i), cloneJsonValue(value[i]));
     }
     return out;
   }
@@ -254,7 +258,7 @@ const applyLlmLeaves = (seed: LlmPreferences, leaves: readonly FrozenLeaf[]): vo
   for (const leaf of leaves) {
     if (leaf.path[0] !== 'llm' || leaf.path.length === 1) continue;
     if (leaf.path[1] === 'defaultModel') {
-      seed.defaultModel = leaf.desired as LlmModelPair;
+      defineOwn(seed, 'defaultModel', leaf.desired as LlmModelPair);
     } else if (leaf.path[1] === 'thinking') {
       const modelId = String(leaf.path[2]);
       if (leaf.desired === undefined) deleteOwn(seed.thinking, modelId);
