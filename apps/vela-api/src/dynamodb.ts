@@ -39,6 +39,28 @@ export interface Profile {
 export const isValidProfileRevision = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
+/** Returned by profiles.update/claimUsername when the write itself committed
+ *  but the SDK failed to decode the returned ALL_NEW projection (e.g. a stored
+ *  corrupt numeric revision). The write is durable: callers must report
+ *  success with unusable metadata, never a failed save. */
+export const PROFILE_PROJECTION_UNREADABLE = Symbol('PROFILE_PROJECTION_UNREADABLE');
+
+// The plain profiles docClient (no wrapNumbers) throws client-side while
+// unmarshalling ALL_NEW when a stored number is not representable as a JS
+// number (@aws-sdk/util-dynamodb 3.1178.0 convertNumber: "<n> can't be
+// converted to BigInt" / "is outside SAFE_INTEGER bounds"). DynamoDB already
+// returned 2xx for the UpdateItem, so the write committed. A plain Error name
+// excludes service exceptions (ValidationException, ConditionalCheckFailed)
+// and transport failures, which keep their existing handling.
+const isPostCommitDecodingError = (error: unknown): boolean => {
+  if (!(error instanceof Error) || error.name !== 'Error') return false;
+  const message = error.message;
+  return (
+    message.includes("can't be converted to BigInt") ||
+    message.includes('is outside SAFE_INTEGER bounds')
+  );
+};
+
 export interface GameSession {
   session_id?: string;
   user_id: string;
@@ -492,6 +514,7 @@ export const profiles = {
       if (expectedPreferencesVersion !== undefined && isConditionalCheckFailedError(error)) {
         throw error;
       }
+      if (isPostCommitDecodingError(error)) return PROFILE_PROJECTION_UNREADABLE;
       handleDynamoError(error);
     }
   },
@@ -525,6 +548,7 @@ export const profiles = {
       return response.Attributes;
     } catch (error) {
       if (isConditionalCheckFailedError(error)) return null;
+      if (isPostCommitDecodingError(error)) return PROFILE_PROJECTION_UNREADABLE;
       handleDynamoError(error);
     }
   },

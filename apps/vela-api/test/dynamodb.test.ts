@@ -15,6 +15,7 @@ let savedSentences: typeof import('../src/dynamodb').savedSentences;
 let userVocabularyProgress: typeof import('../src/dynamodb').userVocabularyProgress;
 let profiles: typeof import('../src/dynamodb').profiles;
 let isValidProfileRevision: typeof import('../src/dynamodb').isValidProfileRevision;
+let PROFILE_PROJECTION_UNREADABLE: typeof import('../src/dynamodb').PROFILE_PROJECTION_UNREADABLE;
 let gameSessions: typeof import('../src/dynamodb').gameSessions;
 let dailyProgress: typeof import('../src/dynamodb').dailyProgress;
 let myDictionaries: typeof import('../src/dynamodb').myDictionaries;
@@ -112,6 +113,7 @@ vi.mock('@aws-sdk/lib-dynamodb', () => ({
   userVocabularyProgress,
   profiles,
   isValidProfileRevision,
+  PROFILE_PROJECTION_UNREADABLE,
   gameSessions,
   dailyProgress,
   myDictionaries,
@@ -584,6 +586,46 @@ describe('DynamoDB Operations', () => {
         profiles.update(mockUserId, { preferences: {} }, 'stale-version'),
       ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
       expect(mockSend).toHaveBeenCalledTimes(1);
+    });
+
+    test('update returns the unreadable-projection sentinel when ALL_NEW decoding throws post-commit', async () => {
+      // Exact error shape recorded from DynamoDB Local + @aws-sdk 3.1178.0:
+      // the DocumentUnmarshall middleware throws a plain Error from
+      // convertNumber AFTER DynamoDB accepted the UpdateItem, so send()
+      // rejects on a committed write.
+      mockSend.mockRejectedValueOnce(
+        new Error(
+          "9007199254740992.5 can't be converted to BigInt. Set options.wrapNumbers to get string value.",
+        ),
+      );
+      await expect(profiles.update(mockUserId, { email: 'new@example.com' })).resolves.toBe(
+        PROFILE_PROJECTION_UNREADABLE,
+      );
+    });
+
+    test('claimUsername returns the unreadable-projection sentinel, never null, on post-commit decode failure', async () => {
+      // null is reserved for a lost conditional claim; a committed write with
+      // an undecodable projection must not look like one.
+      mockSend.mockRejectedValueOnce(
+        new Error(
+          '9007199254740993.5 is outside SAFE_INTEGER bounds. Set options.wrapNumbers to get string value.',
+        ),
+      );
+      await expect(profiles.claimUsername(mockUserId, 'oauth-name')).resolves.toBe(
+        PROFILE_PROJECTION_UNREADABLE,
+      );
+    });
+
+    test('a service-side ValidationException from a nonnumeric ADD stays a pre-commit write failure', async () => {
+      mockSend.mockRejectedValueOnce(
+        Object.assign(new Error('ValidationException: Invalid UpdateExpression operand'), {
+          name: 'ValidationException',
+          __type: 'com.amazon.coral.validate#ValidationException',
+        }),
+      );
+      await expect(profiles.update(mockUserId, { email: 'new@example.com' })).rejects.toThrow(
+        'DynamoDB operation failed',
+      );
     });
 
     test('isValidProfileRevision accepts only non-negative safe integers', () => {
