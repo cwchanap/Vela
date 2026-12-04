@@ -42,6 +42,11 @@ export interface Profile {
   last_activity: string | null;
   preferences: UserPreferences;
   preferences_version?: string | null;
+  /**
+   * Server-owned monotonic snapshot counter. Orders client-visible profile
+   * snapshots; clients must never send it (the API rejects it with 400).
+   */
+  profile_revision: number;
   // Response-only rollout marker: this snapshot is a complete sanitized LLM
   // view. Never sent as a stored preference.
   preferences_read_contract?: string | null;

@@ -116,6 +116,8 @@ export interface MockProfile {
   learning_streak: number;
   preferences: Record<string, unknown>;
   preferences_version?: string;
+  /** Server-owned snapshot counter; incremented on every successful PUT. */
+  profile_revision: number;
   // Response-only metadata. Mock storage never holds it.
   preferences_read_contract?: string;
   created_at: string;
@@ -255,6 +257,7 @@ const makeProfile = (user: SyntheticUser, preferences?: Record<string, unknown>)
   total_experience: 0,
   learning_streak: 0,
   preferences: { ...defaultPreferences(), ...(preferences ?? {}) },
+  profile_revision: 0,
   created_at: '2026-01-01T00:00:00.000Z',
   updated_at: '2026-01-01T00:00:00.000Z',
 });
@@ -561,6 +564,9 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
     if (body.username !== undefined) profile.username = body.username as string | null;
     if (body.avatar_url !== undefined) profile.avatar_url = body.avatar_url as string | null;
     if (body.native_language !== undefined) profile.native_language = String(body.native_language);
+    // Every committed profile write increments the revision; rejected writes
+    // (400/409/428 above) return before this line.
+    profile.profile_revision += 1;
     profile.updated_at = new Date().toISOString();
     if (state.omitPutProfile) {
       return jsonResponse(route, { success: true });
