@@ -404,6 +404,7 @@ describe('Profiles Route', () => {
       user_id: 'test-user',
       username: 'new-name',
       preferences: { difficulty: 123 },
+      profile_revision: 1,
       updated_at: new Date().toISOString(),
     });
     const app = createTestApp();
@@ -428,6 +429,7 @@ describe('Profiles Route', () => {
       user_id: 'test-user',
       username: 'new-name',
       preferences: { dailyGoal: { toString: 0 } },
+      profile_revision: 1,
       updated_at: new Date().toISOString(),
     });
     const app = createTestApp();
@@ -493,6 +495,7 @@ describe('Profiles Route', () => {
     const stored: Record<string, unknown> = {
       user_id: 'test-user',
       preferences: {},
+      profile_revision: 0,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
@@ -595,6 +598,130 @@ describe('Profiles Route', () => {
     expect(logged).not.toContain(sentinelProperty);
     expect(logged).not.toContain('ZodError');
     expect(mockProfilesDb.update).not.toHaveBeenCalled();
+  });
+
+  test('GET / normalizes an absent stored revision to 0 without mutating', async () => {
+    mockProfilesDb.get.mockResolvedValueOnce({ user_id: 'test-user', username: 'legacy' });
+    const res = await createTestApp().request('/?user_id=test-user');
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.profile.profile_revision).toBe(0);
+    expect(mockProfilesDb.create).not.toHaveBeenCalled();
+    expect(mockProfilesDb.update).not.toHaveBeenCalled();
+  });
+
+  test('GET / auto-creates a profile with revision 0', async () => {
+    mockProfilesDb.get.mockResolvedValueOnce(null);
+    mockProfilesDb.create.mockResolvedValueOnce(undefined);
+    const res = await createTestApp().request('/?user_id=test-user');
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.profile.profile_revision).toBe(0);
+    expect(mockProfilesDb.create).toHaveBeenCalledWith(
+      expect.objectContaining({ profile_revision: 0 }),
+    );
+  });
+
+  test('GET / returns a sanitized 500 for an invalid stored revision', async () => {
+    const { result: res, logged } = await withConsoleCapture(async () => {
+      mockProfilesDb.get.mockResolvedValueOnce({
+        user_id: 'test-user',
+        profile_revision: 'corrupt-revision-sentinel',
+      });
+      return createTestApp().request('/?user_id=test-user');
+    });
+    expect(res.status).toBe(500);
+    const body = await res.json();
+    expect(JSON.stringify(body)).not.toContain('corrupt-revision-sentinel');
+    expect(logged).not.toContain('corrupt-revision-sentinel');
+  });
+
+  test('POST /create writes revision 0 on the new profile', async () => {
+    mockProfilesDb.get.mockResolvedValueOnce(null);
+    mockProfilesDb.create.mockResolvedValueOnce(undefined);
+    const res = await createTestApp().request('/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'test-user' }),
+    });
+    expect(res.status).toBe(200);
+    expect(mockProfilesDb.create).toHaveBeenCalledWith(
+      expect.objectContaining({ profile_revision: 0 }),
+    );
+  });
+
+  test('PUT /update rejects a client-supplied profile_revision with 400', async () => {
+    const res = await putUpdate({
+      user_id: 'test-user',
+      username: 'new-name',
+      profile_revision: 7,
+    });
+    expect(res.status).toBe(400);
+    expect(mockProfilesDb.update).not.toHaveBeenCalled();
+  });
+
+  test('PUT /update returns the rotated version and revision on a successful preference save', async () => {
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { darkMode: true },
+      preferences_version: 'rotated-uuid',
+      profile_revision: 5,
+    });
+    const res = await putUpdate({
+      user_id: 'test-user',
+      expected_preferences_version: null,
+      preferences: { darkMode: true },
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.success).toBe(true);
+    expect(body.profile.profile_revision).toBe(5);
+    expect(body.profile.preferences_version).toBe('rotated-uuid');
+  });
+
+  test('PUT /update bumps the revision on a non-preference save without rotating the version', async () => {
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      username: 'new-name',
+      profile_revision: 3,
+    });
+    const res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.profile.profile_revision).toBe(3);
+    // Two arguments: no CAS token, so no preferences_version rotation.
+    expect(mockProfilesDb.update.mock.calls[0]).toHaveLength(2);
+  });
+
+  test('PUT /update returns success without profile when committed revision metadata is invalid', async () => {
+    const { result: res, logged } = await withConsoleCapture(async () => {
+      mockProfilesDb.update.mockResolvedValueOnce({
+        user_id: 'test-user',
+        username: 'new-name',
+        profile_revision: 'corrupt-revision-sentinel',
+      });
+      return putUpdate({ user_id: 'test-user', username: 'new-name' });
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.success).toBe(true);
+    expect(body).not.toHaveProperty('profile');
+    expect(JSON.stringify(body)).not.toContain('corrupt-revision-sentinel');
+    expect(logged).not.toContain('corrupt-revision-sentinel');
+  });
+
+  test('PUT /update keeps a valid revision on the omitted-preferences projection', async () => {
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { difficulty: 123 },
+      profile_revision: 6,
+    });
+    const res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.success).toBe(true);
+    expect(body.profile).not.toHaveProperty('preferences');
+    expect(body.profile.profile_revision).toBe(6);
   });
 
   test('GET / drops a corrupted non-object llm subtree without failing', async () => {
@@ -714,6 +841,7 @@ describe('Profiles Route', () => {
       username: 'new-name',
       preferences: { difficulty: 123 },
       preferences_read_contract: PREFERENCES_READ_CONTRACT,
+      profile_revision: 1,
       updated_at: '2030-01-01T00:00:00.000Z',
     });
     const res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
