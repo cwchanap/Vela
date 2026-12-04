@@ -822,9 +822,11 @@ describe('useAuthStore', () => {
         success: true,
         profile: { ...unmarkedRead, preferences_read_contract: 'complete-llm-v1' },
       });
+      // The post-save refresh serves a stale lower revision, so it cannot be
+      // what upgrades the marker — only the acknowledgment is under test.
       mockAuthService.getUserProfile.mockResolvedValueOnce({
         ...unmarkedRead,
-        preferences_read_contract: 'complete-llm-v1',
+        profile_revision: 3,
       });
 
       expect(await store.updateProfile({ username: 'testuser' })).toBe(true);
@@ -1007,17 +1009,22 @@ describe('useAuthStore', () => {
     mockAuthService.getUserProfile
       .mockResolvedValueOnce({
         ...mockProfile,
-        preferences: { dailyGoal: 30 },
+        preferences: {
+          dailyGoal: 30,
+          llm: { thinking: { 'gpt-6.1-sol': 'high' } },
+        },
         preferences_version: 'v5',
         profile_revision: 5,
         updated_at: '2024-01-01T00:00:10Z',
       })
       .mockResolvedValueOnce({
         ...mockProfile,
-        preferences: { dailyGoal: 90 },
+        // The remote writer cleared the thinking override back to the
+        // provider default: the override key is deleted, not replaced.
+        preferences: { dailyGoal: 30 },
         preferences_version: 'v6',
         profile_revision: 6,
-        updated_at: '2024-01-01T00:00:09Z',
+        updated_at: '2024-01-01T00:00:10Z',
       });
     const { useAuthStore } = await import('./auth');
     const store = useAuthStore();
@@ -1025,7 +1032,8 @@ describe('useAuthStore', () => {
     await store.loadUserProfile('user-123');
     await store.loadUserProfile('user-123');
 
-    expect(store.user?.preferences).toMatchObject({ dailyGoal: 90 });
+    expect(store.user?.preferences).toEqual({ dailyGoal: 30 });
+    expect(store.user?.preferences.llm).toBeUndefined();
     expect(store.user?.preferences_version).toBe('v6');
     expect(store.user?.profile_revision).toBe(6);
   });
@@ -1038,11 +1046,11 @@ describe('useAuthStore', () => {
           resolvePut = res;
         }),
     );
-    let resolveGet!: (_v: unknown) => void;
+    let resolvePreSaveGet!: (_v: unknown) => void;
     mockAuthService.getUserProfile.mockImplementationOnce(
       () =>
         new Promise((res) => {
-          resolveGet = res;
+          resolvePreSaveGet = res;
         }),
     );
     const { useAuthStore } = await import('./auth');
@@ -1057,6 +1065,17 @@ describe('useAuthStore', () => {
     );
 
     const pending = store.updateProfile({ username: 'new-name' });
+    // A read issued BEFORE the save; its promise is still pending when the
+    // acknowledgment lands.
+    const preSaveRead = store.loadUserProfile('user-123');
+    // The post-save refresh observes the committed revision.
+    mockAuthService.getUserProfile.mockResolvedValueOnce({
+      ...mockProfile,
+      username: 'new-name',
+      preferences_version: 'v0',
+      profile_revision: 1,
+      updated_at: '2024-01-01T00:00:15Z',
+    });
     // The save commits at revision 1; its response carries the timestamp
     // assigned when the request started.
     resolvePut({
@@ -1070,16 +1089,17 @@ describe('useAuthStore', () => {
       },
     });
     await Promise.resolve();
-    // A read issued before the save resolves afterwards: a progress write is
-    // visible (newer updated_at) but the committed username is not (older
-    // revision).
-    resolveGet({
+    // Only now does the pre-save read resolve with a torn replica state: a
+    // progress write is visible (newer updated_at) but the committed save is
+    // not (older revision).
+    resolvePreSaveGet({
       ...mockProfile,
       username: 'testuser',
       preferences_version: 'v0',
       profile_revision: 0,
       updated_at: '2024-01-01T00:00:20Z',
     });
+    await preSaveRead;
     await pending;
 
     expect(store.user?.username).toBe('new-name');
@@ -1148,28 +1168,52 @@ describe('useAuthStore', () => {
       expect(cached?.profile_revision).toBe(5);
     });
 
-    it('stops the conflict replay when the refetched snapshot is older than the tracked snapshot', async () => {
+    it('replays from the tracked snapshot when the conflict refetch is older than the tracked snapshot', async () => {
       mockAuthService.getUserProfile.mockResolvedValueOnce({
         ...mockProfile,
         preferences: { darkMode: false },
         preferences_version: 'v5',
         profile_revision: 5,
       });
-      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
+      mockAuthService.updateUserProfile
+        .mockResolvedValueOnce({ success: false, status: 409 })
+        // The tracked snapshot is at least as current as the torn refetch, so
+        // the replay is based on it and the CAS token decides.
+        .mockResolvedValueOnce({
+          success: true,
+          profile: {
+            ...mockProfile,
+            preferences: { darkMode: true },
+            preferences_version: 'v6',
+            profile_revision: 6,
+          },
+        });
       // Torn replica: the conflict read serves the pre-write revision.
-      mockAuthService.getUserProfile.mockResolvedValueOnce({
-        ...mockProfile,
-        preferences: { darkMode: false },
-        preferences_version: 'v4',
-        profile_revision: 4,
-      });
+      mockAuthService.getUserProfile
+        .mockResolvedValueOnce({
+          ...mockProfile,
+          preferences: { darkMode: false },
+          preferences_version: 'v4',
+          profile_revision: 4,
+        })
+        .mockResolvedValueOnce({
+          ...mockProfile,
+          preferences: { darkMode: true },
+          preferences_version: 'v6',
+          profile_revision: 6,
+        });
       const { useAuthStore } = await import('./auth');
       const store = useAuthStore();
       store.setSession(mockSession);
       await store.loadUserProfile('user-123');
 
-      expect(await store.updatePreferences({ darkMode: true })).toBe(false);
-      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
+      expect(await store.updatePreferences({ darkMode: true })).toBe(true);
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
+      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toMatchObject({
+        expected_preferences_version: 'v5',
+      });
+      expect(store.user?.preferences).toMatchObject({ darkMode: true });
+      expect(store.user?.profile_revision).toBe(6);
     });
 
     it('keeps the write lock after an omitted acknowledgment until a complete marked network GET lands', async () => {
@@ -1232,6 +1276,307 @@ describe('useAuthStore', () => {
       });
       expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(true);
       expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps the omitted lock when a marked scalar acknowledgment lands and the refresh fails', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 30 },
+        preferences_version: 'v5',
+        profile_revision: 5,
+      });
+      await store.loadUserProfile('user-123');
+      // Both post-save refreshes fail; the lock must not depend on them.
+      mockAuthService.getUserProfile
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockRejectedValueOnce(new Error('offline'));
+
+      // Enter the omitted lock with a committed scalar save whose projection
+      // withholds preferences.
+      const { preferences: _omitted, ...omittedProjection } = mockProfile;
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...omittedProjection,
+          username: 'locked-name',
+          preferences_version: 'v6',
+          profile_revision: 6,
+        },
+        preferencesOmitted: true,
+      });
+      expect(await store.updateProfile({ username: 'locked-name' })).toBe(true);
+
+      // A later scalar save returns a complete marked profile at a higher
+      // revision — the lock is sticky across PUT acknowledgments, so the
+      // marker is stored as null and the display fallback stands.
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...mockProfile,
+          username: 'newer-name',
+          preferences: { dailyGoal: 90 },
+          preferences_version: 'v7',
+          profile_revision: 7,
+        },
+      });
+
+      expect(await store.updateProfile({ username: 'newer-name' })).toBe(true);
+      expect(store.user?.profile_revision).toBe(7);
+      expect(store.user?.preferences_read_contract).toBeNull();
+      expect(store.hasCompleteLlmSnapshot).toBe(false);
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
+      expect(store.error).toBe('Reload the page before saving preferences.');
+
+      // And the lock still refuses preference writes.
+      expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(false);
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps the omitted lock when an unmarked scalar acknowledgment lands and the refresh fails', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 30 },
+        preferences_version: 'v5',
+        profile_revision: 5,
+      });
+      await store.loadUserProfile('user-123');
+      mockAuthService.getUserProfile
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockRejectedValueOnce(new Error('offline'));
+
+      const { preferences: _omitted, ...omittedProjection } = mockProfile;
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...omittedProjection,
+          username: 'locked-name',
+          preferences_version: 'v6',
+          profile_revision: 6,
+        },
+        preferencesOmitted: true,
+      });
+      expect(await store.updateProfile({ username: 'locked-name' })).toBe(true);
+
+      // An unmarked higher-revision scalar acknowledgment carries server
+      // preferences, but the lock keeps the display fallback instead.
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...mockProfile,
+          username: 'newer-name',
+          preferences: { dailyGoal: 90 },
+          preferences_version: 'v7',
+          profile_revision: 7,
+          preferences_read_contract: null,
+        },
+      });
+
+      expect(await store.updateProfile({ username: 'newer-name' })).toBe(true);
+      expect(store.user?.profile_revision).toBe(7);
+      expect(store.user?.preferences_read_contract).toBeNull();
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
+      expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(false);
+      expect(store.error).toBe('Reload the page before saving preferences.');
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
+    });
+
+    it('cannot unlock the omitted lock with a read whose marker lost its preferences, but a higher marked read releases it', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 30 },
+        preferences_version: 'v5',
+        profile_revision: 5,
+      });
+      await store.loadUserProfile('user-123');
+
+      const { preferences: _omitted, ...omittedProjection } = mockProfile;
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...omittedProjection,
+          username: 'locked-name',
+          preferences_version: 'v6',
+          profile_revision: 6,
+        },
+        preferencesOmitted: true,
+      });
+      mockAuthService.getUserProfile.mockRejectedValueOnce(new Error('offline'));
+      expect(await store.updateProfile({ username: 'locked-name' })).toBe(true);
+
+      // The inconsistent marker-without-preferences projection normalizes to
+      // an unmarked empty read: the lock holds and the display fallback is
+      // not replaced by the empty object.
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: {},
+        preferences_version: 'v7',
+        profile_revision: 7,
+        preferences_read_contract: null,
+      });
+      await store.loadUserProfile('user-123');
+      expect(store.user?.profile_revision).toBe(7);
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
+      expect(store.user?.preferences_read_contract).toBeNull();
+      expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(false);
+      expect(store.error).toBe('Reload the page before saving preferences.');
+
+      // A marked network GET at a revision >= the pending one releases the
+      // lock (here a higher one).
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 45 },
+        preferences_version: 'v8',
+        profile_revision: 8,
+      });
+      await store.loadUserProfile('user-123');
+      expect(store.user?.preferences_read_contract).toBe('complete-llm-v1');
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 45 });
+      expect(store.error).toBeNull();
+
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...mockProfile,
+          preferences: { dailyGoal: 60 },
+          preferences_version: 'v9',
+          profile_revision: 9,
+        },
+      });
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 60 },
+        preferences_version: 'v9',
+        profile_revision: 9,
+      });
+      expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(true);
+    });
+
+    it('replays from the tracked snapshot when an equal-revision conflict refetch confirms it', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { darkMode: false },
+          preferences_version: 'v5',
+          profile_revision: 5,
+          updated_at: '2024-01-01T00:00:10Z',
+        }),
+      );
+
+      let resolvePut!: (_v: unknown) => void;
+      mockAuthService.updateUserProfile.mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolvePut = res;
+          }),
+      );
+      const pendingSave = store.updatePreferences({ darkMode: true });
+
+      // A racing GET installs revision 6 / token v6 while the save (started
+      // from token v5) is still in flight.
+      const racingRead = {
+        ...mockProfile,
+        preferences: { darkMode: false },
+        preferences_version: 'v6',
+        profile_revision: 6,
+        updated_at: '2024-01-01T00:00:12Z',
+      };
+      mockAuthService.getUserProfile
+        .mockResolvedValueOnce(racingRead)
+        // The 409's direct GET returns revision 6 again — the same snapshot
+        // the racing read already installed, so the comparator ignores it.
+        .mockResolvedValueOnce({ ...racingRead });
+      await store.loadUserProfile('user-123');
+
+      resolvePut({ success: false, status: 409 });
+      await Promise.resolve();
+      // The replay from the tracked snapshot commits.
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...mockProfile,
+          preferences: { darkMode: true },
+          preferences_version: 'v7',
+          profile_revision: 7,
+        },
+      });
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { darkMode: true },
+        preferences_version: 'v7',
+        profile_revision: 7,
+      });
+
+      expect(await pendingSave).toBe(true);
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
+      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toMatchObject({
+        expected_preferences_version: 'v6',
+      });
+      expect(store.user?.preferences).toMatchObject({ darkMode: true });
+      expect(store.user?.preferences_version).toBe('v7');
+    });
+
+    it('re-caches the tracked snapshot when an equal network GET confirms a save, but not on a lower revision', async () => {
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 30 },
+        preferences_version: 'v5',
+        profile_revision: 5,
+      });
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      await store.loadUserProfile('user-123');
+      const cacheCallsAfterLoad = mockQueryClient.setQueryData.mock.calls.length;
+
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...mockProfile,
+          preferences: { dailyGoal: 60 },
+          preferences_version: 'v6',
+          profile_revision: 6,
+        },
+      });
+      // The forced post-save refresh serves the acknowledged revision: it is
+      // ignored, but it re-caches the tracked snapshot so the invalidated
+      // entry does not force the next read back onto the network.
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 60 },
+        preferences_version: 'v6',
+        profile_revision: 6,
+      });
+      expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(true);
+      expect(mockAuthService.getUserProfile).toHaveBeenCalledTimes(2);
+      expect(mockQueryClient.setQueryData.mock.calls.length).toBe(cacheCallsAfterLoad + 1);
+      const cached = mockQueryClient.setQueryData.mock.calls.at(-1)?.[1] as {
+        profile_revision?: number;
+        preferences?: Record<string, unknown>;
+      };
+      expect(cached.profile_revision).toBe(6);
+      expect(cached.preferences).toMatchObject({ dailyGoal: 60 });
+
+      // A lower-revision network read is ignored without touching the cache.
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 30 },
+        preferences_version: 'v5',
+        profile_revision: 5,
+      });
+      await store.loadUserProfile('user-123');
+      expect(store.user?.profile_revision).toBe(6);
+      expect(mockQueryClient.setQueryData.mock.calls.length).toBe(cacheCallsAfterLoad + 1);
     });
 
     it('after a successful no-profile save with a failed refresh, the next preference write conflicts, refetches, and retries', async () => {

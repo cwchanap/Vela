@@ -438,6 +438,31 @@ describe('AuthService', () => {
       expect(result?.profile_revision).toBe(3);
     });
 
+    it('strips the read-contract marker when a response carries no preferences', async () => {
+      vi.mocked(fetchAuthSession).mockResolvedValue({
+        tokens: {
+          idToken: { toString: () => 'id-token' } as any,
+          accessToken: { toString: () => 'token' } as any,
+        },
+      } as any);
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: vi.fn().mockResolvedValue({
+          profile: {
+            user_id: 'user-123',
+            preferences_read_contract: 'complete-llm-v1',
+            profile_revision: 3,
+          },
+        }),
+      });
+
+      const result = await authService.getUserProfile('user-123');
+      // A projection with no preference values cannot prove a complete read.
+      expect(result?.preferences_read_contract).toBeNull();
+      expect(result?.preferences).toEqual({});
+      expect(result?.profile_revision).toBe(3);
+    });
+
     it('propagates a failed profile fetch so the session can offer a retry', async () => {
       vi.mocked(fetchAuthSession).mockResolvedValue({
         tokens: {
