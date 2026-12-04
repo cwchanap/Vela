@@ -14,7 +14,12 @@ import {
 } from '../profile-preferences';
 import { PREFERENCES_READ_CONTRACT } from '@vela/common/contracts/llm';
 import type { Env } from '../types';
-import { isValidProfileRevision, profiles as profilesDB, type Profile } from '../dynamodb';
+import {
+  isValidProfileRevision,
+  PROFILE_PROJECTION_UNREADABLE,
+  profiles as profilesDB,
+  type Profile,
+} from '../dynamodb';
 import { requireAuth, type AuthContext } from '../middleware/auth';
 import { UserIdQuerySchema } from '../validation';
 import { sanitizeError } from '../utils/sanitize-error';
@@ -190,47 +195,51 @@ const createProfilesRoute = (env: Env) => {
           ? await profilesDB.update(user_id, timestampedUpdates, expected_preferences_version)
           : await profilesDB.update(user_id, timestampedUpdates);
 
-        if (updatedProfile) {
-          // The write already committed. If the returned revision metadata is
-          // invalid (corrupt numeric or malformed response), report success
-          // without a profile rather than a failed save or the raw projection.
-          if (!isValidProfileRevision(updatedProfile.profile_revision)) {
-            console.error('Committed profile revision is invalid');
-            return c.json({ success: true });
-          }
-          // Response metadata read from storage is never trusted. Strip it
-          // before handling the committed record and add it back only after
-          // sanitization succeeds.
-          delete updatedProfile.preferences_read_contract;
-          // The update already committed, so a malformed stored preference must
-          // not turn this success response into an error. Sanitize when possible
-          // (including profiles with no stored preferences yet) and fall back to
-          // a projection without preferences otherwise. Only a complete,
-          // sanitized response advertises the read contract.
-          const responseProfile = { ...updatedProfile };
-          try {
-            const sanitized = sanitizePreferencesForRead(updatedProfile.preferences);
-            if (sanitized) {
-              responseProfile.preferences = sanitized.preferences;
-              if (sanitized.isCompleteLlmSnapshot) {
-                responseProfile.preferences_read_contract = PREFERENCES_READ_CONTRACT;
-              }
-            } else {
-              console.error('Committed preferences failed sanitization');
-              delete responseProfile.preferences;
-              delete responseProfile.preferences_read_contract;
+        // Everything past the db call is post-commit. A decode-failure
+        // sentinel, a missing ALL_NEW projection, or invalid revision metadata
+        // all mean the write is durable but the projection is unusable:
+        // report success without a profile rather than a failed save or raw
+        // data. (A legitimately empty object falls through to the revision
+        // check, which rejects it.)
+        if (
+          updatedProfile === PROFILE_PROJECTION_UNREADABLE ||
+          updatedProfile == null ||
+          !isValidProfileRevision(updatedProfile.profile_revision)
+        ) {
+          console.error('Committed profile revision is invalid');
+          return c.json({ success: true });
+        }
+        // Response metadata read from storage is never trusted. Strip it
+        // before handling the committed record and add it back only after
+        // sanitization succeeds.
+        delete updatedProfile.preferences_read_contract;
+        // The update already committed, so a malformed stored preference must
+        // not turn this success response into an error. Sanitize when possible
+        // (including profiles with no stored preferences yet) and fall back to
+        // a projection without preferences otherwise. Only a complete,
+        // sanitized response advertises the read contract.
+        const responseProfile = { ...updatedProfile };
+        try {
+          const sanitized = sanitizePreferencesForRead(updatedProfile.preferences);
+          if (sanitized) {
+            responseProfile.preferences = sanitized.preferences;
+            if (sanitized.isCompleteLlmSnapshot) {
+              responseProfile.preferences_read_contract = PREFERENCES_READ_CONTRACT;
             }
-          } catch (sanitizeFailure) {
-            console.error(
-              'Preferences sanitization threw for committed profile',
-              sanitizeError(sanitizeFailure, 'profile_sanitize'),
-            );
+          } else {
+            console.error('Committed preferences failed sanitization');
             delete responseProfile.preferences;
             delete responseProfile.preferences_read_contract;
           }
-          updatedProfile = responseProfile;
+        } catch (sanitizeFailure) {
+          console.error(
+            'Preferences sanitization threw for committed profile',
+            sanitizeError(sanitizeFailure, 'profile_sanitize'),
+          );
+          delete responseProfile.preferences;
+          delete responseProfile.preferences_read_contract;
         }
-        return c.json({ success: true, profile: updatedProfile });
+        return c.json({ success: true, profile: responseProfile });
       } catch (e) {
         if (e instanceof Error && e.name === 'ConditionalCheckFailedException') {
           return c.json({ error: 'Preferences changed elsewhere' }, 409);
@@ -249,7 +258,14 @@ const createProfilesRoute = (env: Env) => {
         user_id: z.string().min(1, 'user_id is required'),
         email: z.string().email().optional(),
         username: z.string().optional(),
+        // Server-owned counter: never accepted from a client.
+        profile_revision: z.never({ error: 'profile_revision is read-only' }).optional(),
       }),
+      (result, c) => {
+        if (!result.success) {
+          return c.json({ error: 'Invalid profile creation' }, 400);
+        }
+      },
     ),
     async (c) => {
       try {

@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { LLM_PROVIDER_REGISTRY, PREFERENCES_READ_CONTRACT } from '@vela/common/contracts/llm';
 import type { Env } from '../../src/types';
 import { profiles } from '../../src/routes/profiles';
+import { PROFILE_PROJECTION_UNREADABLE } from '../../src/dynamodb';
 import { PreferencesReadSchema } from '../../src/profile-preferences';
 
 const mockProfilesDb = {
@@ -708,6 +709,56 @@ describe('Profiles Route', () => {
     expect(body).not.toHaveProperty('profile');
     expect(JSON.stringify(body)).not.toContain('corrupt-revision-sentinel');
     expect(logged).not.toContain('corrupt-revision-sentinel');
+  });
+
+  test('POST /create rejects a client-supplied profile_revision with a sanitized 400 and writes nothing', async () => {
+    const res = await createTestApp().request('/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'test-user', profile_revision: 7 }),
+    });
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    // Sanitized: a fixed error shape, no echoes of the rejected value.
+    expect(body).toEqual({ error: 'Invalid profile creation' });
+    expect(JSON.stringify(body)).not.toContain('profile_revision is read-only');
+    expect(mockProfilesDb.get).not.toHaveBeenCalled();
+    expect(mockProfilesDb.create).not.toHaveBeenCalled();
+    expect(mockProfilesDb.claimUsername).not.toHaveBeenCalled();
+    expect(mockProfilesDb.update).not.toHaveBeenCalled();
+  });
+
+  test('PUT /update reports committed success when the ALL_NEW projection is missing', async () => {
+    const { result: res, logged } = await withConsoleCapture(async () => {
+      mockProfilesDb.update.mockResolvedValueOnce(undefined);
+      return putUpdate({ user_id: 'test-user', username: 'new-name' });
+    });
+    expect(res.status).toBe(200);
+    // Exact body: a committed write is never reported as failed.
+    expect(await res.json()).toEqual({ success: true });
+    // Exactly one fixed diagnostic, no raw payload.
+    expect(logged.split('Committed profile revision is invalid')).toHaveLength(2);
+  });
+
+  test('PUT /update treats a projection without a revision attribute as unusable metadata', async () => {
+    const { result: res } = await withConsoleCapture(async () => {
+      mockProfilesDb.update.mockResolvedValueOnce({ user_id: 'test-user', username: 'new-name' });
+      return putUpdate({ user_id: 'test-user', username: 'new-name' });
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ success: true });
+  });
+
+  test('PUT /update reports committed success on the unreadable-projection sentinel', async () => {
+    // Guard against a vacuous pass: the sentinel must be the real module symbol.
+    expect(typeof PROFILE_PROJECTION_UNREADABLE).toBe('symbol');
+    const { result: res, logged } = await withConsoleCapture(async () => {
+      mockProfilesDb.update.mockResolvedValueOnce(PROFILE_PROJECTION_UNREADABLE);
+      return putUpdate({ user_id: 'test-user', username: 'new-name' });
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ success: true });
+    expect(logged).toContain('Committed profile revision is invalid');
   });
 
   test('PUT /update keeps a valid revision on the omitted-preferences projection', async () => {
