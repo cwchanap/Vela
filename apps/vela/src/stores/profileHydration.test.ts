@@ -91,6 +91,8 @@ const routeProfile = () => ({
   total_experience: 0,
   learning_streak: 0,
   preferences: { ...serverPreferences },
+  preferences_version: null,
+  profile_revision: 1,
   preferences_read_contract: 'complete-llm-v1',
   created_at: '2026-01-01T00:00:00.000Z',
   updated_at: '2026-01-01T00:00:00.000Z',
