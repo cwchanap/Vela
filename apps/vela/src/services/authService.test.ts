@@ -356,6 +356,7 @@ describe('AuthService', () => {
         learning_streak: 3,
         preferences: { dailyGoal: 30 },
         preferences_version: null,
+        profile_revision: 7,
         created_at: '2024-01-01T00:00:00Z',
         updated_at: '2024-01-02T00:00:00Z',
       };
@@ -385,11 +386,32 @@ describe('AuthService', () => {
         last_activity: null,
         preferences: { dailyGoal: 30 },
         preferences_version: null,
+        profile_revision: 7,
         preferences_read_contract: null,
         created_at: '2024-01-01T00:00:00Z',
         updated_at: '2024-01-02T00:00:00Z',
       });
       expect(result).not.toHaveProperty('user_id');
+    });
+
+    it('rejects a profile response without a valid profile_revision', async () => {
+      vi.mocked(fetchAuthSession).mockResolvedValue({
+        tokens: {
+          idToken: { toString: () => 'id-token' } as any,
+          accessToken: { toString: () => 'token' } as any,
+        },
+      } as any);
+      for (const invalid of [undefined, -1, 1.5, Number.NaN, '3', null]) {
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: vi.fn().mockResolvedValue({
+            profile: { user_id: 'user-123', preferences: {}, profile_revision: invalid },
+          }),
+        });
+        await expect(authService.getUserProfile('user-123')).rejects.toThrow(
+          'Invalid profile revision',
+        );
+      }
     });
 
     it('carries the read-contract marker from a sanitized profile response', async () => {
@@ -406,12 +428,14 @@ describe('AuthService', () => {
             user_id: 'user-123',
             preferences: { llm: { keys: {}, thinking: {} } },
             preferences_read_contract: 'complete-llm-v1',
+            profile_revision: 3,
           },
         }),
       });
 
       const result = await authService.getUserProfile('user-123');
       expect(result?.preferences_read_contract).toBe('complete-llm-v1');
+      expect(result?.profile_revision).toBe(3);
     });
 
     it('propagates a failed profile fetch so the session can offer a retry', async () => {
@@ -483,6 +507,7 @@ describe('AuthService', () => {
             total_experience: 150,
             learning_streak: 3,
             preferences: { dailyGoal: 30 },
+            profile_revision: 8,
             created_at: '2024-01-01T00:00:00Z',
             updated_at: '2024-01-03T00:00:00Z',
           },
@@ -497,8 +522,39 @@ describe('AuthService', () => {
       expect(result.profile?.id).toBe('user-123');
       expect(result.profile?.username).toBe('newusername');
       expect(result.profile?.preferences).toEqual({ dailyGoal: 30 });
+      expect(result.profile?.profile_revision).toBe(8);
       expect(result.profile?.updated_at).toBe('2024-01-03T00:00:00Z');
       expect(result.profile).not.toHaveProperty('user_id');
+    });
+
+    it('returns a successful no-profile response when the committed projection fails normalization', async () => {
+      vi.mocked(fetchAuthSession).mockResolvedValue({
+        tokens: {
+          idToken: { toString: () => 'id-token', payload: { sub: 'user-123' } } as any,
+          accessToken: { toString: () => 'token' } as any,
+        },
+      } as any);
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: vi.fn().mockResolvedValue({
+          success: true,
+          profile: {
+            user_id: 'user-123',
+            preferences: {},
+            profile_revision: -1,
+            updated_at: '2024-01-03T00:00:00Z',
+          },
+        }),
+      });
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const result = await authService.updateUserProfile('user-123', { username: 'newusername' });
+
+      expect(result).toEqual({ success: true, profile: null });
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Discarding invalid profile returned by a successful save',
+      );
+      warnSpy.mockRestore();
     });
 
     it('marks a successful PUT response that omits preferences as incomplete', async () => {
@@ -516,6 +572,7 @@ describe('AuthService', () => {
             user_id: 'user-123',
             username: 'newusername',
             preferences_version: 'committed-version',
+            profile_revision: 2,
             updated_at: '2024-01-03T00:00:00Z',
           },
         }),
@@ -539,7 +596,12 @@ describe('AuthService', () => {
         ok: true,
         json: vi.fn().mockResolvedValue({
           success: true,
-          profile: { user_id: 'user-123', preferences: {}, updated_at: '2024-01-03T00:00:00Z' },
+          profile: {
+            user_id: 'user-123',
+            preferences: {},
+            profile_revision: 2,
+            updated_at: '2024-01-03T00:00:00Z',
+          },
         }),
       });
 
