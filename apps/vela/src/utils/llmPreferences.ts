@@ -28,12 +28,19 @@ export const createEmptyLlmPreferences = (): LlmPreferences => ({
 export const isLlmPreferences = (value: unknown): value is LlmPreferences => {
   if (!value || typeof value !== 'object') return false;
   const candidate = value as Partial<LlmPreferences>;
+  // Own-property checks (R19): an inherited-only shape is not a valid
+  // subtree — cloning keeps own keys only and would yield an empty record.
+  if (!Object.hasOwn(candidate, 'thinking') || !Object.hasOwn(candidate, 'defaultModel')) {
+    return false;
+  }
   const dm = candidate.defaultModel;
   return (
     !!candidate.thinking &&
     typeof candidate.thinking === 'object' &&
     !!dm &&
     typeof dm === 'object' &&
+    Object.hasOwn(dm, 'provider') &&
+    Object.hasOwn(dm, 'model') &&
     isKnownProvider(dm.provider) &&
     typeof dm.model === 'string'
   );
