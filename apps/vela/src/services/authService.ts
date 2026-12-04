@@ -144,6 +144,10 @@ const normalizeProfileRecord = (record: ProfileApiRecord): Profile => {
   if (!isNonNegativeSafeInteger(record.profile_revision)) {
     throw new Error('Invalid profile revision');
   }
+  // A projection that carries no preference values cannot prove a complete
+  // read, so its read-contract marker (if any) is stripped before the store
+  // ever sees it.
+  const carriesPreferences = Object.hasOwn(record, 'preferences');
   return {
     id: record.user_id,
     username: record.username ?? null,
@@ -157,7 +161,9 @@ const normalizeProfileRecord = (record: ProfileApiRecord): Profile => {
     preferences: (record.preferences ?? {}) as unknown as Profile['preferences'],
     preferences_version: record.preferences_version ?? null,
     profile_revision: record.profile_revision,
-    preferences_read_contract: record.preferences_read_contract ?? null,
+    preferences_read_contract: carriesPreferences
+      ? (record.preferences_read_contract ?? null)
+      : null,
     created_at: record.created_at ?? '',
     updated_at: record.updated_at ?? '',
   };

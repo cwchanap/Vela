@@ -242,6 +242,12 @@ export const useAuthStore = defineStore('auth', () => {
    * Run a save acknowledgment (or any server snapshot) through the revision
    * rule. An ignored late equal/lower acknowledgment leaves the tracked
    * snapshot and the displayed user untouched.
+   *
+   * The omitted-preferences lock is sticky across acknowledgments: a PUT ack
+   * never releases it — while it is pending the stored profile keeps the
+   * display fallback preferences with a null read-contract marker, so only a
+   * qualifying network GET (see acceptNetworkRead) can restore a complete
+   * snapshot and clear the lock.
    */
   const registerAcknowledgedProfile = (
     acknowledged: Profile,
@@ -256,8 +262,58 @@ export const useAuthStore = defineStore('auth', () => {
     if (compareProfileRevisions(acknowledged, applies ? tracked.profile : null) === 'ignore') {
       return;
     }
-    lastAcknowledgedProfile = { profile: acknowledged, generation, preferencesOmitted };
-    setUser(userFromProfile(acknowledged));
+    const locked = applies && tracked !== null && tracked.preferencesOmitted === true;
+    const stored = locked
+      ? {
+          ...acknowledged,
+          preferences: tracked.profile.preferences,
+          preferences_read_contract: null,
+        }
+      : acknowledged;
+    lastAcknowledgedProfile = {
+      profile: stored,
+      generation,
+      preferencesOmitted: locked || preferencesOmitted,
+    };
+    setUser(userFromProfile(stored));
+  };
+
+  /**
+   * Install a snapshot that was read over the network (initial load,
+   * post-save refresh or conflict refetch). Returns the stored snapshot, or
+   * null when the revision rule ignored the read. While the
+   * omitted-preferences lock is pending, an accepted but unmarked read keeps
+   * the display fallback preferences with a null marker and holds the lock;
+   * only a marked read accepted at revision >= the pending one releases it.
+   */
+  const acceptNetworkRead = (
+    profile: Profile,
+    generation: number,
+    userId: string,
+  ): Profile | null => {
+    const tracked = lastAcknowledgedProfile;
+    const trackedApplies =
+      tracked !== null && tracked.generation === generation && tracked.profile.id === userId;
+    if (compareProfileRevisions(profile, trackedApplies ? tracked.profile : null) === 'ignore') {
+      return null;
+    }
+    const locked = trackedApplies && tracked !== null && tracked.preferencesOmitted === true;
+    const marked = profile.preferences_read_contract === PREFERENCES_READ_CONTRACT;
+    const stillLocked = locked && !marked;
+    const stored = stillLocked
+      ? {
+          ...profile,
+          preferences: tracked.profile.preferences,
+          preferences_read_contract: null,
+        }
+      : profile;
+    lastAcknowledgedProfile = { profile: stored, generation, preferencesOmitted: stillLocked };
+    queryClient.setQueryData(authKeys.profile(userId), stored);
+    setUser(userFromProfile(stored));
+    if (stillLocked) {
+      setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
+    }
+    return stored;
   };
 
   /**
@@ -338,34 +394,31 @@ export const useAuthStore = defineStore('auth', () => {
       const profile = cachedProfile || (await authService.getUserProfile(userId));
       if (!profile) throw new Error('Profile unavailable');
 
-      if (profile && session.value?.user?.id === userId && sessionGeneration.value === generation) {
+      if (session.value?.user?.id === userId && sessionGeneration.value === generation) {
         const tracked = lastAcknowledgedProfile;
         const trackedApplies =
           tracked !== null && tracked.generation === generation && tracked.profile.id === userId;
-        if (
-          compareProfileRevisions(profile, trackedApplies ? tracked.profile : null) === 'accept'
-        ) {
-          // An accepted but unmarked read keeps the omitted-preferences
-          // recovery pending: only a complete marked snapshot unlocks
-          // preference writes, never an unmarked read or cache echo.
-          const stillRecovering =
-            trackedApplies &&
-            tracked.preferencesOmitted === true &&
-            profile.preferences_read_contract !== PREFERENCES_READ_CONTRACT;
-          lastAcknowledgedProfile = {
-            profile,
-            generation,
-            preferencesOmitted: stillRecovering,
-          };
-          queryClient.setQueryData(queryKey, profile);
-          setUser(userFromProfile(profile));
-          if (stillRecovering) {
+        if (cachedProfile) {
+          // A fresh cache echo never replaces state; while the omitted lock is
+          // pending the cache is bypassed entirely (see isFresh above).
+          if (recoveryPending) {
             setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
           }
+        } else if (acceptNetworkRead(profile, generation, userId) !== null) {
+          // Accepted network read (the lock rules live in acceptNetworkRead).
         } else if (recoveryPending) {
           // A late equal/lower read cannot satisfy recovery; the displayed
           // snapshot stands and the next retry must hit the network again.
           setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
+        } else if (
+          trackedApplies &&
+          profile.profile_revision === tracked.profile.profile_revision
+        ) {
+          // An equal-revision network confirmation re-caches the tracked
+          // snapshot (server-sourced and authoritative) so a post-save
+          // invalidation does not force every later read back onto the
+          // network. Local display state stands.
+          queryClient.setQueryData(queryKey, tracked.profile);
         }
       }
     } catch (err) {
@@ -555,24 +608,38 @@ export const useAuthStore = defineStore('auth', () => {
           if (!fresh || sessionGeneration.value !== generation || user.value?.id !== userId) {
             return false;
           }
-          const tracked = lastAcknowledgedProfile;
-          const trackedApplies =
-            tracked !== null && tracked.generation === generation && tracked.profile.id === userId;
-          if (
-            compareProfileRevisions(fresh, trackedApplies ? tracked.profile : null) === 'ignore'
-          ) {
-            // The conflict read is provably stale; it cannot provide a safe
-            // replay baseline.
-            return false;
+          const installed = acceptNetworkRead(fresh, generation, userId);
+          if (installed !== null) {
+            current = userFromProfile(installed);
+          } else {
+            // The refetch confirms no snapshot newer than the tracked one, so
+            // "ignore" means no snapshot replacement, not staleness. Replay
+            // from a complete unlocked tracked snapshot — it is at least as
+            // current as the server's consistent read — otherwise surface the
+            // conflict instead of silently dropping the save.
+            const tracked = lastAcknowledgedProfile;
+            const trackedLocked =
+              tracked !== null &&
+              tracked.generation === generation &&
+              tracked.profile.id === userId &&
+              tracked.preferencesOmitted === true;
+            const trackedComplete =
+              tracked !== null &&
+              tracked.generation === generation &&
+              tracked.profile.id === userId &&
+              !trackedLocked &&
+              tracked.profile.preferences_read_contract === PREFERENCES_READ_CONTRACT;
+            if (trackedComplete) {
+              current = userFromProfile(tracked.profile);
+            } else {
+              setError(
+                trackedLocked
+                  ? PREFERENCES_RELOAD_REQUIRED_MESSAGE
+                  : 'Settings changed elsewhere. Please try saving again.',
+              );
+              return false;
+            }
           }
-          lastAcknowledgedProfile = {
-            profile: fresh,
-            generation,
-            preferencesOmitted: false,
-          };
-          queryClient.setQueryData(authKeys.profile(userId), fresh);
-          current = userFromProfile(fresh);
-          setUser(current);
         }
 
         if (!response?.success) {
