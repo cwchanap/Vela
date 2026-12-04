@@ -41,9 +41,9 @@ export type RetryPlan =
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** R19: existence is own-property only — inherited keys are invisible. */
-const readOwn = (record: Record<string, unknown>, key: string): unknown =>
-  Object.hasOwn(record, key) ? record[key] : undefined;
+/** R19: existence is own-property only — inherited keys and indices are invisible. */
+const readOwn = (container: object, key: PropertyKey): unknown =>
+  Object.hasOwn(container, key) ? (container as Record<PropertyKey, unknown>)[key] : undefined;
 
 /**
  * R19: writes create own data properties even for `__proto__`/`constructor`
@@ -69,12 +69,13 @@ const isSameJsonValue = (a: unknown, b: unknown): boolean => {
     return false;
   }
   if (Array.isArray(a) || Array.isArray(b)) {
-    return (
-      Array.isArray(a) &&
-      Array.isArray(b) &&
-      a.length === b.length &&
-      a.every((item, index) => isSameJsonValue(item, b[index]))
-    );
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    // R19: own indices only — an inherited index is absent and a hole stays
+    // a hole; `.every`/`b[index]` would visit the prototype chain.
+    for (let i = 0; i < a.length; i += 1) {
+      if (!isSameJsonValue(readOwn(a, i), readOwn(b, i))) return false;
+    }
+    return true;
   }
   const aRecord = a as Record<string, unknown>;
   const bRecord = b as Record<string, unknown>;
@@ -86,7 +87,15 @@ const isSameJsonValue = (a: unknown, b: unknown): boolean => {
 
 /** Deep clone for JSON values; `undefined` passes through unchanged. */
 const cloneJsonValue = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(cloneJsonValue);
+  if (Array.isArray(value)) {
+    const out = new Array<unknown>(value.length);
+    // R19: own indices only — `.map` would clone an inherited index as own
+    // data; a hole stays a hole.
+    for (let i = 0; i < value.length; i += 1) {
+      if (Object.hasOwn(value, i)) out[i] = cloneJsonValue(value[i]);
+    }
+    return out;
+  }
   if (isPlainRecord(value)) {
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(value)) defineOwn(out, key, cloneJsonValue(readOwn(value, key)));
@@ -312,8 +321,11 @@ export const planRetry = (input: {
   const changedScalars: Record<string, unknown> = {};
   for (const key of RETRY_SCALAR_KEYS) {
     if (!Object.hasOwn(submittedScalars, key)) continue;
-    if (!isSameJsonValue(submittedScalars[key], originalScalars[key])) {
-      changedScalars[key] = submittedScalars[key];
+    // R19: originals are read own-property only (an inherited value is
+    // absent → changed) and the payload is written as own data so an
+    // inherited setter cannot intercept.
+    if (!isSameJsonValue(readOwn(submittedScalars, key), readOwn(originalScalars, key))) {
+      defineOwn(changedScalars, key, readOwn(submittedScalars, key));
     }
   }
   if (outstanding.length === 0) {
@@ -328,7 +340,8 @@ export const planRetry = (input: {
     // LLM intent always replaces it wholesale.
     const seed = cloneLlm(freshEffectiveLlm);
     applyLlmLeaves(seed, outstanding);
-    preferences.llm = seed;
+    // R19: own-data write so an inherited setter cannot intercept.
+    defineOwn(preferences, 'llm', seed);
   } else {
     // Unrelated writes omit llm so the API keeps the raw stored subtree.
     deleteOwn(preferences, 'llm');
