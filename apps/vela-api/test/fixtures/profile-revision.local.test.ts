@@ -4,6 +4,7 @@ import {
   DeleteTableCommand,
   DynamoDBClient,
   GetItemCommand,
+  PutItemCommand,
 } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, NumberValue } from '@aws-sdk/lib-dynamodb';
 import { randomUUID } from 'node:crypto';
@@ -13,22 +14,31 @@ import { randomUUID } from 'node:crypto';
 //   RUN_PROFILE_REVISION_LOCAL=1 DDB_ENDPOINT=http://127.0.0.1:8000 \
 //   DDB_REGION=us-east-1 bun test --isolate test/fixtures/profile-revision.local.test.ts
 //
-// With RUN_PROFILE_REVISION_LOCAL unset this file registers nothing and has
-// zero side effects: no validation, no client construction, no module mocks.
+// The endpoint must be an explicit loopback HTTP URL whose hostname is exactly
+// 127.0.0.1 or localhost — the same hosts src/dynamodb.ts treats as local, so
+// its own client also applies the dummy credentials. Anything else (including
+// http://[::1]:8001) is rejected before any AWS call is possible. With
+// RUN_PROFILE_REVISION_LOCAL unset this file registers nothing and has zero
+// side effects: no validation, no client construction, no module mocks.
 if (process.env.RUN_PROFILE_REVISION_LOCAL === '1') {
   runLocalFixture();
 }
 
 function runLocalFixture() {
-  // Explicit loopback endpoint only: refuse to touch anything else.
+  // Explicit loopback endpoint only: refuse to touch anything else. The
+  // allowlist is exactly what src/dynamodb.ts treats as local (hostname
+  // 127.0.0.1 or localhost), so a rejected URL can never reach AWS and an
+  // accepted URL also gets the SUT's own dummy credentials.
   const DDB_ENDPOINT = process.env.DDB_ENDPOINT;
   if (!DDB_ENDPOINT) {
     throw new Error('DDB_ENDPOINT is required when RUN_PROFILE_REVISION_LOCAL=1');
   }
   const url = new URL(DDB_ENDPOINT);
-  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname.toLowerCase());
+  const loopback = ['127.0.0.1', 'localhost'].includes(url.hostname.toLowerCase());
   if (url.protocol !== 'http:' || !loopback) {
-    throw new Error('fixture endpoint must be an explicit loopback HTTP URL');
+    throw new Error(
+      `fixture endpoint must be an explicit loopback HTTP URL with hostname 127.0.0.1 or localhost; got: ${DDB_ENDPOINT}`,
+    );
   }
   const DDB_REGION = process.env.DDB_REGION ?? 'us-east-1';
 
@@ -36,12 +46,30 @@ function runLocalFixture() {
   const TABLE_NAME = `vela-profiles-revision-local-${randomUUID()}`;
   const USER_ID = 'revision-e2e-user';
   const CORRUPT_USER_ID = 'revision-e2e-corrupt';
+  const NONNUMERIC_USER_ID = 'revision-e2e-nonnumeric';
 
-  // Dummy credentials forced everywhere: on the fixture's own clients via
-  // constructor args, and on the SUT module's client via process.env, which
-  // the module reads at import time (hence the dynamic import below).
-  process.env.AWS_ACCESS_KEY_ID = 'local';
-  process.env.AWS_SECRET_ACCESS_KEY = 'local';
+  // Make the dummy credentials win for ANY accepted endpoint. The installed
+  // SDK's default credential provider checks AWS_PROFILE first and skips the
+  // env provider entirely when it is set (node_modules/@aws-sdk/
+  // credential-provider-node/dist-cjs/index.js:99-119: "AWS_PROFILE is set,
+  // skipping fromEnv provider." with tryNextLink), so ambient profile vars
+  // must be deleted, not merely outranked. EC2 metadata lookups are disabled
+  // and a session token is kept unset so the chain lands on the static dummy
+  // keys. The fixture's own clients get explicit constructor credentials
+  // regardless, and the SUT module's client (which reads env at import time,
+  // hence the dynamic import below) sees the same dummy keys.
+  const originalEnv: Array<[string, string | undefined]> = [];
+  const mutateEnv = (key: string, value: string | undefined) => {
+    originalEnv.push([key, process.env[key]]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  };
+  mutateEnv('AWS_PROFILE', undefined);
+  mutateEnv('AWS_DEFAULT_PROFILE', undefined);
+  mutateEnv('AWS_SESSION_TOKEN', undefined);
+  mutateEnv('AWS_EC2_METADATA_DISABLED', 'true');
+  mutateEnv('AWS_ACCESS_KEY_ID', 'local');
+  mutateEnv('AWS_SECRET_ACCESS_KEY', 'local');
 
   const rawClient = new DynamoDBClient({
     region: DDB_REGION,
@@ -121,6 +149,13 @@ function runLocalFixture() {
       );
       created = true;
 
+      // Documented guard (R8): after the env hardening above, no profile
+      // credential source may remain before the SUT's module-scope client
+      // config captures the environment. A set AWS_PROFILE would make the
+      // SDK's default provider skip the dummy env keys entirely.
+      expect(process.env.AWS_PROFILE).toBeUndefined();
+      expect(process.env.AWS_DEFAULT_PROFILE).toBeUndefined();
+
       ({ profiles: profilesDb } = await import('../../src/dynamodb'));
       ({ profiles: profilesRoute } = await import('../../src/routes/profiles'));
 
@@ -149,6 +184,11 @@ function runLocalFixture() {
         if (created) await docClient.send(new DeleteTableCommand({ TableName: TABLE_NAME }));
       } finally {
         rawClient.destroy();
+        // Undo the fixture's env mutations: leave the process as found.
+        for (const [key, value] of originalEnv) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
       }
     });
 
@@ -239,8 +279,8 @@ function runLocalFixture() {
     });
 
     test('claimUsername increments the revision through the real conditional write', async () => {
-      // Cast narrows away the unreadable-projection sentinel: this scenario
-      // must return a decodable projection or the assertions below fail.
+      // Cast narrows away the committed-without-projection sentinel: this
+      // scenario must return a usable projection or the assertions below fail.
       const result = (await profilesDb.claimUsername(USER_ID, 'revision-e2e')) as Record<
         string,
         any
@@ -251,8 +291,8 @@ function runLocalFixture() {
     });
 
     test('profiles.update defensively ignores a caller-supplied profile_revision', async () => {
-      // Cast narrows away the unreadable-projection sentinel: this scenario
-      // must return a decodable projection or the assertions below fail.
+      // Cast narrows away the committed-without-projection sentinel: this
+      // scenario must return a usable projection or the assertions below fail.
       const result = (await profilesDb.update(USER_ID, {
         // Runtime misuse: the reserved field must never become a SET path.
         profile_revision: 999,
@@ -263,11 +303,13 @@ function runLocalFixture() {
       expect((await storedRow())?.native_language).toBe('en');
     });
 
-    test('a committed write survives an undecodable ALL_NEW projection', async () => {
+    test('a committed write survives an undecodable stored revision', async () => {
       // Stored profile_revision is a large fractional N that the installed
       // lib-dynamodb (no wrapNumbers on the profiles client) cannot convert:
       // convertNumber throws "can't be converted to BigInt" while unmarshalling
-      // ALL_NEW — after DynamoDB already accepted the UpdateItem.
+      // the committed row. The write itself acknowledges with ReturnValues
+      // NONE, so only the post-commit consistent read hits the undecodable
+      // value — after DynamoDB already accepted the UpdateItem.
       await docClient.send(
         new PutCommand({
           TableName: TABLE_NAME,
@@ -299,16 +341,70 @@ function runLocalFixture() {
         console.error = originalConsoleError;
       }
       // The write committed, so the route must report success — exactly
-      // `{ success: true }`, no profile, no raw projection — with the fixed
-      // diagnostic instead of a failed save.
+      // `{ success: true }`, no profile, no raw projection — with exactly the
+      // two fixed diagnostics (read-side, then the route's), never a failed
+      // save and never the raw stored value.
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ success: true });
-      expect(errorLogs).toEqual(['Committed profile revision is invalid']);
+      expect(errorLogs).toEqual([
+        'Profile projection unreadable after committed update',
+        'Committed profile revision is invalid',
+      ]);
       // Verified through the raw client: the scalar write and the revision
       // increment both persisted despite the undecodable projection.
       const stored = await rawStoredItem(CORRUPT_USER_ID);
       expect(stored.native_language?.S).toBe('ja');
       expect(stored.profile_revision?.N).toBe('9007199254740993.5');
+    });
+
+    test('a nonnumeric stored revision makes ADD fail pre-commit as a 500', async () => {
+      // Empirically established against DynamoDB Local: ADD #profileRevision
+      // :one on a non-numeric attribute is rejected with ValidationException
+      // ("An operand in the update expression has an incorrect data type")
+      // BEFORE the write applies — the row is untouched afterwards. Per spec
+      // §1 this is a pre-commit write failure, so the route keeps its
+      // existing 500 path.
+      await rawClient.send(
+        new PutItemCommand({
+          TableName: TABLE_NAME,
+          Item: {
+            user_id: { S: NONNUMERIC_USER_ID },
+            email: { S: 'revision-e2e@example.com' },
+            username: { NULL: true },
+            native_language: { S: 'en' },
+            current_level: { N: '1' },
+            total_experience: { N: '0' },
+            learning_streak: { N: '0' },
+            profile_revision: { M: {} },
+            created_at: { S: '2026-01-01T00:00:00.000Z' },
+            updated_at: { S: '2026-01-01T00:00:00.000Z' },
+          },
+        }),
+      );
+      const errorLogs: string[] = [];
+      const originalConsoleError = console.error;
+      console.error = (...args: unknown[]) => {
+        errorLogs.push(args.map(String).join(' '));
+      };
+      let res: Response;
+      let body: Record<string, unknown>;
+      currentUser = NONNUMERIC_USER_ID;
+      try {
+        res = await putJson({ user_id: NONNUMERIC_USER_ID, native_language: 'ja' });
+        body = (await res.json()) as Record<string, unknown>;
+      } finally {
+        currentUser = USER_ID;
+        console.error = originalConsoleError;
+      }
+      expect(res.status).toBe(500);
+      expect(body).toEqual({ error: 'Failed to update profile' });
+      // Sanitized: no raw error details in body or logs.
+      expect(JSON.stringify(body)).not.toContain('ValidationException');
+      expect(errorLogs.join('\n')).not.toContain('ValidationException');
+      // The rejected write never committed: the row is exactly as seeded.
+      const stored = await rawStoredItem(NONNUMERIC_USER_ID);
+      expect(stored.native_language?.S).toBe('en');
+      expect(stored.profile_revision).toEqual({ M: {} });
     });
   });
 }
