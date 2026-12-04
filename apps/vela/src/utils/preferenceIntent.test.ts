@@ -246,7 +246,7 @@ describe('planRetry', () => {
   });
 });
 
-describe('own-property semantics and null-normalized thinking (fix round 2)', () => {
+describe('own-property semantics, arrays, and scalars (fix rounds 2-3)', () => {
   it('treats a fresh null thinking value as satisfying a frozen deletion', () => {
     const leaves = freezePreferenceIntent(
       { llm: { thinking: { 'm-1': null }, defaultModel: { ...GOOGLE_PAIR } } },
@@ -307,24 +307,127 @@ describe('own-property semantics and null-normalized thinking (fix round 2)', ()
   });
 
   it('keeps an own __proto__ JSON key as data through freeze and apply', () => {
-    const patch = JSON.parse('{"__proto__":{"polluted":1},"a":1}') as Record<string, unknown>;
+    const patch = JSON.parse(
+      '{"__proto__":{"polluted":1},"meta":{"__proto__":{"deep":true}},"a":1}',
+    ) as Record<string, unknown>;
     expect(Object.hasOwn(patch, '__proto__')).toBe(true);
-    const leaves = freezePreferenceIntent(patch, {});
-    expect(leaves.map((leaf) => leaf.path)).toEqual([['__proto__', 'polluted'], ['a']]);
-    const plan = planRetry(planInput({ leaves, freshPreferences: {} }));
+    // A scalar baseline under `meta` keeps the whole composite as ONE leaf
+    // value, so the desired clone itself carries an own `__proto__` key.
+    const baseline = { meta: 'scalar' } as Record<string, unknown>;
+    const leaves = freezePreferenceIntent(patch, baseline);
+    expect(leaves.map((leaf) => leaf.path)).toEqual([['__proto__', 'polluted'], ['meta'], ['a']]);
+    // The FRESH snapshot is also JSON.parse'd and carries its own __proto__
+    // record plus the scalar `meta` the leaf was frozen against.
+    const freshPreferences = JSON.parse(
+      '{"__proto__":{"remote":1},"meta":"scalar","dailyGoal":30}',
+    ) as Record<string, unknown>;
+    expect(Object.hasOwn(freshPreferences, '__proto__')).toBe(true);
+    const plan = planRetry(planInput({ leaves, freshPreferences }));
     expect(plan.kind).toBe('put');
     if (plan.kind === 'put' && plan.preferences) {
       const prefs = plan.preferences;
       expect(prefs['a']).toBe(1);
+      expect(prefs['dailyGoal']).toBe(30);
       expect(Object.hasOwn(prefs, '__proto__')).toBe(true);
+      expect((prefs['__proto__'] as Record<string, unknown>)['remote']).toBe(1);
       expect((prefs['__proto__'] as Record<string, unknown>)['polluted']).toBe(1);
       expect(Object.getPrototypeOf(prefs)).toBe(Object.prototype);
+      // The composite desired leaf keeps its own __proto__ key after apply.
+      const meta = prefs['meta'] as Record<string, unknown>;
+      expect(Object.hasOwn(meta, '__proto__')).toBe(true);
+      expect((meta['__proto__'] as Record<string, unknown>)['deep']).toBe(true);
+      expect(Object.getPrototypeOf(meta)).toBe(Object.prototype);
       expect(JSON.parse(JSON.stringify(prefs))).toEqual(
-        JSON.parse('{"a":1,"__proto__":{"polluted":1}}'),
+        JSON.parse(
+          '{"__proto__":{"remote":1,"polluted":1},"meta":{"__proto__":{"deep":true}},"dailyGoal":30,"a":1}',
+        ),
       );
     }
     // Neither freeze nor apply polluted Object.prototype.
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(({} as Record<string, unknown>).deep).toBeUndefined();
+  });
+
+  it('treats an inherited array index as absent when deciding satisfaction', () => {
+    // The desired array keeps a hole at index 1 while the fresh array has
+    // only an INHERITED value there; own-index comparison reads it as absent
+    // (undefined), so the leaf is already satisfied, not a third value.
+    const leaves: FrozenLeaf[] = [
+      { path: ['tags'], original: undefined, desired: ['own', undefined] },
+    ];
+    // A prototype ROOTED IN Array.prototype keeps methods intact, so the old
+    // `.every`/`b[index]` compare actually visits the inherited index.
+    const inheritedProto = Object.create(Array.prototype, {
+      1: { value: 'x', writable: true, enumerable: true, configurable: true },
+    });
+    const freshTags = Object.setPrototypeOf(['own'], inheritedProto) as unknown[];
+    freshTags.length = 2; // own index 0, a hole at 1, an inherited index 1
+    expect(planRetry(planInput({ leaves, freshPreferences: { tags: freshTags } }))).toEqual({
+      kind: 'skip',
+    });
+  });
+
+  it('clones fresh arrays with own indices only, dropping inherited indices', () => {
+    const leaves: FrozenLeaf[] = [{ path: ['dailyGoal'], original: 30, desired: 60 }];
+    const inheritedProto = Object.create(Array.prototype, {
+      1: { value: 'inherited', writable: true, enumerable: true, configurable: true },
+    });
+    const freshTags = Object.setPrototypeOf(['own'], inheritedProto) as unknown[];
+    freshTags.length = 2; // own index 0, a hole at 1, an inherited index 1
+    const plan = planRetry(
+      planInput({ leaves, freshPreferences: { dailyGoal: 30, tags: freshTags } }),
+    );
+    expect(plan.kind).toBe('put');
+    if (plan.kind === 'put' && plan.preferences) {
+      const tags = plan.preferences['tags'] as unknown[];
+      expect(tags[0]).toBe('own');
+      // The inherited index never became own data; the hole stays a hole.
+      expect(Object.hasOwn(tags, 1)).toBe(false);
+      expect(tags.length).toBe(2);
+      // A hole serializes as null (never the inherited value).
+      expect(JSON.stringify(tags)).toBe('["own",null]');
+    }
+  });
+
+  it('counts a submitted scalar as changed when its original exists only on the prototype', () => {
+    const originalScalars = Object.create({ username: 'inherited' }) as Record<string, unknown>;
+    // A plain `originalScalars[key]` read would see the inherited value and
+    // wrongly suppress the retry as unchanged.
+    const plan = planRetry(
+      planInput({ submittedScalars: { username: 'inherited' }, originalScalars }),
+    );
+    expect(plan).toEqual({ kind: 'put', scalars: { username: 'inherited' } });
+    if (plan.kind === 'put') {
+      expect(Object.hasOwn(plan.scalars, 'username')).toBe(true);
+    }
+  });
+
+  it('writes the replayed llm seed as an own data property past an inherited setter', () => {
+    const leaves = freezePreferenceIntent(
+      { llm: { thinking: { 'm-1': 'high' }, defaultModel: { ...OPENAI_PAIR } } },
+      {},
+    );
+    const proto: Record<string, unknown> = {};
+    Object.defineProperty(proto, 'llm', {
+      get: () => undefined,
+      set: () => {
+        throw new Error('inherited llm setter must not intercept the replay');
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    const freshPreferences = Object.create(proto) as Record<string, unknown>;
+    freshPreferences['dailyGoal'] = 30;
+    const plan = planRetry(planInput({ leaves, freshPreferences, freshMarked: true }));
+    expect(plan.kind).toBe('put');
+    if (plan.kind === 'put' && plan.preferences) {
+      expect(Object.hasOwn(plan.preferences, 'llm')).toBe(true);
+      expect(plan.preferences['llm']).toEqual({
+        thinking: { 'm-1': 'high' },
+        defaultModel: OPENAI_PAIR,
+      });
+      expect(plan.preferences['dailyGoal']).toBe(30);
+    }
   });
 
   it('does not follow an inherited-only parent during replay', () => {
