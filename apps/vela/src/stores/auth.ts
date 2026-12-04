@@ -8,16 +8,13 @@ import {
 } from '../services/authService';
 import type { UserPreferences, Profile } from '../types/shared';
 import { queryClient, QUERY_STALE_TIME } from '../boot/query';
+import { authKeys, llmKeys, PREFERENCES_READ_CONTRACT, ttsKeys } from '@vela/common';
 import {
-  authKeys,
-  llmKeys,
-  PREFERENCES_READ_CONTRACT,
-  ttsKeys,
-  type LlmEffort,
-  type LlmModelPair,
-  type LlmPreferences,
-} from '@vela/common';
-import { cloneLlm, createEmptyLlmPreferences, isLlmPreferences } from '../utils/llmPreferences';
+  LLM_RELOAD_REQUIRED_MESSAGE,
+  freezePreferenceIntent,
+  planRetry,
+  type FrozenLeaf,
+} from '../utils/preferenceIntent';
 import { clearAudioUrlCache } from '../services/ttsService';
 
 export interface User {
@@ -40,7 +37,6 @@ export interface User {
 }
 
 const AUTH_REDIRECT_STORAGE_KEY = 'vela.auth.redirectTo';
-const LLM_RELOAD_REQUIRED_MESSAGE = 'Reload the page before saving LLM settings.';
 const PREFERENCES_RELOAD_REQUIRED_MESSAGE = 'Reload the page before saving preferences.';
 
 const getSafeAuthRedirect = (redirectTo: unknown): string => {
@@ -115,187 +111,6 @@ type PreferencesPatch = Record<string, unknown> | PreferencesUpdater;
 
 type ProfilePatch = Omit<ProfileData, 'preferences'> & {
   preferences?: PreferencesPatch | undefined;
-};
-
-/**
- * Worded for the negative Notify: reload to see the remote settings, or save
- * again to overwrite them intentionally.
- */
-const PREFERENCES_CONFLICT_MESSAGE =
-  'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.';
-
-const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const isSameJsonValue = (a: unknown, b: unknown): boolean => {
-  if (a === b) return true;
-  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
-    return false;
-  }
-  if (Array.isArray(a) || Array.isArray(b)) {
-    return (
-      Array.isArray(a) &&
-      Array.isArray(b) &&
-      a.length === b.length &&
-      a.every((item, index) => isSameJsonValue(item, b[index]))
-    );
-  }
-  const aRecord = a as Record<string, unknown>;
-  const bRecord = b as Record<string, unknown>;
-  return (
-    Object.keys(aRecord).every((key) => isSameJsonValue(aRecord[key], bRecord[key])) &&
-    Object.keys(bRecord).every((key) => isSameJsonValue(aRecord[key], bRecord[key]))
-  );
-};
-
-/**
- * One frozen preference change. `desired === undefined` deletes the leaf;
- * `original` is the value the first attempt was written against.
- */
-interface PreferenceLeaf {
-  path: readonly string[];
-  original: unknown;
-  desired: unknown;
-}
-
-const diffSubtreeLeaves = (
-  baseline: unknown,
-  desired: unknown,
-  path: readonly string[],
-  leaves: PreferenceLeaf[],
-): void => {
-  if (isSameJsonValue(baseline, desired)) return;
-  if (isPlainRecord(baseline) && isPlainRecord(desired)) {
-    for (const key of new Set([...Object.keys(baseline), ...Object.keys(desired)])) {
-      diffSubtreeLeaves(baseline[key], desired[key], [...path, key], leaves);
-    }
-    return;
-  }
-  leaves.push({ path, original: baseline, desired });
-};
-
-/**
- * Freeze the changed preference leaves between the first snapshot and the
- * resolved patch. Omitting a top-level patch key is NOT deletion; within a
- * submitted subtree a missing key IS (the subtree is replaced wholesale).
- * `llm` is diffed only at its leaves, and its default provider/model pair is
- * one atomic leaf. The baseline llm value is the effective default when the
- * stored subtree is absent or invalid, so a UI-materialized default pair
- * never becomes false intent.
- */
-const diffPreferencesToLeaves = (
-  baselinePreferences: UserPreferences | undefined,
-  resolvedPreferences: Record<string, unknown>,
-): PreferenceLeaf[] => {
-  const baseline = (baselinePreferences ?? {}) as Record<string, unknown>;
-  const leaves: PreferenceLeaf[] = [];
-  for (const key of Object.keys(resolvedPreferences)) {
-    const desired = resolvedPreferences[key];
-    if (key === 'llm') {
-      const baselineLlm = isLlmPreferences(baseline.llm)
-        ? baseline.llm
-        : createEmptyLlmPreferences();
-      if (!isPlainRecord(desired)) {
-        diffSubtreeLeaves(baseline.llm, desired, ['llm'], leaves);
-        continue;
-      }
-      // The provider+model pair is one atomic leaf: never diffed, covered,
-      // or applied as separate provider/model halves.
-      if (!isSameJsonValue(baselineLlm.defaultModel, desired.defaultModel)) {
-        leaves.push({
-          path: ['llm', 'defaultModel'],
-          original: baselineLlm.defaultModel,
-          desired: desired.defaultModel,
-        });
-      }
-      const desiredThinking = isPlainRecord(desired.thinking) ? desired.thinking : {};
-      for (const modelId of new Set([
-        ...Object.keys(baselineLlm.thinking),
-        ...Object.keys(desiredThinking),
-      ])) {
-        diffSubtreeLeaves(
-          baselineLlm.thinking[modelId],
-          desiredThinking[modelId],
-          ['llm', 'thinking', modelId],
-          leaves,
-        );
-      }
-      continue;
-    }
-    diffSubtreeLeaves(baseline[key], desired, [key], leaves);
-  }
-  return leaves;
-};
-
-const readPreferenceLeaf = (node: unknown, path: readonly string[]): unknown => {
-  let current = node;
-  for (const key of path) {
-    if (!isPlainRecord(current)) return undefined;
-    current = current[key];
-  }
-  return current;
-};
-
-const applyPreferenceLeaf = (target: Record<string, unknown>, leaf: PreferenceLeaf): void => {
-  const [root, ...rest] = leaf.path;
-  if (root === undefined) return;
-  if (rest.length === 0) {
-    if (leaf.desired === undefined) delete target[root];
-    else target[root] = leaf.desired;
-    return;
-  }
-  let node = target;
-  for (const key of rest.slice(0, -1)) {
-    const child = node[key];
-    if (!isPlainRecord(child)) return; // parent vanished; nothing to apply
-    node = child;
-  }
-  const lastKey = rest[rest.length - 1];
-  if (lastKey === undefined) return;
-  if (leaf.desired === undefined) delete node[lastKey];
-  else node[lastKey] = leaf.desired;
-};
-
-/**
- * Apply outstanding frozen leaves to the fresh snapshot's preferences. LLM
- * leaves land in a seeded complete llm subtree so a fresh snapshot without a
- * stored llm still emits a valid object; unrelated saves never ship the
- * stored llm view.
- */
-const buildReplayPreferences = (
-  freshPreferences: Record<string, unknown>,
-  freshLlm: LlmPreferences,
-  appliedLeaves: readonly PreferenceLeaf[],
-): Record<string, unknown> => {
-  const replayPreferences = { ...freshPreferences };
-  let llmSeed: LlmPreferences | null = null;
-  let touchesLlm = false;
-  for (const leaf of appliedLeaves) {
-    if (leaf.path[0] !== 'llm') {
-      applyPreferenceLeaf(replayPreferences, leaf);
-      continue;
-    }
-    touchesLlm = true;
-    if (leaf.path.length === 1) {
-      // Degenerate whole-subtree patch: apply exactly as sent.
-      applyPreferenceLeaf(replayPreferences, leaf);
-      continue;
-    }
-    if (llmSeed === null) llmSeed = cloneLlm(freshLlm);
-    if (leaf.path[1] === 'defaultModel') {
-      llmSeed.defaultModel = leaf.desired as LlmModelPair;
-    } else {
-      const modelId = String(leaf.path[2]);
-      if (leaf.desired === undefined) delete llmSeed.thinking[modelId];
-      else llmSeed.thinking[modelId] = leaf.desired as LlmEffort;
-    }
-  }
-  if (llmSeed !== null) {
-    replayPreferences.llm = llmSeed;
-  } else if (!touchesLlm) {
-    delete replayPreferences.llm;
-  }
-  return replayPreferences;
 };
 
 export const useAuthStore = defineStore('auth', () => {
@@ -776,12 +591,23 @@ export const useAuthStore = defineStore('auth', () => {
           setError(LLM_RELOAD_REQUIRED_MESSAGE);
           return false;
         }
-        // Freeze the intent: the changed preference leaves and the accompanying
-        // scalar fields, with this snapshot as the "original" side of every leaf.
-        const frozenLeaves: PreferenceLeaf[] =
+        // Freeze the intent once, against this pre-write snapshot. Leaves
+        // hold deep-cloned originals/desireds, so later mutations of the
+        // caller's patch objects cannot change what a replay would write.
+        const frozenLeaves: FrozenLeaf[] =
           resolvedPreferences === undefined
             ? []
-            : diffPreferencesToLeaves(current.preferences, resolvedPreferences);
+            : freezePreferenceIntent(
+                resolvedPreferences,
+                current.preferences as unknown as Record<string, unknown>,
+              );
+        // Scalars a retry may resend: only fields that actually changed
+        // against this pre-write snapshot, never CAS metadata.
+        const originalScalars = {
+          username: current.username,
+          avatar_url: current.avatar_url,
+          native_language: current.native_language,
+        };
         const mergedPreferences: Record<string, unknown> | undefined =
           resolvedPreferences === undefined
             ? undefined
@@ -885,56 +711,34 @@ export const useAuthStore = defineStore('auth', () => {
 
           // Spec §3: replay from the frozen intent against the fresh baseline.
           const baseline = current;
-          const freshPreferences = { ...(baseline.preferences ?? {}) } as Record<string, unknown>;
-          const freshLlm = isLlmPreferences(baseline.preferences?.llm)
-            ? baseline.preferences.llm
-            : createEmptyLlmPreferences();
-          const appliedLeaves: PreferenceLeaf[] = [];
-          for (const leaf of frozenLeaves) {
-            const freshValue =
-              leaf.path[0] === 'llm'
-                ? readPreferenceLeaf(freshLlm, leaf.path.slice(1))
-                : readPreferenceLeaf(freshPreferences, leaf.path);
-            if (isSameJsonValue(freshValue, leaf.desired)) continue; // already satisfied
-            if (!isSameJsonValue(freshValue, leaf.original)) {
-              // The remote moved this leaf to a third value: refuse rather
-              // than overwrite a concurrent edit. The fresh snapshot stays
-              // displayed; form drafts are untouched.
-              setError(PREFERENCES_CONFLICT_MESSAGE);
-              return false;
-            }
-            appliedLeaves.push(leaf);
-          }
-          const replayComplete = baseline.preferences_read_contract === PREFERENCES_READ_CONTRACT;
-          if (appliedLeaves.some((leaf) => leaf.path[0] === 'llm') && !replayComplete) {
-            // Never replay an LLM change derived from an incomplete read.
-            setError(LLM_RELOAD_REQUIRED_MESSAGE);
+          const plan = planRetry({
+            leaves: frozenLeaves,
+            submittedScalars: profileFields,
+            originalScalars,
+            freshPreferences: (baseline.preferences ?? {}) as unknown as Record<string, unknown>,
+            freshPreferencesVersion: baseline.preferences_version ?? null,
+            freshMarked: baseline.preferences_read_contract === PREFERENCES_READ_CONTRACT,
+          });
+          if (plan.kind === 'refuse') {
+            // The fresh snapshot stays displayed; form drafts are untouched.
+            setError(plan.message);
             return false;
           }
           currentForAck = baseline;
-          if (appliedLeaves.length > 0) {
-            const replayPreferences = buildReplayPreferences(
-              freshPreferences,
-              freshLlm,
-              appliedLeaves,
-            );
-            payload = {
-              ...profileFields,
-              preferences: replayPreferences,
-              expected_preferences_version: baseline.preferences_version ?? null,
-              ...(replayComplete && Object.hasOwn(replayPreferences, 'llm')
-                ? { llm_write_contract: PREFERENCES_READ_CONTRACT }
-                : {}),
-            };
-            lastPayloadHadLlm = Object.hasOwn(replayPreferences, 'llm');
-            preWriteTracked = lastAcknowledgedProfile;
-            fallbackSentPayload = payload;
-            response = await authService.updateUserProfile(userId, payload);
-          } else if (Object.keys(profileFields).length > 0) {
-            // Scalar-only retry keeps non-CAS semantics: no preferences, no
-            // CAS token, no write contract.
-            payload = { ...profileFields };
-            lastPayloadHadLlm = false;
+          if (plan.kind === 'put') {
+            payload =
+              plan.preferences !== undefined
+                ? {
+                    ...plan.scalars,
+                    preferences: plan.preferences,
+                    expected_preferences_version: plan.expectedPreferencesVersion ?? null,
+                    ...(plan.llmWriteContract
+                      ? { llm_write_contract: PREFERENCES_READ_CONTRACT }
+                      : {}),
+                  }
+                : { ...plan.scalars };
+            lastPayloadHadLlm =
+              plan.preferences !== undefined && Object.hasOwn(plan.preferences, 'llm');
             preWriteTracked = lastAcknowledgedProfile;
             fallbackSentPayload = payload;
             response = await authService.updateUserProfile(userId, payload);
