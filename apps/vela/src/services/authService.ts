@@ -134,6 +134,11 @@ interface ProfileApiRecord {
 const isNonNegativeSafeInteger = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
+// A projection proves it carries preference values only with a plain record:
+// null, arrays and non-objects behave like an absent key (marker stripped).
+const isPlainPreferencesRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
 // Fixed diagnostic for a committed save whose returned projection failed
 // normalization. Never includes the payload.
 const INVALID_SAVE_PROFILE_WARNING = 'Discarding invalid profile returned by a successful save';
@@ -147,7 +152,7 @@ const normalizeProfileRecord = (record: ProfileApiRecord): Profile => {
   // A projection that carries no preference values cannot prove a complete
   // read, so its read-contract marker (if any) is stripped before the store
   // ever sees it.
-  const carriesPreferences = Object.hasOwn(record, 'preferences');
+  const carriesPreferences = isPlainPreferencesRecord(record.preferences);
   return {
     id: record.user_id,
     username: record.username ?? null,
@@ -158,7 +163,9 @@ const normalizeProfileRecord = (record: ProfileApiRecord): Profile => {
     total_experience: record.total_experience ?? 0,
     learning_streak: record.learning_streak ?? 0,
     last_activity: record.last_activity ?? null,
-    preferences: (record.preferences ?? {}) as unknown as Profile['preferences'],
+    preferences: (carriesPreferences
+      ? record.preferences
+      : {}) as unknown as Profile['preferences'],
     preferences_version: record.preferences_version ?? null,
     profile_revision: record.profile_revision,
     preferences_read_contract: carriesPreferences
@@ -345,7 +352,7 @@ class AuthService {
         console.warn(INVALID_SAVE_PROFILE_WARNING);
         return { success: true, profile: null };
       }
-      const preferencesOmitted = !Object.hasOwn(data.profile, 'preferences');
+      const preferencesOmitted = !isPlainPreferencesRecord(data.profile.preferences);
       return {
         success: true,
         profile,
