@@ -1,71 +1,62 @@
 # HPA-824 — Cross-client preference reconciliation (design)
 
-**Date:** 2026-11-21  
+**Originally written:** 2026-11-21; **revised against main:** 2026-12-03  
 **Linear:** https://linear.app/cwchanap/issue/HPA-824  
-**Parent:** HPA-755 (Done); HPA-833 is also Done.  
-**Base:** Current `main` inspected 2026-11-21.  
-**Delivery:** One draft PR containing this design, the implementation plan, and later all code/tests/review fixes. No follow-up implementation PR.
+**Reviewed main:** [a9380b78](https://github.com/cwchanap/Vela/commit/a9380b78fe7284938685a6eb27a0b0f0ae6dc98e) (includes merged BYOK PRs #107, #108, #106).  
+**Delivery:** PR #103 is the only PR for HPA-824; design, implementation, tests and review changes stay together. Sync the branch with current main before implementation.
 
-## Problem and current baseline
+## Decision after reviewing current main
 
-The issue's original "add DynamoDB optimistic locking" request is **already implemented** on `main`; do not implement it twice:
+HPA-824 remains valid, but **only for non-secret profile preferences**. HPA-1323 moved credential storage out of profile preferences. Its code is already merged; its Linear operational cutover/acceptance is still In Progress. HPA-824 does not depend on real provider keys, production cleanup, or live cutover acceptance.
 
-- `apps/vela-api/src/dynamodb.ts` uses a `preferences_version` UUID and conditional `UpdateCommand` for preference replacements, with a strongly consistent profile GET.
-- `apps/vela-api/src/routes/profiles.ts` requires `expected_preferences_version`, returns 428 for unversioned preference writes and 409 for failed conditions.
-- `apps/vela/src/stores/auth.ts` queues same-session preference writes, refetches after 409 and retries once. The `llmSettings.saveProvider/saveDefault` updaters derive changes from the refreshed state.
-- `apps/vela/e2e/llm-settings.spec.ts` already proves two tabs can save **different** provider keys using one 409/refetch/retry.
+- `apps/vela-api/src/dynamodb.ts` still uses `preferences_version` UUID CAS and strongly consistent profile GET. `apps/vela-api/src/routes/profiles.ts` still returns 409 on failed CAS and 428 for missing expected version.
+- `packages/common/src/contracts/llm.ts` now defines `LlmPreferences` with **only** `thinking` and `defaultModel`. Credentials have separate server APIs, status metadata and revocation-generation fences. Never add `llm.keys`, read saved keys, or compare/replay credential operations in the profile store.
+- `apps/vela/src/stores/llmSettings.ts` now has `saveThinking(provider, patch)` and `saveDefault(pair)`. `LlmProviderCard.vue` tracks `editedEffortModels`, submits only touched thinking rows and keeps failed drafts; its independent key Save/Remove actions are out of scope.
+- `apps/vela/src/stores/auth.ts` still blindly retries the preference updater once after a 409 and filters loaded profiles by `updated_at`/fingerprint, so the original ordering and overlap risks remain. Its BYOK-era `preferencesOmitted` recovery path deliberately blocks preference writes and bypasses fresh cache until a complete server read succeeds.
+- `apps/vela/e2e/llm-settings.spec.ts` already tests disjoint thinking changes across two tabs (the original provider-key concurrency test was replaced), clearing an override, and unsafe 409 refetches. Reuse those tests. No second BYOK suite.
 
-Remaining risk is the client **reconciliation policy**, not missing storage CAS:
+## Remaining problem
 
-1. After 409, replaying an edit to a setting that another client also changed may silently overwrite that other client's value.
-2. `loadUserProfile` uses `updated_at` and an acknowledged fingerprint to classify reads. A newer preference version that **clears** a tracked key can be discarded when `updated_at` ties or is earlier (e.g. near-simultaneous requests). A changed preference version must not be treated as older merely because the API-generated timestamp is lower.
-3. A TanStack Query cached profile that happens to cover the fingerprint can still contain old values for unrelated fields. Coverage is not proof that this is a newly read server snapshot.
+1. A stale tab editing a non-secret preference receives a 409, but automatic replay can overwrite another tab's change to the same field.
+2. A strongly consistent newer preference snapshot can legitimately remove a previously acknowledged thinking override (Default) with an equal or earlier wall-clock `updated_at`. An opaque UUID does not tell us its chronological order; the current timestamp gate can discard it.
+3. A locally cached profile that covers an acknowledgment fingerprint can still lag unrelated preferences. Cached data is not proof of an authoritative read.
 
-## Desired behavior
+## Small conflict policy
 
-- **Disjoint concurrent edits:** Keep the existing one-time 409 retry. For example, tab A saves Google and tab B saves OpenAI; the final server profile contains both. Evaluate functional updaters against the newly fetched profile.
-- **Overlapping concurrent edits:** If another client changed one of the exact preference leaves this save intended to modify, do not silently replay a different value over it. Refetch the current profile, return a failed save, and show the existing negative Settings notification with a concise "Settings changed in another tab. Review the latest values and save again." message. Keep the user's unsaved form draft so a deliberate second Save can override.
-- **Clears and timestamp skew:** A strongly consistent GET started after the last acknowledged save is authoritative for any previously unseen, non-superseded preference version, **even when** it removes a previously saved key or has an older/equal `updated_at`. Known superseded versions and reads started before a later acknowledgment cannot roll the store backward.
-- **Cache lag:** Never use a potentially cached profile as proof of cross-client freshness in a reconciliation refresh. Keep TanStack Query for ordinary initial/profile reads, but fetch directly from the API for post-save/conflict reconciliation and when checking a tracked acknowledgment against a new read.
-- **Identity and LLM fences:** Preserve session-generation checks and the `preferences_read_contract` / `llm_write_contract` checks from HPA-833. An unsafe/unmarked LLM snapshot must never be replayed as an authorized replacement.
+Preserve the existing preference mutation queue and one CAS retry for genuinely disjoint edits. After 409, refresh directly from the API, update the local store/cache from an accepted authoritative snapshot, and:
 
-### Conflict granularity
+- If the same preference leaf moved remotely from the original baseline to a value different from the originally submitted value, **do not retry**. Return false with the existing conflict notification ("Settings changed elsewhere. Please try saving again."). Keep the dirty draft for an explicit subsequent Save against the refreshed baseline.
+- If changes are disjoint, evaluate the existing functional updater once against the fresh snapshot and retry with its version. If the remote value already equals the submitted value, do not treat it as an overwrite conflict.
+- Treat ordinary preference fields and `llm.thinking[modelId]` as individual leaves, including deletion; treat `llm.defaultModel` (provider + model) as atomic. Use existing value equality/fingerprint helpers. Do not infer intent from the full PUT payload.
+- Freeze the first attempt's changed paths and desired values. Before replay, ensure the re-evaluated update does not touch additional paths or replace any requested value with a different one. For example, an explicit Default on an initially absent override must not delete an override added remotely after the first attempt; a snapshot-style object patch must not reintroduce stale siblings. If not demonstrably safe, return the same conflict rather than implementing a generalized merge engine. A fully satisfied/no-op preference-only retry need not issue a second PUT; preserve other explicitly requested profile fields if present, and do not silently report success for a discarded change.
+- Keep the existing complete-snapshot check on initial and retry LLM replacements, including the current `preferencesOmitted` guard. A second 409 stops, with no loop. Preserve account/session guards and do not send a write for a different session.
 
-Treat `llm.keys[provider]`, `llm.thinking[modelId]`, ordinary preference fields (e.g. `darkMode`) as individual leaves. Treat the entire `llm.defaultModel` pair as one atomic selection, matching the existing `diffToFingerprint` semantics in `auth.ts`.
+This is a **409 reconciliation policy**, not a general detection of editing an old form whose underlying store already refreshed before its first PUT. A user's later explicit Save against an accepted current snapshot may overwrite a setting. No background cross-tab synchronization, per-leaf revision protocol, or credential conflict redesign.
 
-For a 409, compare the initial save's changed leaves with the same leaves in the server refetch. If a changed leaf also moved remotely from its original value to a different value, abort the automatic replay. A removed leaf is a change, not "unknown"; reuse the existing `REMOVED_VALUE` semantics. A server value equal to the user's requested value is harmless and need not be treated as an overlap.
+## Authoritative profile reads
 
-Do not infer intent from an entire `llm` subtree just because PUT transports a full snapshot. Derive changed leaves from the original baseline and requested outcome. Prefer a small pure helper in `auth.ts` leveraging the current value comparison/fingerprint utilities, **not** a generic merge framework.
+Keep profile API, database version generation, and read/write contracts unchanged. Implement the smallest store-local reconciliation adjustment:
 
-For non-functional, snapshot-style patches that cannot safely be rebased at changed-leaf granularity, conservatively report a conflict instead of replaying a stale whole-subtree replacement. Keep the currently working functional provider updaters.
-
-### Authoritative refresh rule
-
-When beginning a network profile read, record the current acknowledgment/session generation. On completion:
-
-1. Reject results from a changed account or superseded in-flight read (a local acknowledgment occurred after this read began).
-2. Reject a `preferences_version` explicitly recorded in `supersededPreferencesVersions`.
-3. For the **same** version as a tracked acknowledgment, reject a snapshot that fails the tracked fingerprint check, regardless of a later `updated_at`.
-4. For a **different, not-superseded** version from a strongly consistent GET started after the last local acknowledgment, accept it as authoritative for preferences, even when it clears a key or has an older/equal timestamp. Clear or retain fingerprints based on what the new actual snapshot covers; do not copy a write-contract marker from a discarded snapshot.
-5. Retain the existing `updated_at` comparison only where preference-version ordering does not establish freshness (e.g. non-preference-only updates). Never order UUID version tokens lexically.
-
-Keep this local to `useAuthStore`; no new API response field or database migration.
+1. Use direct network GET for reconciliation after a tracked local acknowledgment or conflict, and for omitted-preference recovery. Ordinary initial loads may still use TanStack Query cache. Do not promote a rejected or incomplete recovery snapshot into fresh cache evidence.
+2. Capture account/session and acknowledgment identity/epoch when the network read starts. Reject completions from a different session, or reads started before a later accepted local acknowledgment. Protect against overlapping refresh completions (e.g. serialize/coalesce reconciliation GETs, or ignore an earlier-started completion once a later read has been accepted and refresh again if ambiguous); no unbounded retry or polling. The 409 refresh must not bypass the same freshness/identity guard.
+3. Reject known superseded `preferences_version` tokens. When an authoritative post-ack GET accepts a different token, record the replaced token as superseded; UUID inequality alone is not evidence of order. Accept the actual fresh snapshot, even if it removes a tracked thinking override or `updated_at` is equal/earlier. Do not graft old preference values or metadata onto it.
+4. For a same-version complete snapshot, preserve existing acknowledged preference fingerprint guards; compare timestamps only where version ordering does not decide freshness (non-preference updates), rather than letting unrelated progress timestamps veto a new preference version. Avoid treating changed username/avatar/progress as a preference-version conflict.
+5. Preserve BYOK omitted-preference recovery: a successful PUT can omit preferences if sanitization fails; `authService` exposes `preferencesOmitted`, and `lastAcknowledgedProfile.preferencesOmitted` marks display-only state. Never use that fallback as an editable baseline or promote its contract; only an accepted complete network snapshot can clear the guard. Reject unmarked/incomplete recovery reads even if their version differs, and keep existing reload-required behavior and tests. The contract marker must belong to the accepted snapshot.
+6. Keep the existing same-session direct-successor acknowledgment behavior. Do not merge an older PUT response's preference values onto an already accepted different newer snapshot merely because its timestamp is greater; where ordering is ambiguous, use the existing post-save network refresh. Do not order UUID strings or build another versioning system.
 
 ## Implementation boundaries
 
-**Change:** `apps/vela/src/stores/auth.ts`, `apps/vela/src/stores/auth.test.ts`, and a focused addition to `apps/vela/e2e/llm-settings.spec.ts`. Adjust the synthetic auth fixture only if a deterministic server response hook is required; reuse its existing in-memory profile map and preference CAS rather than implement another mock layer.
+**Primary changes:** `apps/vela/src/stores/auth.ts`, `apps/vela/src/stores/auth.test.ts`, `apps/vela/e2e/llm-settings.spec.ts`. Use `profileHydration.test.ts` or existing component tests only if required to protect the current recovery/draft behavior; avoid changes to `LlmProviderCard.vue` if its existing dirty-row/Notify handling suffices. Extend the existing synthetic auth fixture only for a deterministic timing hook if required.
 
-**Do not change:** DynamoDB item schema, preference-version generation/condition, profile route contract, shared provider registry, backend auth, Settings card layout, TTS, game progress, or native mobile code. No generic state machine, event sourcing, websocket sync, cache invalidation bus, migration, separate PR, or new UI artwork/SFX.
+**Unchanged:** DynamoDB CAS, profile routes, non-secret LLM schema, HPA-1323 credential endpoints/operation state/revocation fences, TTS, model availability, account isolation, Settings layout, native app, art/SFX. No migration, compatibility layer, new endpoint, generic merge framework or separate implementation PR.
 
-The existing `LlmProviderCard` already retains an actively edited draft and surfaces `authStore.error` in a negative Quasar Notify toast. Reuse those behaviors; no new dialog or conflict-resolution screen.
+## Acceptance
 
-## Acceptance and evidence
+- Unit: overlapping thinking edit/edit and edit/delete stop after one rejected PUT; disjoint edits retry once; same desired value and no-op reset behave safely; no new paths on replay; atomic default model; second 409 stops; stale snapshot-style patch and account switch cannot overwrite a new value.
+- Reconciliation: authoritative post-ack GET with a changed token and removed override wins with equal/earlier timestamp; known superseded tokens, delayed/overlapping reads and stale fingerprint-covering cache do not roll back preferences. Existing direct-successor, same-version, incomplete/omitted-preference and unsafe-replay regressions remain green.
+- Backend: existing profile CAS/409/428 route and DynamoDB tests pass; preserve strict secret-free read/write contracts. No backend behavior changes planned.
+- Browser: extend the existing non-secret two-tab Settings spec with one scenario using the **same thinking override**. A saves high, B chooses another valid effort from a stale snapshot, B gets 409, no automatic retry on overlap, A's value persists, B sees negative feedback and keeps its draft. B's deliberate second Save succeeds and reload reflects B's choice. Existing disjoint thinking and clear-to-Default flows stay green. A remote clear with timestamp skew is covered deterministically in unit tests; no duplicate browser fixture.
+- Visual: capture one ~375px Settings screenshot showing conflict notification and dirty thinking selection, no clipping/overflow. Do not put real keys in inputs, screenshots, logs or fixtures.
+- MCP: run actual Playwright via the existing mocked runner/CI `mocked-settings`, verify passing test outcomes and uploaded screenshot through GitHub MCP (inspect the actual image via the available artifact/runtime viewer, not only the artifact name). No native acceptance, live-provider run or human acceptance. Use existing CI checks; if new backend behavior is introduced, add a real API E2E regression as well.
 
-1. **Unit:** same-path edit vs edit and edit vs delete produce a conflict without a second PUT; disjoint fields still replay once; same desired remote value is not considered a conflicting overwrite; the failed attempt preserves the latest server profile and the user's draft.
-2. **Reconciliation:** a fetched newer version that clears a tracked key wins despite equal/older `updated_at`; a known superseded version, delayed read, or cached snapshot with stale unrelated values never replaces a newer acknowledgment. A newer server version with unrelated preference changes remains visible.
-3. **Backend regression:** current DynamoDB conditional write and route-level 409/428 tests remain green; no API contract changes.
-4. **E2E:** use the existing mocked Playwright Test runner to exercise two browser tabs editing the **same** provider key: tab A saves, tab B gets 409 and a visible conflict notice, no silent second PUT, final stored key is tab A's. The existing **disjoint-key** two-tab test must still pass, as must a reloaded successful key clear.
-5. **Visual:** no mockup exists. Capture one roughly 375px-wide screenshot of Settings with the conflict toast and unsaved draft during the Playwright evidence run, verify readability/no clipped controls or overflow by inspecting the CI artifact through GitHub MCP.
-6. **MCP-verified:** inspect the real `mocked-settings` GitHub Actions job, its Playwright outcome and screenshot artifact through GitHub MCP. The fixture lives inside the Playwright Test process; do not substitute a browser MCP script for the tested flow. No native acceptance and no human sign-off.
-
-Do not mark HPA-824 Done or make the PR ready until implementation, tests, CI/artifact inspection, and review fixes have actually passed.
+Keep PR #103 draft and HPA-824 open until implementation and automated/MCP verification pass. The present revision is documentation only.
