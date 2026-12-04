@@ -412,20 +412,19 @@ export const useAuthStore = defineStore('auth', () => {
         const trackedApplies =
           tracked !== null && tracked.generation === generation && tracked.profile.id === userId;
         if (cachedProfile) {
-          // A fresh cache echo never replaces state; while the omitted lock is
-          // pending the cache is bypassed entirely (see isFresh above).
-          if (recoveryPending) {
-            setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
-          }
+          // A fresh cache echo never replaces state. While the omitted lock
+          // is pending the cache is bypassed entirely (isFresh above), so
+          // this branch never runs during recovery and needs no action.
         } else if (acceptNetworkRead(profile, generation, userId) !== null) {
           // Accepted network read (the lock rules live in acceptNetworkRead).
-        } else if (recoveryPending || isOmittedLockPending(generation, userId)) {
+        } else if (isOmittedLockPending(generation, userId)) {
           // A late equal/lower read cannot satisfy recovery; the displayed
           // snapshot stands and the next retry must hit the network again.
-          // R15: `recoveryPending` is the pre-await capture — an omitted PUT
-          // acknowledgment can set the lock while this GET is in flight, so
-          // an ignored read is also judged by the lock at completion and the
-          // locked display fallback never reaches the cache write below.
+          // R15: judged by the lock state at completion, never by the
+          // pre-await capture — while this GET is in flight an omitted
+          // acknowledgment can set the lock, or another marked GET can clear
+          // it. When it is already cleared this is a plain equal confirmation
+          // and the branch below re-caches the tracked snapshot.
           setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
         } else if (
           trackedApplies &&
