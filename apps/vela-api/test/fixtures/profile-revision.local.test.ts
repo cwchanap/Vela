@@ -58,6 +58,13 @@ function runLocalFixture() {
   // keys. The fixture's own clients get explicit constructor credentials
   // regardless, and the SUT module's client (which reads env at import time,
   // hence the dynamic import below) sees the same dummy keys.
+  // Pre-run values of the SUT env vars, asserted restored in afterAll so the
+  // restoration itself stays covered.
+  const sutEnvBefore = {
+    PROFILES_TABLE_NAME: process.env.PROFILES_TABLE_NAME,
+    DDB_ENDPOINT: process.env.DDB_ENDPOINT,
+    DDB_REGION: process.env.DDB_REGION,
+  };
   const originalEnv: Array<[string, string | undefined]> = [];
   const mutateEnv = (key: string, value: string | undefined) => {
     originalEnv.push([key, process.env[key]]);
@@ -134,10 +141,11 @@ function runLocalFixture() {
   describe('profile revision local E2E', () => {
     beforeAll(async () => {
       // Env must exist before the SUT modules load: TABLE_NAMES and the client
-      // config are captured at module scope.
-      process.env.PROFILES_TABLE_NAME = TABLE_NAME;
-      process.env.DDB_ENDPOINT = DDB_ENDPOINT;
-      process.env.DDB_REGION = DDB_REGION;
+      // config are captured at module scope. mutateEnv (not direct assignment)
+      // so afterAll's finally restores these too.
+      mutateEnv('PROFILES_TABLE_NAME', TABLE_NAME);
+      mutateEnv('DDB_ENDPOINT', DDB_ENDPOINT);
+      mutateEnv('DDB_REGION', DDB_REGION);
 
       await docClient.send(
         new CreateTableCommand({
@@ -190,6 +198,11 @@ function runLocalFixture() {
           else process.env[key] = value;
         }
       }
+      // Every env var the fixture mutated must be back to its pre-run state
+      // (undefined when unset) — including the three SUT vars.
+      expect(process.env.PROFILES_TABLE_NAME).toBe(sutEnvBefore.PROFILES_TABLE_NAME);
+      expect(process.env.DDB_ENDPOINT).toBe(sutEnvBefore.DDB_ENDPOINT);
+      expect(process.env.DDB_REGION).toBe(sutEnvBefore.DDB_REGION);
     });
 
     test('first GET returns revision 0 without mutating the stored row', async () => {
@@ -364,23 +377,19 @@ function runLocalFixture() {
       // BEFORE the write applies — the row is untouched afterwards. Per spec
       // §1 this is a pre-commit write failure, so the route keeps its
       // existing 500 path.
-      await rawClient.send(
-        new PutItemCommand({
-          TableName: TABLE_NAME,
-          Item: {
-            user_id: { S: NONNUMERIC_USER_ID },
-            email: { S: 'revision-e2e@example.com' },
-            username: { NULL: true },
-            native_language: { S: 'en' },
-            current_level: { N: '1' },
-            total_experience: { N: '0' },
-            learning_streak: { N: '0' },
-            profile_revision: { M: {} },
-            created_at: { S: '2026-01-01T00:00:00.000Z' },
-            updated_at: { S: '2026-01-01T00:00:00.000Z' },
-          },
-        }),
-      );
+      const seededItem = {
+        user_id: { S: NONNUMERIC_USER_ID },
+        email: { S: 'revision-e2e@example.com' },
+        username: { NULL: true },
+        native_language: { S: 'en' },
+        current_level: { N: '1' },
+        total_experience: { N: '0' },
+        learning_streak: { N: '0' },
+        profile_revision: { M: {} },
+        created_at: { S: '2026-01-01T00:00:00.000Z' },
+        updated_at: { S: '2026-01-01T00:00:00.000Z' },
+      };
+      await rawClient.send(new PutItemCommand({ TableName: TABLE_NAME, Item: seededItem }));
       const errorLogs: string[] = [];
       const originalConsoleError = console.error;
       console.error = (...args: unknown[]) => {
@@ -401,10 +410,9 @@ function runLocalFixture() {
       // Sanitized: no raw error details in body or logs.
       expect(JSON.stringify(body)).not.toContain('ValidationException');
       expect(errorLogs.join('\n')).not.toContain('ValidationException');
-      // The rejected write never committed: the row is exactly as seeded.
-      const stored = await rawStoredItem(NONNUMERIC_USER_ID);
-      expect(stored.native_language?.S).toBe('en');
-      expect(stored.profile_revision).toEqual({ M: {} });
+      // The rejected write never committed: the raw item is exactly as
+      // seeded — full deep-equal, so a stray updated_at change is caught.
+      expect(await rawStoredItem(NONNUMERIC_USER_ID)).toEqual(seededItem);
     });
   });
 }
