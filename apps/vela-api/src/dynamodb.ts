@@ -24,12 +24,20 @@ export interface Profile {
   learning_streak?: number;
   preferences?: Record<string, unknown>;
   preferences_version?: string;
+  // Server-owned monotonic snapshot counter. Managed by ADD on every profile
+  // update; never a SET target and never client-supplied.
+  profile_revision?: number;
   // Response-only rollout metadata. Never written to DynamoDB.
   preferences_read_contract?: string;
   last_activity?: string;
   created_at?: string;
   updated_at?: string;
 }
+
+/** A profile_revision is valid only as a non-negative safe integer. Absent is
+ *  normalized to 0 by readers; anything else stored is corrupt. */
+export const isValidProfileRevision = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 export interface GameSession {
   session_id?: string;
@@ -424,31 +432,37 @@ export const profiles = {
 
   async update(
     userId: string,
-    updates: Partial<Omit<Profile, 'user_id'>>,
+    updates: Partial<Omit<Profile, 'user_id' | 'profile_revision'>>,
     expectedPreferencesVersion?: string | null,
   ) {
     try {
       if (expectedPreferencesVersion !== undefined) {
         updates = { ...updates, preferences_version: randomUUID() };
       }
-      const updateExpression =
-        'SET ' +
-        Object.keys(updates)
-          .map((key) => `#${key} = :${key}`)
-          .join(', ');
-      const expressionAttributeNames = Object.keys(updates).reduce(
+      // Reserved fields are managed below by ADD (or are response-only), so
+      // strip them defensively: SET and ADD must never touch profile_revision.
+      const settable = { ...updates } as Record<string, unknown>;
+      delete settable.profile_revision;
+      delete settable.preferences_read_contract;
+      const setKeys = Object.keys(settable);
+      const updateExpression = setKeys.length
+        ? 'SET ' +
+          setKeys.map((key) => `#${key} = :${key}`).join(', ') +
+          ' ADD #profileRevision :one'
+        : 'ADD #profileRevision :one';
+      const expressionAttributeNames = setKeys.reduce(
         (acc, key) => {
           acc[`#${key}`] = key;
           return acc;
         },
-        {} as Record<string, string>,
+        { '#profileRevision': 'profile_revision' } as Record<string, string>,
       );
-      const expressionAttributeValues = Object.keys(updates).reduce(
+      const expressionAttributeValues = setKeys.reduce(
         (acc, key) => {
-          acc[`:${key}`] = (updates as Record<string, unknown>)[key];
+          acc[`:${key}`] = (settable as Record<string, unknown>)[key];
           return acc;
         },
-        {} as Record<string, unknown>,
+        { ':one': 1 } as Record<string, unknown>,
       );
 
       if (expectedPreferencesVersion !== undefined) {
@@ -489,15 +503,21 @@ export const profiles = {
       const command = new UpdateCommand({
         TableName: TABLE_NAMES.PROFILES,
         Key: { user_id: userId },
-        UpdateExpression: 'SET #username = :username, #updated_at = :updated_at',
+        UpdateExpression:
+          'SET #username = :username, #updated_at = :updated_at ADD #profileRevision :one',
         ConditionExpression:
           'attribute_not_exists(#username) OR attribute_type(#username, :nullType) OR #username = :empty',
-        ExpressionAttributeNames: { '#username': 'username', '#updated_at': 'updated_at' },
+        ExpressionAttributeNames: {
+          '#username': 'username',
+          '#updated_at': 'updated_at',
+          '#profileRevision': 'profile_revision',
+        },
         ExpressionAttributeValues: {
           ':username': username,
           ':updated_at': new Date().toISOString(),
           ':nullType': 'NULL',
           ':empty': '',
+          ':one': 1,
         },
         ReturnValues: 'ALL_NEW',
       });

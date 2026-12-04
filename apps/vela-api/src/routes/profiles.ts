@@ -14,7 +14,7 @@ import {
 } from '../profile-preferences';
 import { PREFERENCES_READ_CONTRACT } from '@vela/common/contracts/llm';
 import type { Env } from '../types';
-import { profiles as profilesDB, type Profile } from '../dynamodb';
+import { isValidProfileRevision, profiles as profilesDB, type Profile } from '../dynamodb';
 import { requireAuth, type AuthContext } from '../middleware/auth';
 import { UserIdQuerySchema } from '../validation';
 import { sanitizeError } from '../utils/sanitize-error';
@@ -43,6 +43,8 @@ const UpdateProfileSchema = z.preprocess(
     avatar_url: z.string().optional(),
     native_language: z.string().optional(),
     preferences: PreferencesSchema.optional(),
+    // Server-owned counter: never accepted from a client.
+    profile_revision: z.never({ error: 'profile_revision is read-only' }).optional(),
   }),
 );
 
@@ -82,6 +84,7 @@ const createProfilesRoute = (env: Env) => {
           total_experience: 0,
           learning_streak: 0,
           preferences: defaultPreferences,
+          profile_revision: 0,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
         };
@@ -94,6 +97,14 @@ const createProfilesRoute = (env: Env) => {
           profile = await profilesDB.get(user_id);
           if (!profile) throw error;
         }
+      }
+      // Legacy rows lack the attribute; only a present-but-invalid stored
+      // revision is corruption. Never echo the raw value.
+      if (profile.profile_revision === undefined) {
+        profile.profile_revision = 0;
+      } else if (!isValidProfileRevision(profile.profile_revision)) {
+        console.error('Invalid profile revision data');
+        return c.json({ error: 'Invalid profile revision data' }, 500);
       }
       const rawPreferences = profile.preferences;
       const sanitized = sanitizePreferencesForRead(rawPreferences);
@@ -180,6 +191,13 @@ const createProfilesRoute = (env: Env) => {
           : await profilesDB.update(user_id, timestampedUpdates);
 
         if (updatedProfile) {
+          // The write already committed. If the returned revision metadata is
+          // invalid (corrupt numeric or malformed response), report success
+          // without a profile rather than a failed save or the raw projection.
+          if (!isValidProfileRevision(updatedProfile.profile_revision)) {
+            console.error('Committed profile revision is invalid');
+            return c.json({ success: true });
+          }
           // Response metadata read from storage is never trusted. Strip it
           // before handling the committed record and add it back only after
           // sanitization succeeds.
@@ -267,6 +285,7 @@ const createProfilesRoute = (env: Env) => {
           total_experience: 0,
           learning_streak: 0,
           preferences: defaultPreferences,
+          profile_revision: 0,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
         };
