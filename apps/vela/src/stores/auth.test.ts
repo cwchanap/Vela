@@ -1207,8 +1207,10 @@ describe('useAuthStore', () => {
           profile_revision: 6,
         });
 
+        let updaterCalls = 0;
         expect(
           await store.updatePreferences((current) => {
+            updaterCalls += 1;
             const next = {
               thinking: { ...(current.llm?.thinking ?? {}) },
               defaultModel: { ...OPENAI_PAIR },
@@ -1219,6 +1221,7 @@ describe('useAuthStore', () => {
 
         // The pair is one atomic leaf: a half-moved remote pair is overlap.
         expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
+        expect(updaterCalls).toBe(1);
         expect(store.error).toBe(PREFERENCES_CONFLICT_MESSAGE);
         expect(store.user?.preferences.llm).toMatchObject({ defaultModel: freshPair });
       },
@@ -1251,13 +1254,19 @@ describe('useAuthStore', () => {
         .mockResolvedValueOnce(fresh)
         .mockResolvedValueOnce({ ...fresh });
 
+      // "Default" for an override that is already absent in our baseline:
+      // null ≡ absent at the thinking boundary, so it is not intent even
+      // though a remote write added an override for the same model.
       expect(
-        await store.updatePreferences({ llm: { thinking: {}, defaultModel: { ...GOOGLE_PAIR } } }),
+        await store.updatePreferences({
+          llm: { thinking: { 'gemini-3.8-flash': null }, defaultModel: { ...GOOGLE_PAIR } },
+        }),
       ).toBe(true);
 
-      // The pair equals the effective default, so it is no intent: the remote
-      // thinking override survives and no replay PUT is sent.
+      // No leaf, no false conflict: the remote thinking override survives and
+      // no replay PUT is sent.
       expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
+      expect(store.error).toBeNull();
       expect(store.user?.preferences.llm).toMatchObject({
         thinking: { 'gemini-3.8-flash': 'high' },
         defaultModel: GOOGLE_PAIR,
@@ -1311,14 +1320,19 @@ describe('useAuthStore', () => {
       ).toBe(true);
 
       expect(updaterCalls).toBe(1);
-      const replay = mockAuthService.updateUserProfile.mock.calls[1]?.[1];
+      expect(mockAuthService.updateUserProfile.mock.calls[0]?.[1]).toEqual({
+        preferences: {
+          llm: { thinking: { 'gemini-3.8-flash': 'high' }, defaultModel: GOOGLE_PAIR },
+        },
+        expected_preferences_version: 'v5',
+        llm_write_contract: 'complete-llm-v1',
+      });
       // The replayed llm subtree is a COMPLETE valid object, keeping the
       // remote default pair.
-      expect(replay?.preferences?.llm).toEqual({
-        thinking: { 'gemini-3.8-flash': 'high' },
-        defaultModel: OPENAI_PAIR,
-      });
-      expect(replay).toMatchObject({
+      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toEqual({
+        preferences: {
+          llm: { thinking: { 'gemini-3.8-flash': 'high' }, defaultModel: OPENAI_PAIR },
+        },
         expected_preferences_version: 'v6',
         llm_write_contract: 'complete-llm-v1',
       });
@@ -1374,12 +1388,17 @@ describe('useAuthStore', () => {
       ).toBe(true);
 
       expect(updaterCalls).toBe(1);
-      const replay = mockAuthService.updateUserProfile.mock.calls[1]?.[1];
-      expect(replay?.preferences?.llm).toEqual({
-        thinking: { 'gemini-3.8-flash': 'high' },
-        defaultModel: OPENAI_PAIR,
+      expect(mockAuthService.updateUserProfile.mock.calls[0]?.[1]).toEqual({
+        preferences: {
+          llm: { thinking: {}, defaultModel: OPENAI_PAIR },
+        },
+        expected_preferences_version: 'v5',
+        llm_write_contract: 'complete-llm-v1',
       });
-      expect(replay).toMatchObject({
+      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toEqual({
+        preferences: {
+          llm: { thinking: { 'gemini-3.8-flash': 'high' }, defaultModel: OPENAI_PAIR },
+        },
         expected_preferences_version: 'v6',
         llm_write_contract: 'complete-llm-v1',
       });
@@ -1391,54 +1410,41 @@ describe('useAuthStore', () => {
       store.setSession(mockSession);
       store.setUser(
         makeUser({
-          preferences: { darkMode: false },
+          preferences: { darkMode: true },
           preferences_version: 'v5',
           profile_revision: 5,
         }),
       );
-      // First save: dark mode, conflicted with a remote write that already
-      // made the same change. The fresh snapshot has no llm at all.
-      const freshDark = {
+      // The LLM save itself conflicts; the refetch shows a REMOTE dark-mode
+      // change and still no stored llm subtree.
+      const fresh = {
         ...mockProfile,
-        preferences: { darkMode: true },
+        preferences: { darkMode: false },
         preferences_version: 'v6',
         profile_revision: 6,
       };
       mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
-      mockAuthService.getUserProfile
-        .mockResolvedValueOnce(freshDark)
-        .mockResolvedValueOnce({ ...freshDark });
-      expect(await store.updatePreferences({ darkMode: true })).toBe(true);
-      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
-
-      // Second save: Save Thinking on the llm-less snapshot; the replay must
-      // seed a COMPLETE llm object, not a partial one.
-      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
-      mockAuthService.getUserProfile.mockResolvedValueOnce({
-        ...freshDark,
-        preferences_version: 'v7',
-        profile_revision: 7,
-      });
+      mockAuthService.getUserProfile.mockResolvedValueOnce(fresh);
       mockAuthService.updateUserProfile.mockResolvedValueOnce({
         success: true,
         profile: {
           ...mockProfile,
           preferences: {
-            darkMode: true,
+            darkMode: false,
             llm: { thinking: { 'gemini-3.8-flash': 'high' }, defaultModel: { ...GOOGLE_PAIR } },
           },
-          preferences_version: 'v8',
-          profile_revision: 8,
+          preferences_version: 'v7',
+          profile_revision: 7,
         },
       });
       mockAuthService.getUserProfile.mockResolvedValueOnce({
         ...mockProfile,
         preferences: {
-          darkMode: true,
+          darkMode: false,
           llm: { thinking: { 'gemini-3.8-flash': 'high' }, defaultModel: { ...GOOGLE_PAIR } },
         },
-        preferences_version: 'v8',
-        profile_revision: 8,
+        preferences_version: 'v7',
+        profile_revision: 7,
       });
 
       expect(
@@ -1447,18 +1453,31 @@ describe('useAuthStore', () => {
         ),
       ).toBe(true);
 
-      const replay = mockAuthService.updateUserProfile.mock.calls[2]?.[1];
-      expect(replay?.preferences?.llm).toEqual({
+      // Exact first payload: the LLM save from a complete snapshot carries
+      // the marker and the CAS token.
+      expect(mockAuthService.updateUserProfile.mock.calls[0]?.[1]).toEqual({
+        preferences: {
+          darkMode: true,
+          llm: { thinking: { 'gemini-3.8-flash': 'high' }, defaultModel: GOOGLE_PAIR },
+        },
+        expected_preferences_version: 'v5',
+        llm_write_contract: 'complete-llm-v1',
+      });
+      // Exact replay payload: the seeded llm is COMPLETE and VALID while the
+      // concurrent remote dark-mode change survives untouched.
+      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toEqual({
+        preferences: {
+          darkMode: false,
+          llm: { thinking: { 'gemini-3.8-flash': 'high' }, defaultModel: GOOGLE_PAIR },
+        },
+        expected_preferences_version: 'v6',
+        llm_write_contract: 'complete-llm-v1',
+      });
+      expect(store.user?.preferences.llm).toEqual({
         thinking: { 'gemini-3.8-flash': 'high' },
         defaultModel: GOOGLE_PAIR,
       });
-      expect(replay).toMatchObject({
-        expected_preferences_version: 'v7',
-        llm_write_contract: 'complete-llm-v1',
-      });
-      expect(store.user?.preferences.llm).toMatchObject({
-        thinking: { 'gemini-3.8-flash': 'high' },
-      });
+      expect(store.user?.preferences.darkMode).toBe(false);
     });
 
     it('keeps a remote sibling change when replaying a stale snapshot leaf', async () => {
@@ -1495,10 +1514,17 @@ describe('useAuthStore', () => {
         profile_revision: 7,
       });
 
-      expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(true);
+      expect(await store.updatePreferences({ dailyGoal: 60, darkMode: false })).toBe(true);
 
-      // The untouched sibling keeps the remote value in the replay payload.
-      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toMatchObject({
+      // First PUT ships the whole stale snapshot view unchanged...
+      expect(mockAuthService.updateUserProfile.mock.calls[0]?.[1]).toEqual({
+        preferences: { dailyGoal: 60, darkMode: false },
+        expected_preferences_version: 'v5',
+      });
+      // ...the replay carries the submitted stale sibling's REMOTE value: the
+      // unchanged darkMode: false submission is not intent, so the remote
+      // darkMode: true survives.
+      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toEqual({
         preferences: { dailyGoal: 60, darkMode: true },
         expected_preferences_version: 'v6',
       });
@@ -1569,6 +1595,188 @@ describe('useAuthStore', () => {
       // The scalar retry did not rotate the preferences UUID.
       expect(store.user?.preferences_version).toBe('v6');
       expect(store.user?.preferences).toMatchObject(formPreferences);
+    });
+
+    it('retries only the scalar fields that actually changed when the form resends unchanged values', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          username: 'old-name',
+          avatar_url: 'same-pic',
+          native_language: 'en',
+          preferences: { dailyGoal: 30 },
+          preferences_version: 'v5',
+          profile_revision: 5,
+        }),
+      );
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
+      const fresh = {
+        ...mockProfile,
+        username: 'old-name',
+        avatar_url: 'same-pic',
+        native_language: 'en',
+        preferences: { dailyGoal: 60 },
+        preferences_version: 'v6',
+        profile_revision: 6,
+      };
+      mockAuthService.getUserProfile.mockResolvedValueOnce(fresh);
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: { ...fresh, username: 'new-name', profile_revision: 7 },
+      });
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...fresh,
+        username: 'new-name',
+        profile_revision: 7,
+      });
+
+      // A real profile form resubmits every scalar it renders, changed or not.
+      expect(
+        await store.updateProfile({
+          username: 'new-name',
+          avatar_url: 'same-pic',
+          native_language: 'en',
+          preferences: { dailyGoal: 60 },
+        }),
+      ).toBe(true);
+
+      // First PUT ships the whole form unchanged...
+      expect(mockAuthService.updateUserProfile.mock.calls[0]?.[1]).toEqual({
+        username: 'new-name',
+        avatar_url: 'same-pic',
+        native_language: 'en',
+        preferences: { dailyGoal: 60 },
+        expected_preferences_version: 'v5',
+      });
+      // ...but the scalar-only retry carries ONLY the field that changed
+      // against the pre-write snapshot: a remote avatar/native_language edit
+      // the form never touched cannot be overwritten.
+      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toEqual({
+        username: 'new-name',
+      });
+      expect(store.user?.username).toBe('new-name');
+      expect(store.user?.avatar_url).toBe('same-pic');
+    });
+
+    it('sends no second PUT when scalars are unchanged and all leaves are satisfied', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          username: 'same-name',
+          preferences: { dailyGoal: 30 },
+          preferences_version: 'v5',
+          profile_revision: 5,
+        }),
+      );
+      const fresh = {
+        ...mockProfile,
+        username: 'same-name',
+        preferences: { dailyGoal: 60 },
+        preferences_version: 'v6',
+        profile_revision: 6,
+      };
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
+      mockAuthService.getUserProfile
+        .mockResolvedValueOnce(fresh)
+        .mockResolvedValueOnce({ ...fresh });
+
+      expect(
+        await store.updateProfile({ username: 'same-name', preferences: { dailyGoal: 60 } }),
+      ).toBe(true);
+
+      // Nothing changed against the pre-write snapshot: no retry PUT at all.
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
+      expect(store.error).toBeNull();
+      expect(store.user?.preferences_version).toBe('v6');
+    });
+
+    it('replays the frozen composite values even when the submitted object mutates while the PUT is pending', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { dailyGoal: 30, llm: { thinking: {}, defaultModel: { ...OPENAI_PAIR } } },
+          preferences_version: 'v5',
+          profile_revision: 5,
+        }),
+      );
+      let resolvePut!: (_v: unknown) => void;
+      mockAuthService.updateUserProfile.mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolvePut = res;
+          }),
+      );
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: { ...mockProfile, preferences_version: 'v7', profile_revision: 7 },
+      });
+      const freshValues = {
+        ...mockProfile,
+        preferences: { dailyGoal: 30, llm: { thinking: {}, defaultModel: { ...OPENAI_PAIR } } },
+        preferences_version: 'v6',
+        profile_revision: 6,
+      };
+      mockAuthService.getUserProfile
+        .mockResolvedValueOnce(freshValues)
+        .mockResolvedValueOnce({ ...freshValues, preferences_version: 'v7', profile_revision: 7 });
+
+      const patch = {
+        dailyGoal: 60,
+        llm: { thinking: { 'gemini-3.8-flash': 'high' }, defaultModel: { ...GOOGLE_PAIR } },
+      };
+      const pending = store.updatePreferences({ ...patch });
+      // A caller holding the patch object keeps mutating it while the first
+      // PUT is in flight; the replay must carry the FROZEN values.
+      patch.llm.thinking['gemini-3.8-flash'] = 'low';
+      patch.llm.defaultModel.provider = 'anthropic';
+      patch.llm.defaultModel.model = 'rotated';
+      resolvePut({ success: false, status: 409 });
+
+      expect(await pending).toBe(true);
+      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]?.preferences?.llm).toEqual({
+        thinking: { 'gemini-3.8-flash': 'high' },
+        defaultModel: GOOGLE_PAIR,
+      });
+    });
+
+    it('refuses with the LLM reload message when an unmarked fresh default would hide the pending pair change', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { llm: { thinking: {}, defaultModel: { ...OPENAI_PAIR } } },
+          preferences_version: 'v5',
+          profile_revision: 5,
+        }),
+      );
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
+      // Unmarked refetch with NO stored llm: its effective default IS the
+      // desired Google pair, which would make the change look satisfied.
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: {},
+        preferences_version: 'v6',
+        profile_revision: 6,
+        preferences_read_contract: null,
+      });
+
+      expect(
+        await store.updatePreferences({
+          llm: { thinking: {}, defaultModel: { ...GOOGLE_PAIR } },
+        }),
+      ).toBe(false);
+
+      // The unmarked-LLM fence fires BEFORE the satisfied check: the save may
+      // not silently succeed (or report a plain overlap) without confirming.
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
+      expect(store.error).toBe('Reload the page before saving LLM settings.');
     });
 
     it('stops after a second conflict on the frozen replay', async () => {
@@ -2710,12 +2918,12 @@ describe('useAuthStore', () => {
         preferences_version: 'v1',
         profile_revision: 2,
       };
-      mockAuthService.getUserProfile.mockResolvedValueOnce(remoteWrite).mockResolvedValueOnce({
-        ...mockProfile,
-        preferences: { darkMode: true },
-        preferences_version: 'v2',
-        profile_revision: 3,
-      });
+      // The post-skip refresh observes the SAME server state the conflict
+      // refetch saw: the skip path wrote nothing, so no phantom writer is
+      // needed to explain the server state.
+      mockAuthService.getUserProfile
+        .mockResolvedValueOnce(remoteWrite)
+        .mockResolvedValueOnce({ ...remoteWrite });
       expect(
         await store.updatePreferences(() => {
           updaterCalls += 1;
@@ -2731,10 +2939,10 @@ describe('useAuthStore', () => {
         expected_preferences_version: 'v0',
       });
       // The refetched and refreshed snapshots converge the display onto the
-      // server state.
-      expect(store.user?.preferences).toMatchObject({ darkMode: true });
-      expect(store.user?.preferences_version).toBe('v2');
-      expect(store.user?.profile_revision).toBe(3);
+      // server state the no-write path actually left behind.
+      expect(store.user?.preferences).toMatchObject({ darkMode: false });
+      expect(store.user?.preferences_version).toBe('v1');
+      expect(store.user?.profile_revision).toBe(2);
     });
 
     it('does not overwrite a snapshot accepted while a no-profile save was in flight', async () => {
