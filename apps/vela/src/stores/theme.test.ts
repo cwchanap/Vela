@@ -16,6 +16,8 @@ vi.mock('quasar', () => ({
 
 const mockAuthStore = {
   user: null as null | { id: string; preferences?: Record<string, unknown> },
+  sessionGeneration: 0,
+  error: null as string | null,
   updatePreferences: vi.fn(),
 };
 
@@ -44,6 +46,8 @@ describe('useThemeStore', () => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
     mockAuthStore.user = null;
+    mockAuthStore.sessionGeneration = 0;
+    mockAuthStore.error = null;
     mockLocalStorage.has.mockReturnValue(false);
     mockLocalStorage.getItem.mockReturnValue(null);
   });
@@ -209,6 +213,86 @@ describe('useThemeStore', () => {
       mockAuthStore.user = { id: 'user-1' };
       mockAuthStore.updatePreferences.mockResolvedValue(false);
       expect(await useThemeStore().saveToUserPreferences()).toBe(false);
+    });
+
+    // R26: the refused-save restore must not overwrite a newer user re-toggle
+    // and must not fire across a session change. The auth $subscribe in
+    // boot/main.ts is simulated by calling syncWithUserPreferences next to the
+    // user.preferences update, mirroring the real refusal sequence.
+    it('keeps a newer re-toggle when a failed save has no synced change', async () => {
+      const { useThemeStore } = await import('./theme');
+      mockAuthStore.user = { id: 'user-1' }; // no synced darkMode snapshot
+      let resolveSave: ((_ok: boolean) => void) | undefined;
+      mockAuthStore.updatePreferences.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveSave = resolve;
+          }),
+      );
+      const store = useThemeStore();
+      store.setDarkMode(true); // submitted dark
+      const pending = store.saveToUserPreferences();
+      store.toggle(); // user re-toggles to light while the save is pending
+      expect(store.darkMode).toBe(false);
+      mockAuthStore.error = 'An unexpected error occurred during profile update';
+      resolveSave?.(false);
+      await pending;
+      expect(store.darkMode).toBe(false); // the user's newer choice stays
+    });
+
+    it('restores the submitted draft when a refused save installs the remote value', async () => {
+      const { useThemeStore } = await import('./theme');
+      mockAuthStore.user = { id: 'user-1', preferences: {} };
+      const store = useThemeStore();
+      store.setDarkMode(true); // submitted dark
+      mockAuthStore.updatePreferences.mockImplementation(async () => {
+        // Simulated refusal path in auth: the refreshed remote profile lands
+        // (darkMode false), the $subscribe sync installs it, and the save
+        // reports refusal with the conflict error.
+        mockAuthStore.user = { id: 'user-1', preferences: { darkMode: false } };
+        mockAuthStore.error = 'Settings changed elsewhere.';
+        store.syncWithUserPreferences(false);
+        return false;
+      });
+      expect(await store.saveToUserPreferences()).toBe(false);
+      expect(store.darkMode).toBe(true); // submitted draft restored
+    });
+
+    it('does not restore when the session generation changes while pending', async () => {
+      const { useThemeStore } = await import('./theme');
+      mockAuthStore.user = { id: 'user-1', preferences: {} };
+      const store = useThemeStore();
+      store.setDarkMode(true); // submitted dark
+      let resolveSave: ((_ok: boolean) => void) | undefined;
+      mockAuthStore.updatePreferences.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveSave = resolve;
+          }),
+      );
+      const pending = store.saveToUserPreferences();
+      // The remote refusal sync lands, then the session changes (sign-out or
+      // account switch) before the save settles.
+      mockAuthStore.user = { id: 'user-1', preferences: { darkMode: false } };
+      store.syncWithUserPreferences(false);
+      mockAuthStore.sessionGeneration += 1;
+      mockAuthStore.error = 'Settings changed elsewhere.';
+      resolveSave?.(false);
+      await pending;
+      expect(store.darkMode).toBe(false); // session changed → no restore
+    });
+
+    it('does not restore on a successful save', async () => {
+      const { useThemeStore } = await import('./theme');
+      mockAuthStore.user = { id: 'user-1', preferences: {} };
+      mockAuthStore.updatePreferences.mockImplementation(async () => {
+        mockAuthStore.user = { id: 'user-1', preferences: { darkMode: true } };
+        return true;
+      });
+      const store = useThemeStore();
+      store.setDarkMode(true);
+      expect(await store.saveToUserPreferences()).toBe(true);
+      expect(store.darkMode).toBe(true); // success path: no restore, sync normal
     });
   });
 });
