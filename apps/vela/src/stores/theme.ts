@@ -5,6 +5,11 @@ import { useAuthStore } from './auth';
 
 const THEME_STORAGE_KEY = 'vela-dark-mode';
 
+// R29: bumped ONLY by the user-facing setDarkMode. Distinguishes a local user
+// edit from an auth-driven sync so a failed-save restore cannot overwrite a
+// newer local toggle.
+let localEditEpoch = 0;
+
 export const useThemeStore = defineStore('theme', () => {
   // State
   const darkMode = ref<boolean>(false);
@@ -15,10 +20,17 @@ export const useThemeStore = defineStore('theme', () => {
   const themeLabel = computed(() => (darkMode.value ? 'Dark' : 'Light'));
 
   // Actions
-  const setDarkMode = (enabled: boolean) => {
+  // Applies a value without marking it as a user edit (no epoch bump): used
+  // by init, the auth-driven sync, and the failed-save restore.
+  const applyDarkMode = (enabled: boolean) => {
     darkMode.value = enabled;
     Dark.set(enabled);
     LocalStorage.set(THEME_STORAGE_KEY, enabled);
+  };
+
+  const setDarkMode = (enabled: boolean) => {
+    localEditEpoch += 1;
+    applyDarkMode(enabled);
   };
 
   const toggle = () => {
@@ -49,7 +61,7 @@ export const useThemeStore = defineStore('theme', () => {
       darkModePreference = window.matchMedia('(prefers-color-scheme: dark)').matches;
     }
 
-    setDarkMode(darkModePreference);
+    applyDarkMode(darkModePreference);
     initialized.value = true;
   };
 
@@ -58,7 +70,7 @@ export const useThemeStore = defineStore('theme', () => {
    */
   const syncWithUserPreferences = (darkModePreference: boolean | undefined) => {
     if (darkModePreference !== undefined) {
-      setDarkMode(darkModePreference);
+      applyDarkMode(darkModePreference);
     }
   };
 
@@ -71,24 +83,24 @@ export const useThemeStore = defineStore('theme', () => {
     if (authStore.user) {
       const submitted = darkMode.value;
       const generation = authStore.sessionGeneration;
+      const editEpoch = localEditEpoch;
       const ok = await authStore.updatePreferences({ darkMode: submitted });
-      // R23/R26: a refused save (conflict/refusal) re-syncs the toggle to the
-      // remote value through the auth $subscribe in boot/main.ts. That sync
-      // lands within the current scheduler flush, so after nextTick the
+      // R23/R26/R29: a refused save (conflict/refusal) re-syncs the toggle to
+      // the remote value through the auth $subscribe in boot/main.ts. That
+      // sync lands within the current scheduler flush, so after nextTick the
       // submitted draft can be restored. Restore only when the session is
-      // unchanged and the local toggle still equals the value the auth sync
-      // installed — a newer user re-toggle (≠ synced) is left alone, and a
-      // session change while pending restores nothing. A failure without an
-      // error message or synced snapshot needs no restore.
+      // unchanged and the user has not edited since submission — the edit
+      // epoch is the sole user-edit signal, so a newer local re-toggle (even
+      // one equal to the saved value) is left alone. A failure without an
+      // error message needs no restore.
       if (!ok && authStore.error) {
         await nextTick();
-        const synced = authStore.user?.preferences?.darkMode;
         if (
           generation === authStore.sessionGeneration &&
-          darkMode.value === synced &&
-          synced !== submitted
+          localEditEpoch === editEpoch &&
+          darkMode.value !== submitted
         ) {
-          setDarkMode(submitted);
+          applyDarkMode(submitted);
         }
       }
       return ok;
