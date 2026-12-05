@@ -728,6 +728,34 @@ describe('Profiles Route', () => {
     expect(mockProfilesDb.update).not.toHaveBeenCalled();
   });
 
+  test('PUT /update reports committed success when the committed projection fails JSON serialization', async () => {
+    // Distinct from the undecodable-revision case: here the revision is valid
+    // and sanitization passes, but a stored non-JSON value (a large integer
+    // the DynamoDB SDK decodes as bigint) makes Hono's JSON serialization
+    // throw. The write is committed, so the response must stay a success
+    // without a profile instead of a 500 after the fact.
+    const errorCalls: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errorCalls.push(args.map(serializeLogArg).join(' '));
+    });
+    let res: Response;
+    try {
+      mockProfilesDb.update.mockResolvedValueOnce({
+        user_id: 'test-user',
+        username: 'new-name',
+        total_experience: BigInt(2) ** 70n,
+        profile_revision: 4,
+      });
+      res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(res.status).toBe(200);
+    // Exactly { success: true }: the committed save is never reported failed.
+    expect(await res.json()).toEqual({ success: true });
+    expect(errorCalls).toEqual(['Committed profile response serialization failed']);
+  });
+
   test('PUT /update reports committed success when the update resolves undefined', async () => {
     // Spy on console.error only: the route factory's own console.log noise is
     // not part of this contract. The captured calls must be exactly one fixed
