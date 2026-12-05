@@ -186,6 +186,8 @@ describe('Profiles Route', () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { success: boolean };
     expect(body.success).toBe(true);
+    // The success response is pre-serialized with an explicit content type.
+    expect(res.headers.get('content-type')).toBe('application/json; charset=UTF-8');
   });
 
   test('PUT /update returns 403 when user_id does not match', async () => {
@@ -754,6 +756,37 @@ describe('Profiles Route', () => {
     // Exactly { success: true }: the committed save is never reported failed.
     expect(await res.json()).toEqual({ success: true });
     expect(errorCalls).toEqual(['Committed profile response serialization failed']);
+  });
+
+  test('PUT /update reports committed success when the stored preferences getter throws', async () => {
+    // A committed profile whose preferences accessor throws must not turn the
+    // already-durable save into a 500: the post-commit boundary answers with a
+    // success without a profile and one fixed, payload-free diagnostic.
+    const errorCalls: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errorCalls.push(args.map(serializeLogArg).join(' '));
+    });
+    let res: Response;
+    try {
+      const committed: Record<string, unknown> = {
+        user_id: 'test-user',
+        username: 'new-name',
+        profile_revision: 4,
+      };
+      Object.defineProperty(committed, 'preferences', {
+        enumerable: true,
+        get() {
+          throw new Error('preferences accessor boom');
+        },
+      });
+      mockProfilesDb.update.mockResolvedValueOnce(committed);
+      res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ success: true });
+    expect(errorCalls).toEqual(['Committed profile response construction failed']);
   });
 
   test('PUT /update reports committed success when the update resolves undefined', async () => {
