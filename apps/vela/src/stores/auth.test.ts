@@ -1385,6 +1385,46 @@ describe('useAuthStore', () => {
       expect(store.user?.preferences_version).toBe('v6');
     });
 
+    it('sends nothing when only an undefined scalar remained after a satisfied replay (R22)', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { dailyGoal: 30 },
+          preferences_version: 'v5',
+          profile_revision: 5,
+          username: 'kept-name',
+        }),
+      );
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
+      // The remote already carries the desired dailyGoal, and the submitted
+      // form scalar is `username: undefined` (empty input) — nothing to
+      // replay, so no second PUT may bump the revision.
+      const fresh = {
+        ...mockProfile,
+        preferences: { dailyGoal: 60 },
+        preferences_version: 'v6',
+        profile_revision: 6,
+      };
+      mockAuthService.getUserProfile
+        .mockResolvedValueOnce(fresh)
+        .mockResolvedValueOnce({ ...fresh });
+
+      expect(
+        await store.updateProfile({ username: undefined, preferences: { dailyGoal: 60 } }),
+      ).toBe(true);
+
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
+      // The FIRST PUT is unchanged: profileFields ship as submitted, and
+      // JSON drops the undefined username on the wire.
+      expect(mockAuthService.updateUserProfile.mock.calls[0][1]).toMatchObject({
+        preferences: { dailyGoal: 60 },
+        expected_preferences_version: 'v5',
+      });
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 60 });
+    });
+
     it.each([
       ['a model-only remote change', { provider: 'google', model: 'gemini-3.9-pro' }],
       ['a provider-only remote change', { provider: 'openai', model: 'gemini-3.8-flash' }],

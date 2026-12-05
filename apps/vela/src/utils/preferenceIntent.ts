@@ -325,11 +325,16 @@ export const planRetry = (input: {
   const changedScalars: Record<string, unknown> = {};
   for (const key of RETRY_SCALAR_KEYS) {
     if (!Object.hasOwn(submittedScalars, key)) continue;
+    const submitted = readOwn(submittedScalars, key);
+    // R22: JSON.stringify drops undefined values, so a submitted undefined
+    // scalar (e.g. an empty username input) never reached the wire on the
+    // first PUT and is not intent for the replay.
+    if (submitted === undefined) continue;
     // R19: originals are read own-property only (an inherited value is
     // absent → changed) and the payload is written as own data so an
     // inherited setter cannot intercept.
-    if (!isSameJsonValue(readOwn(submittedScalars, key), readOwn(originalScalars, key))) {
-      defineOwn(changedScalars, key, readOwn(submittedScalars, key));
+    if (!isSameJsonValue(submitted, readOwn(originalScalars, key))) {
+      defineOwn(changedScalars, key, submitted);
     }
   }
   if (outstanding.length === 0) {
