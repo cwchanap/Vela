@@ -70,16 +70,26 @@ export const useThemeStore = defineStore('theme', () => {
 
     if (authStore.user) {
       const submitted = darkMode.value;
+      const generation = authStore.sessionGeneration;
       const ok = await authStore.updatePreferences({ darkMode: submitted });
-      // R23: a refused save (conflict/refusal) re-syncs the toggle to the
+      // R23/R26: a refused save (conflict/refusal) re-syncs the toggle to the
       // remote value through the auth $subscribe in boot/main.ts. That sync
       // lands within the current scheduler flush, so after nextTick the
-      // submitted draft can be restored. A failure without an error message
-      // (e.g. a session change) or a network failure with no synced snapshot
-      // needs no restore.
+      // submitted draft can be restored. Restore only when the session is
+      // unchanged and the local toggle still equals the value the auth sync
+      // installed — a newer user re-toggle (≠ synced) is left alone, and a
+      // session change while pending restores nothing. A failure without an
+      // error message or synced snapshot needs no restore.
       if (!ok && authStore.error) {
         await nextTick();
-        if (darkMode.value !== submitted) setDarkMode(submitted);
+        const synced = authStore.user?.preferences?.darkMode;
+        if (
+          generation === authStore.sessionGeneration &&
+          darkMode.value === synced &&
+          synced !== submitted
+        ) {
+          setDarkMode(submitted);
+        }
       }
       return ok;
     }
