@@ -68,7 +68,9 @@ const saveThemeToProfile = async () => {
   } else {
     Notify.create({
       type: 'negative',
-      message: 'Failed to save theme preference',
+      // A refusal/conflict sets the store's reload-or-resave wording; the
+      // generic text only covers failures that set no error message.
+      message: authStore.error || 'Failed to save theme preference',
       position: 'top',
     });
   }
