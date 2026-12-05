@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { ref, computed } from 'vue';
+import { ref, computed, nextTick } from 'vue';
 import { Dark, LocalStorage } from 'quasar';
 import { useAuthStore } from './auth';
 
@@ -69,9 +69,19 @@ export const useThemeStore = defineStore('theme', () => {
     const authStore = useAuthStore();
 
     if (authStore.user) {
-      return await authStore.updatePreferences({
-        darkMode: darkMode.value,
-      });
+      const submitted = darkMode.value;
+      const ok = await authStore.updatePreferences({ darkMode: submitted });
+      // R23: a refused save (conflict/refusal) re-syncs the toggle to the
+      // remote value through the auth $subscribe in boot/main.ts. That sync
+      // lands within the current scheduler flush, so after nextTick the
+      // submitted draft can be restored. A failure without an error message
+      // (e.g. a session change) or a network failure with no synced snapshot
+      // needs no restore.
+      if (!ok && authStore.error) {
+        await nextTick();
+        if (darkMode.value !== submitted) setDarkMode(submitted);
+      }
+      return ok;
     }
     return false;
   };

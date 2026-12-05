@@ -19,6 +19,12 @@ vi.mock('../services/ttsService', () => ({
   clearAudioUrlCache: mockClearAudioUrlCache,
 }));
 
+// Only the theme store touches Quasar in this file's import graph.
+vi.mock('quasar', () => ({
+  Dark: { set: vi.fn() },
+  LocalStorage: { set: vi.fn(), has: vi.fn(() => false), getItem: vi.fn(() => null) },
+}));
+
 const mockQueryClient = {
   getQueryState: vi.fn(() => null),
   getQueryData: vi.fn(() => null),
@@ -3450,6 +3456,76 @@ describe('useAuthStore', () => {
       store.setUser(makeUser());
       const result = await store.updateStreak();
       expect(result).toBe(false);
+    });
+  });
+
+  describe('theme conflict draft preservation (HPA-824, R23)', () => {
+    const THEME_CONFLICT_MESSAGE =
+      'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.';
+
+    it('restores the submitted toggle after a refused save re-syncs it to the remote value', async () => {
+      const { useAuthStore } = await import('./auth');
+      const { useThemeStore } = await import('./theme');
+      const store = useAuthStore();
+      const themeStore = useThemeStore();
+      store.setSession(mockSession);
+      // No stored darkMode; the local draft toggles dark mode on.
+      store.setUser(
+        makeUser({
+          preferences: {},
+          preferences_version: 'v5',
+          profile_revision: 5,
+        }),
+      );
+      themeStore.setDarkMode(true);
+
+      // Mirror the $subscribe sync in boot/main.ts: apply the saved darkMode
+      // whenever the user identity or the saved preference changes.
+      let lastSyncedUserId: string | null = null;
+      let lastSyncedDarkMode: boolean | undefined = undefined;
+      store.$subscribe((_mutation, state) => {
+        const currentUserId = state.user ? (state.user.id ?? '__authenticated__') : null;
+        const currentDarkMode = state.user?.preferences?.darkMode;
+        if (currentUserId !== lastSyncedUserId || currentDarkMode !== lastSyncedDarkMode) {
+          lastSyncedUserId = currentUserId;
+          lastSyncedDarkMode = currentDarkMode;
+          if (currentDarkMode !== undefined) {
+            themeStore.syncWithUserPreferences(currentDarkMode);
+          }
+        }
+      });
+
+      // Tab A saved darkMode:false; stale tab B tries true → 409 → the
+      // refetch installs remote false and the replay refuses (third-value
+      // overlap on the darkMode leaf).
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { darkMode: false },
+        preferences_version: 'v6',
+        profile_revision: 6,
+      });
+
+      expect(await themeStore.saveToUserPreferences()).toBe(false);
+
+      // The auth-driven sync flipped the toggle to the remote false during
+      // the conflict handling; the refusal restores the submitted draft.
+      expect(store.error).toBe(THEME_CONFLICT_MESSAGE);
+      expect(themeStore.darkMode).toBe(true);
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not restore when a save fails without an auth error message', async () => {
+      const { useAuthStore } = await import('./auth');
+      const { useThemeStore } = await import('./theme');
+      const store = useAuthStore();
+      const themeStore = useThemeStore();
+      store.clearAuth();
+      themeStore.setDarkMode(true);
+
+      // No user: the save returns false before any auth interaction.
+      expect(await themeStore.saveToUserPreferences()).toBe(false);
+      expect(themeStore.darkMode).toBe(true);
     });
   });
 
