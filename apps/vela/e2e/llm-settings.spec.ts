@@ -836,11 +836,16 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
     await conflict;
 
     await secondTab.setViewportSize({ width: 375, height: 812 });
-    await expect(
-      secondTab.getByText(
+    // Delivery acceptance is scoped to the negative Notify itself, captured
+    // AFTER Quasar's slide-in transition settles (opacity 1 and fully in
+    // frame at 375px).
+    const conflictNotify = secondTab.locator('.q-notification.negative').filter({
+      hasText:
         'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.',
-      ),
-    ).toBeVisible();
+    });
+    await expect(conflictNotify).toBeVisible();
+    await expect(conflictNotify).toHaveCSS('opacity', '1');
+    await expect(conflictNotify).toBeInViewport();
     // The Notify only appears after the replay decision, so exactly one PUT
     // (the refused attempt) left this tab: no automatic second PUT.
     expect(putsFromSecondTab).toBe(1);
@@ -869,6 +874,42 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
     // Exactly two PUTs left tab B in total: the refusal and the explicit resave.
     expect(putsFromSecondTab).toBe(2);
     await secondTab.close();
+  });
+
+  test('rejects a client-supplied profile_revision in the synthetic profile API', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    // Mirrors the real API's reserved-field rejection: profile_revision is
+    // server-owned, so POST and PUT carrying one are 400s that never create
+    // or mutate the profile.
+    apiMock.seedProfile(SYNTHETIC_USER_A);
+    await gotoSettings(page);
+    const before = apiMock.profiles.get(SYNTHETIC_USER_A.userId);
+
+    const statuses = await page.evaluate(
+      async ([auth, userId]) => {
+        const create = await fetch('/api/profiles/create', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
+          body: JSON.stringify({ user_id: userId, profile_revision: 7 }),
+        });
+        const update = await fetch('/api/profiles/update', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
+          body: JSON.stringify({ user_id: userId, username: 'hijacked', profile_revision: 7 }),
+        });
+        return [create.status, update.status];
+      },
+      [apiMock.expectedAuthorization, SYNTHETIC_USER_A.userId] as const,
+    );
+
+    expect(statuses).toEqual([400, 400]);
+    // Nothing was created or mutated, and the rejected PUT was never logged.
+    const after = apiMock.profiles.get(SYNTHETIC_USER_A.userId);
+    expect(after?.profile_revision).toBe(before?.profile_revision);
+    expect(after?.username).toBe(before?.username);
+    expect(apiMock.profilePuts).toHaveLength(0);
   });
 
   test('should refuse editable LLM forms when the profile read has no contract', async ({
