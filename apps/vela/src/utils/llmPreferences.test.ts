@@ -37,5 +37,9 @@ describe('llmPreferences utils', () => {
     expect(isLlmPreferences({ thinking: {}, defaultModel: { provider: 'nope', model: 'm' } })).toBe(
       false,
     );
+    expect(
+      isLlmPreferences({ thinking: [], defaultModel: { provider: 'google', model: 'm' } }),
+    ).toBe(false);
+    expect(isLlmPreferences({ thinking: {}, defaultModel: [] })).toBe(false);
   });
 });
