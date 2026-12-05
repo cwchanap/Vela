@@ -311,10 +311,9 @@ function runLocalFixture() {
     test('claimUsername increments the revision through the real conditional write', async () => {
       // Cast narrows away the committed-without-projection sentinel: this
       // scenario must return a usable projection or the assertions below fail.
-      const result = (await profilesDb.claimUsername(USER_ID, 'revision-e2e')) as Record<
-        string,
-        any
-      > | null;
+      const result = (await profilesDb.claimUsername(USER_ID, 'revision-e2e', {
+        readCommitted: true,
+      })) as Record<string, any> | null;
       expect(result?.username).toBe('revision-e2e');
       expect(result?.profile_revision).toBe(4);
       expect((await storedRow())?.profile_revision).toBe(4);

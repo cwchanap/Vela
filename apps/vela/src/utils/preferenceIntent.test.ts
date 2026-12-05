@@ -65,6 +65,27 @@ describe('freezePreferenceIntent', () => {
     ).toEqual([{ path: ['dailyGoal'], original: 30, desired: 60 }]);
   });
 
+  it('freezes an unchanged scalar key as intent only when the patch shape opts in', () => {
+    expect(
+      freezePreferenceIntent(
+        { darkMode: false },
+        { darkMode: false },
+        { unchangedScalarKeysAreIntent: true },
+      ),
+    ).toEqual([{ path: ['darkMode'], original: false, desired: false }]);
+    expect(freezePreferenceIntent({ darkMode: false }, { darkMode: false })).toEqual([]);
+  });
+
+  it('does not freeze an unchanged composite key as wholesale intent', () => {
+    expect(
+      freezePreferenceIntent(
+        { notifications: { a: 1 } },
+        { notifications: { a: 1 } },
+        { unchangedScalarKeysAreIntent: true },
+      ),
+    ).toEqual([]);
+  });
+
   it('yields no leaf for a submitted null thinking override that is already absent', () => {
     expect(
       freezePreferenceIntent(
@@ -258,6 +279,26 @@ describe('planRetry', () => {
       llmWriteContract: true,
       scalars: {},
     });
+  });
+
+  it('refuses the replay when merged thinking overrides exceed the API cap', () => {
+    const remoteThinking = Object.fromEntries(
+      Array.from({ length: 128 }, (_, index) => [`remote-${index}`, 'low']),
+    );
+    const leaves = freezePreferenceIntent(
+      { llm: { thinking: { 'm-new': 'high' }, defaultModel: { ...GOOGLE_PAIR } } },
+      { llm: { thinking: {}, defaultModel: { ...GOOGLE_PAIR } } },
+    );
+    expect(
+      planRetry(
+        planInput({
+          leaves,
+          freshPreferences: {
+            llm: { thinking: remoteThinking, defaultModel: { ...GOOGLE_PAIR } },
+          },
+        }),
+      ),
+    ).toEqual({ kind: 'refuse', message: CONFLICT_MESSAGE });
   });
 
   it('omits llm from the replay payload when only non-llm leaves are outstanding', () => {

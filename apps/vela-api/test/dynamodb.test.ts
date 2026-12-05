@@ -479,7 +479,9 @@ describe('DynamoDB Operations', () => {
         Item: { user_id: mockUserId, ...updatedAttrs, profile_revision: 1 },
       });
 
-      const result = await profiles.update(mockUserId, updatedAttrs);
+      const result = await profiles.update(mockUserId, updatedAttrs, undefined, {
+        readCommitted: true,
+      });
 
       expect(mockUpdateCommand).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -494,6 +496,22 @@ describe('DynamoDB Operations', () => {
       expect(readCommand.ConsistentRead).toBe(true);
       expect(readCommand.Key).toEqual({ user_id: mockUserId });
       expect(readCommand.TableName).toBe('vela-profiles');
+    });
+
+    test('update does not pay for a committed projection read unless requested', async () => {
+      mockSend.mockResolvedValueOnce({});
+      await expect(
+        profiles.update(mockUserId, { email: 'new@example.com' }),
+      ).resolves.toBeUndefined();
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockGetCommand).not.toHaveBeenCalled();
+    });
+
+    test('claimUsername does not pay for a committed projection read unless requested', async () => {
+      mockSend.mockResolvedValueOnce({});
+      await expect(profiles.claimUsername(mockUserId, 'oauth-name')).resolves.toBeUndefined();
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockGetCommand).not.toHaveBeenCalled();
     });
 
     test('guards preference replacement with its version and rotates the version', async () => {
@@ -631,9 +649,11 @@ describe('DynamoDB Operations', () => {
       mockSend.mockRejectedValueOnce(
         new TypeError('9007199254740993.5 is not a number this client can decode'),
       );
-      await expect(profiles.update(mockUserId, { email: 'new@example.com' })).resolves.toBe(
-        COMMITTED_WITHOUT_PROJECTION,
-      );
+      await expect(
+        profiles.update(mockUserId, { email: 'new@example.com' }, undefined, {
+          readCommitted: true,
+        }),
+      ).resolves.toBe(COMMITTED_WITHOUT_PROJECTION);
       expect(mockSend).toHaveBeenCalledTimes(2);
     });
 
@@ -644,9 +664,9 @@ describe('DynamoDB Operations', () => {
       mockSend.mockRejectedValueOnce(
         new TypeError('9007199254740993.5 is not a number this client can decode'),
       );
-      await expect(profiles.claimUsername(mockUserId, 'oauth-name')).resolves.toBe(
-        COMMITTED_WITHOUT_PROJECTION,
-      );
+      await expect(
+        profiles.claimUsername(mockUserId, 'oauth-name', { readCommitted: true }),
+      ).resolves.toBe(COMMITTED_WITHOUT_PROJECTION);
     });
 
     test('a service-side ValidationException from a nonnumeric ADD stays a pre-commit write failure', async () => {

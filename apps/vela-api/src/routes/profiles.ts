@@ -60,7 +60,7 @@ const UpdateProfileSchema = z.preprocess(
  * status. Returns plain objects so the caller controls serialization.
  */
 const buildProfileUpdateResponse = (
-  updatedProfile: Profile | typeof COMMITTED_WITHOUT_PROJECTION | null,
+  updatedProfile: Profile | typeof COMMITTED_WITHOUT_PROJECTION | null | undefined,
 ): { success: true; profile?: Profile } => {
   // The db layer reports a committed write whose projection could not be
   // rebuilt as the COMMITTED_WITHOUT_PROJECTION sentinel; a missing projection
@@ -68,11 +68,11 @@ const buildProfileUpdateResponse = (
   // durable: report success without a profile rather than a failed save or raw
   // data. (A legitimately empty object falls through to the revision check,
   // which rejects it.)
-  if (
-    updatedProfile === COMMITTED_WITHOUT_PROJECTION ||
-    updatedProfile == null ||
-    !isValidProfileRevision(updatedProfile.profile_revision)
-  ) {
+  if (updatedProfile === COMMITTED_WITHOUT_PROJECTION || updatedProfile == null) {
+    console.error('Committed profile projection is unavailable');
+    return { success: true };
+  }
+  if (!isValidProfileRevision(updatedProfile.profile_revision)) {
     console.error('Committed profile revision is invalid');
     return { success: true };
   }
@@ -260,11 +260,16 @@ const createProfilesRoute = (env: Env) => {
 
         // Add updated_at timestamp
         const timestampedUpdates = { ...updates, updated_at: new Date().toISOString() };
-        let updated: Profile | typeof COMMITTED_WITHOUT_PROJECTION | null;
+        let updated: Profile | typeof COMMITTED_WITHOUT_PROJECTION | null | undefined;
         try {
-          updated = updates.preferences
-            ? await profilesDB.update(user_id, timestampedUpdates, expected_preferences_version)
-            : await profilesDB.update(user_id, timestampedUpdates);
+          updated = await profilesDB.update(
+            user_id,
+            timestampedUpdates,
+            expected_preferences_version,
+            {
+              readCommitted: true,
+            },
+          );
         } catch (e) {
           // The 409/500 mapping applies ONLY to the update call's own throw.
           if (e instanceof Error && e.name === 'ConditionalCheckFailedException') {

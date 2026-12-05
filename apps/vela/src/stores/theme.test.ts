@@ -198,7 +198,10 @@ describe('useThemeStore', () => {
       const store = useThemeStore();
       store.setDarkMode(true);
       expect(await store.saveToUserPreferences()).toBe(true);
-      expect(mockAuthStore.updatePreferences).toHaveBeenCalledWith({ darkMode: true });
+      expect(mockAuthStore.updatePreferences).toHaveBeenCalledWith(
+        { darkMode: true },
+        { unchangedScalarKeysAreIntent: true },
+      );
     });
 
     it('does nothing when no user', async () => {

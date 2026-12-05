@@ -40,6 +40,7 @@ vi.mock('../boot/query', () => ({
 
 vi.mock('@vela/common', () => ({
   PREFERENCES_READ_CONTRACT: 'complete-llm-v1',
+  MAX_LLM_THINKING_OVERRIDES: 128,
   LLM_PROVIDERS: ['google', 'openai'],
   LLM_PROVIDER_REGISTRY: {
     google: { defaultModel: 'gemini-3.8-flash', models: [] },
@@ -1373,6 +1374,35 @@ describe('useAuthStore', () => {
       expect(store.user?.preferences).toMatchObject({ dailyGoal: 90 });
     });
 
+    it('refuses a false-success skip when an explicit object patch matches the stale baseline but differs remotely', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { darkMode: false },
+          preferences_version: 'v5',
+          profile_revision: 5,
+        }),
+      );
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
+      const fresh = {
+        ...mockProfile,
+        preferences: { darkMode: true },
+        preferences_version: 'v6',
+        profile_revision: 6,
+      };
+      mockAuthService.getUserProfile.mockResolvedValueOnce(fresh);
+
+      expect(
+        await store.updatePreferences({ darkMode: false }, { unchangedScalarKeysAreIntent: true }),
+      ).toBe(false);
+
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
+      expect(store.error).toBe(PREFERENCES_CONFLICT_MESSAGE);
+      expect(store.user?.preferences).toMatchObject({ darkMode: true });
+    });
+
     it('refuses the replay when the remote kept a leaf the patch deletes', async () => {
       const { useAuthStore } = await import('./auth');
       const store = useAuthStore();
@@ -2312,6 +2342,42 @@ describe('useAuthStore', () => {
   });
 
   describe('profile revision ordering (HPA-824)', () => {
+    it('treats repeated revisionless rollback reads as last-read-wins until numbered responses return', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 30 },
+        preferences_version: 'v5',
+        profile_revision_unavailable: true,
+        preferences_read_contract: null,
+      });
+      await store.loadUserProfile('user-123');
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
+
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 45 },
+        preferences_version: 'v6',
+        profile_revision_unavailable: true,
+        preferences_read_contract: null,
+      });
+      await store.loadUserProfile('user-123');
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 45 });
+
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 60 },
+        preferences_version: 'v7',
+        profile_revision: 1,
+      });
+      await store.loadUserProfile('user-123');
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 60 });
+      expect(store.user?.profile_revision).toBe(1);
+      expect(store.user?.profile_revision_unavailable).toBeUndefined();
+    });
+
     describe('compareProfileRevisions', () => {
       it('accepts any snapshot when nothing is tracked and orders revisions', async () => {
         const { compareProfileRevisions } = await import('./auth');
@@ -3145,6 +3211,27 @@ describe('useAuthStore', () => {
       expect(store.error).toBe('Settings changed elsewhere. Please try saving again.');
       expect(store.error).not.toBe('An unexpected error occurred during profile update');
       // No silent drop: exactly one PUT, no replay.
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses sign-in guidance when the conflict refetch fails for authentication', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { darkMode: false },
+          preferences_version: 'v5',
+          profile_revision: 5,
+        }),
+      );
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
+      mockAuthService.getUserProfile.mockRejectedValueOnce(
+        Object.assign(new Error('expired'), { status: 401 }),
+      );
+
+      expect(await store.updatePreferences({ darkMode: true })).toBe(false);
+      expect(store.error).toBe('Your session cannot save settings. Please sign in again.');
       expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
     });
 
