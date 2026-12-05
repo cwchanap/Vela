@@ -438,56 +438,68 @@ describe('AuthService', () => {
       expect(result?.profile_revision).toBe(3);
     });
 
-    it('strips the read-contract marker when a response carries no preferences', async () => {
+    it('rejects a GET projection that carries no preferences at all', async () => {
       vi.mocked(fetchAuthSession).mockResolvedValue({
         tokens: {
           idToken: { toString: () => 'id-token' } as any,
           accessToken: { toString: () => 'token' } as any,
         },
       } as any);
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: vi.fn().mockResolvedValue({
-          profile: {
-            user_id: 'user-123',
-            preferences_read_contract: 'complete-llm-v1',
-            profile_revision: 3,
-          },
-        }),
-      });
-
-      const result = await authService.getUserProfile('user-123');
-      // A projection with no preference values cannot prove a complete read.
-      expect(result?.preferences_read_contract).toBeNull();
-      expect(result?.preferences).toEqual({});
-      expect(result?.profile_revision).toBe(3);
-    });
-
-    it('treats a null or non-object preferences value as absent when stripping the marker', async () => {
-      vi.mocked(fetchAuthSession).mockResolvedValue({
-        tokens: {
-          idToken: { toString: () => 'id-token' } as any,
-          accessToken: { toString: () => 'token' } as any,
-        },
-      } as any);
-      for (const malformedPreferences of [null, ['dailyGoal', 30], 'dailyGoal=30']) {
-        mockFetch.mockResolvedValueOnce({
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const warnings: unknown[][] = [];
+      warnSpy.mockImplementation((...args: unknown[]) => warnings.push(args));
+      try {
+        mockFetch.mockResolvedValue({
           ok: true,
           json: vi.fn().mockResolvedValue({
             profile: {
               user_id: 'user-123',
-              preferences: malformedPreferences,
               preferences_read_contract: 'complete-llm-v1',
-              profile_revision: 4,
+              profile_revision: 3,
             },
           }),
         });
-        const result = await authService.getUserProfile('user-123');
-        // An explicit JSON null (or array/scalar) is as value-less as an
-        // absent key: the marker must not survive normalization.
-        expect(result?.preferences_read_contract).toBeNull();
-        expect(result?.preferences).toEqual({});
-        expect(result?.profile_revision).toBe(4);
+
+        // A value-less GET projection cannot prove a complete read, so it
+        // must fail before it can ever become a write baseline (R20).
+        await expect(authService.getUserProfile('user-123')).rejects.toThrow(
+          'Profile preferences unavailable',
+        );
+        // One fixed warning, no payload echo.
+        expect(warnings).toEqual([['Profile read carried no usable preferences']]);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('rejects a GET projection whose preferences are null, an array, or a scalar', async () => {
+      vi.mocked(fetchAuthSession).mockResolvedValue({
+        tokens: {
+          idToken: { toString: () => 'id-token' } as any,
+          accessToken: { toString: () => 'token' } as any,
+        },
+      } as any);
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        for (const malformedPreferences of [null, ['dailyGoal', 30], 'dailyGoal=30']) {
+          mockFetch.mockResolvedValueOnce({
+            ok: true,
+            json: vi.fn().mockResolvedValue({
+              profile: {
+                user_id: 'user-123',
+                preferences: malformedPreferences,
+                preferences_read_contract: 'complete-llm-v1',
+                profile_revision: 4,
+              },
+            }),
+          });
+          await expect(authService.getUserProfile('user-123')).rejects.toThrow(
+            'Profile preferences unavailable',
+          );
+        }
+        expect(warnSpy).toHaveBeenCalledTimes(3);
+      } finally {
+        warnSpy.mockRestore();
       }
     });
 

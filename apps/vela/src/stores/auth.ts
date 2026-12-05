@@ -331,6 +331,34 @@ export const useAuthStore = defineStore('auth', () => {
   };
 
   /**
+   * R21: a fresh cache read passes through the same revision rule before it
+   * is installed — as the baseline when nothing is tracked, on a higher
+   * revision, or on an equal revision only when it completes an incomplete
+   * tracked snapshot. A cache entry can never release the omitted-preferences
+   * lock and is never written back to the cache. (While the lock is pending
+   * the cache is bypassed entirely — see isFresh in loadUserProfile — and if
+   * a pending lock is ever seen here anyway, nothing is installed.)
+   */
+  const acceptCachedRead = (
+    cached: Profile,
+    generation: number,
+    userId: string,
+  ): Profile | null => {
+    const tracked = lastAcknowledgedProfile;
+    const trackedApplies =
+      tracked !== null && tracked.generation === generation && tracked.profile.id === userId;
+    if (compareProfileRevisions(cached, trackedApplies ? tracked.profile : null) === 'ignore') {
+      return null;
+    }
+    if (trackedApplies && tracked !== null && tracked.preferencesOmitted === true) {
+      return null;
+    }
+    lastAcknowledgedProfile = { profile: cached, generation, preferencesOmitted: false };
+    setUser(userFromProfile(cached));
+    return cached;
+  };
+
+  /**
    * Whether the omitted-preferences write lock is pending for this session
    * generation and user RIGHT NOW. Recovery-sensitive decisions (cache
    * bypass, error re-assertion, cache writes) consult this at the moment
@@ -421,9 +449,12 @@ export const useAuthStore = defineStore('auth', () => {
         const trackedApplies =
           tracked !== null && tracked.generation === generation && tracked.profile.id === userId;
         if (cachedProfile) {
-          // A fresh cache echo never replaces state. While the omitted lock
-          // is pending the cache is bypassed entirely (isFresh above), so
-          // this branch never runs during recovery and needs no action.
+          // R21: a fresh cache hit is judged by the same revision rule as a
+          // network read before it is installed. It never releases the
+          // omitted lock and never writes back to the cache; an ignored
+          // cached read (equal/lower, or equal-incomplete) leaves the
+          // tracked snapshot and the displayed user untouched.
+          acceptCachedRead(cachedProfile, generation, userId);
         } else if (acceptNetworkRead(profile, generation, userId) !== null) {
           // Accepted network read (the lock rules live in acceptNetworkRead).
         } else if (isOmittedLockPending(generation, userId)) {
