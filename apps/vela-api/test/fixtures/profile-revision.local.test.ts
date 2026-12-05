@@ -117,7 +117,7 @@ function runLocalFixture() {
 
   const storedRow = async (): Promise<Record<string, any> | undefined> => {
     const result = await docClient.send(
-      new GetCommand({ TableName: TABLE_NAME, Key: { user_id: USER_ID } }),
+      new GetCommand({ TableName: TABLE_NAME, Key: { user_id: USER_ID }, ConsistentRead: true }),
     );
     return result.Item;
   };
@@ -126,7 +126,11 @@ function runLocalFixture() {
   // throw in the same unmarshaller the production client uses.
   const rawStoredItem = async (userId: string): Promise<Record<string, any>> => {
     const result = await rawClient.send(
-      new GetItemCommand({ TableName: TABLE_NAME, Key: { user_id: { S: userId } } }),
+      new GetItemCommand({
+        TableName: TABLE_NAME,
+        Key: { user_id: { S: userId } },
+        ConsistentRead: true,
+      }),
     );
     return result.Item ?? {};
   };
@@ -235,7 +239,20 @@ function runLocalFixture() {
     });
 
     test('stale-UUID PUT is a 409 that leaves the stored revision unchanged', async () => {
+      // When this test runs alone, beforeAll has only seeded the legacy row.
+      // Commit one versioned preference write first; the full ordered suite
+      // already has that state and skips this branch.
+      if ((await storedRow())?.preferences_version === undefined) {
+        const seed = await putJson({
+          user_id: USER_ID,
+          expected_preferences_version: null,
+          preferences: { dailyGoal: 30 },
+        });
+        expect(seed.status).toBe(200);
+      }
       const before = await storedRow();
+      expect(typeof before?.preferences_version).toBe('string');
+      expect(before?.preferences?.dailyGoal).toBeDefined();
       const res = await putJson({
         user_id: USER_ID,
         expected_preferences_version: '00000000-0000-7000-8000-000000000000',

@@ -847,6 +847,43 @@ describe('useAuthStore', () => {
       expect(store.hasCompleteLlmSnapshot).toBe(true);
     });
 
+    it('uses the values sent on the wire when a no-profile fallback follows caller mutation', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      const baselineLlm = {
+        thinking: {},
+        defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
+      };
+      store.setUser(
+        makeUser({
+          preferences: { llm: baselineLlm },
+          preferences_version: 'v0',
+        }),
+      );
+      let resolvePut!: (_v: unknown) => void;
+      mockAuthService.updateUserProfile.mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolvePut = res;
+          }),
+      );
+      mockAuthService.getUserProfile.mockRejectedValueOnce(new Error('Refresh failed'));
+      const patch = {
+        llm: {
+          thinking: { 'gemini-3.8-flash': 'high' },
+          defaultModel: { provider: 'google', model: 'gemini-3.8-flash' },
+        },
+      };
+
+      const pending = store.updatePreferences(patch);
+      patch.llm.thinking['gemini-3.8-flash'] = 'low';
+      resolvePut({ success: true });
+
+      expect(await pending).toBe(true);
+      expect(store.user?.preferences.llm?.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
+    });
+
     it('uses the preference reload message on 428 for non-LLM saves and the LLM message for LLM saves', async () => {
       const { useAuthStore } = await import('./auth');
       const store = useAuthStore();
@@ -2343,20 +2380,42 @@ describe('useAuthStore', () => {
         preferences_version: 'v5',
         profile_revision: 5,
       });
+      let resolveFirstPut!: (_v: unknown) => void;
       mockAuthService.updateUserProfile
-        .mockResolvedValueOnce({ success: false, status: 409 })
-        // The tracked snapshot is at least as current as the torn refetch, so
-        // the replay is based on it and the CAS token decides.
+        .mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolveFirstPut = res;
+            }),
+        )
         .mockResolvedValueOnce({
           success: true,
           profile: {
             ...mockProfile,
             preferences: { darkMode: true },
-            preferences_version: 'v6',
-            profile_revision: 6,
+            preferences_version: 'v7',
+            profile_revision: 7,
           },
         });
-      // Torn replica: the conflict read serves the pre-write revision.
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      await store.loadUserProfile('user-123');
+
+      const pending = store.updatePreferences({ darkMode: true });
+      // A racing read installs revision 6 AFTER the v5 PUT was dispatched:
+      // unlike the rejected v5 token, v6 can legitimately authorize a retry.
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { darkMode: false },
+        preferences_version: 'v6',
+        profile_revision: 6,
+      });
+      await store.loadUserProfile('user-123');
+      resolveFirstPut({ success: false, status: 409 });
+
+      // Torn replica: the conflict read serves the pre-write revision, then
+      // the post-save refresh confirms the committed revision 7 snapshot.
       mockAuthService.getUserProfile
         .mockResolvedValueOnce({
           ...mockProfile,
@@ -2367,21 +2426,76 @@ describe('useAuthStore', () => {
         .mockResolvedValueOnce({
           ...mockProfile,
           preferences: { darkMode: true },
-          preferences_version: 'v6',
-          profile_revision: 6,
+          preferences_version: 'v7',
+          profile_revision: 7,
+        });
+
+      expect(await pending).toBe(true);
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
+      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toMatchObject({
+        expected_preferences_version: 'v6',
+      });
+      expect(store.user?.preferences).toMatchObject({ darkMode: true });
+      expect(store.user?.profile_revision).toBe(7);
+    });
+
+    it('allows a non-LLM replay from an equal unmarked tracked snapshot', async () => {
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { darkMode: false },
+        preferences_version: 'v5',
+        profile_revision: 5,
+      });
+      let resolveFirstPut!: (_v: unknown) => void;
+      mockAuthService.updateUserProfile
+        .mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolveFirstPut = res;
+            }),
+        )
+        .mockResolvedValueOnce({
+          success: true,
+          profile: {
+            ...mockProfile,
+            preferences: { darkMode: true },
+            preferences_version: 'v7',
+            profile_revision: 7,
+          },
         });
       const { useAuthStore } = await import('./auth');
       const store = useAuthStore();
       store.setSession(mockSession);
       await store.loadUserProfile('user-123');
 
-      expect(await store.updatePreferences({ darkMode: true })).toBe(true);
+      const pending = store.updatePreferences({ darkMode: true });
+      const unmarkedV6 = {
+        ...mockProfile,
+        preferences: { darkMode: false },
+        preferences_version: 'v6',
+        profile_revision: 6,
+        preferences_read_contract: null,
+      };
+      mockAuthService.getUserProfile.mockResolvedValueOnce(unmarkedV6);
+      await store.loadUserProfile('user-123');
+      resolveFirstPut({ success: false, status: 409 });
+      // The conflict refetch is only an equal duplicate of that unmarked
+      // tracked snapshot; completeness is not required without LLM intent.
+      mockAuthService.getUserProfile
+        .mockResolvedValueOnce({ ...unmarkedV6 })
+        .mockResolvedValueOnce({
+          ...mockProfile,
+          preferences: { darkMode: true },
+          preferences_version: 'v7',
+          profile_revision: 7,
+        });
+
+      expect(await pending).toBe(true);
       expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
-      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toMatchObject({
-        expected_preferences_version: 'v5',
+      expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toEqual({
+        preferences: { darkMode: true },
+        expected_preferences_version: 'v6',
       });
-      expect(store.user?.preferences).toMatchObject({ darkMode: true });
-      expect(store.user?.profile_revision).toBe(6);
     });
 
     it('keeps the write lock after an omitted acknowledgment until a complete marked network GET lands', async () => {
@@ -2580,18 +2694,13 @@ describe('useAuthStore', () => {
       mockAuthService.getUserProfile.mockRejectedValueOnce(new Error('offline'));
       expect(await store.updateProfile({ username: 'locked-name' })).toBe(true);
 
-      // The inconsistent marker-without-preferences projection normalizes to
-      // an unmarked empty read: the lock holds and the display fallback is
-      // not replaced by the empty object.
-      mockAuthService.getUserProfile.mockResolvedValueOnce({
-        ...mockProfile,
-        preferences: {},
-        preferences_version: 'v7',
-        profile_revision: 7,
-        preferences_read_contract: null,
-      });
+      // The real service rejects a marker-without-preferences GET before the
+      // store sees it: the lock, revision, and display fallback all hold.
+      mockAuthService.getUserProfile.mockRejectedValueOnce(
+        new Error('Profile preferences unavailable'),
+      );
       await store.loadUserProfile('user-123');
-      expect(store.user?.profile_revision).toBe(7);
+      expect(store.user?.profile_revision).toBe(6);
       expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
       expect(store.user?.preferences_read_contract).toBeNull();
       expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(false);
@@ -2654,19 +2763,13 @@ describe('useAuthStore', () => {
       mockAuthService.getUserProfile.mockRejectedValueOnce(new Error('offline'));
       expect(await store.updateProfile({ username: 'locked-name' })).toBe(true);
 
-      // An API record with an explicit `preferences: null` normalizes (see
-      // authService tests) to the same value-less projection as an absent
-      // key: unmarked and empty. It must not unlock the lock or replace the
-      // display fallback with {}.
-      mockAuthService.getUserProfile.mockResolvedValueOnce({
-        ...mockProfile,
-        preferences: {},
-        preferences_version: 'v7',
-        profile_revision: 7,
-        preferences_read_contract: null,
-      });
+      // The real service rejects an explicit `preferences: null` GET too
+      // (see authService tests), so revision 7 never reaches the store.
+      mockAuthService.getUserProfile.mockRejectedValueOnce(
+        new Error('Profile preferences unavailable'),
+      );
       await store.loadUserProfile('user-123');
-      expect(store.user?.profile_revision).toBe(7);
+      expect(store.user?.profile_revision).toBe(6);
       expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
       expect(store.user?.preferences_read_contract).toBeNull();
       expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(false);
@@ -3201,9 +3304,9 @@ describe('useAuthStore', () => {
       expect(store.user?.profile_revision).toBe(1);
 
       // The next preference write conflicts against the preserved old token
-      // and refetches. The frozen intent is already satisfied relative to the
-      // optimistic fallback (it shows the patch applied), so nothing remains:
-      // the fresh snapshot is acknowledged and NO replay PUT is sent.
+      // and refetches. The display fallback shows the patch applied, but that
+      // value was never acknowledged; because the fresh row does not carry it,
+      // the save must refuse instead of reporting a hidden no-op success.
       let updaterCalls = 0;
       mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
       const remoteWrite = {
@@ -3212,22 +3315,21 @@ describe('useAuthStore', () => {
         preferences_version: 'v1',
         profile_revision: 2,
       };
-      // The post-skip refresh observes the SAME server state the conflict
-      // refetch saw: the skip path wrote nothing, so no phantom writer is
-      // needed to explain the server state.
-      mockAuthService.getUserProfile
-        .mockResolvedValueOnce(remoteWrite)
-        .mockResolvedValueOnce({ ...remoteWrite });
+      // The conflict refetch installs the authoritative remote value.
+      mockAuthService.getUserProfile.mockResolvedValueOnce(remoteWrite);
       expect(
         await store.updatePreferences(() => {
           updaterCalls += 1;
           return { darkMode: true };
         }),
-      ).toBe(true);
+      ).toBe(false);
 
       // The updater is evaluated exactly once per updateProfile call.
       expect(updaterCalls).toBe(1);
       expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
+      expect(store.error).toBe(
+        'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.',
+      );
       // The only PUT of this save carried the preserved stale token.
       expect(mockAuthService.updateUserProfile.mock.calls[1]?.[1]).toMatchObject({
         expected_preferences_version: 'v0',

@@ -17,10 +17,15 @@ const pendingWrites: {
 
 const serverProfiles = new Map<string, Profile>();
 
+const cloneProfile = (profile: Profile): Profile => structuredClone(profile);
+
 const mockAuthService = {
   getCurrentSession: vi.fn(),
   onAuthStateChange: vi.fn(),
-  getUserProfile: vi.fn((userId: string) => Promise.resolve(serverProfiles.get(userId) ?? null)),
+  getUserProfile: vi.fn((userId: string) => {
+    const profile = serverProfiles.get(userId);
+    return Promise.resolve(profile ? cloneProfile(profile) : null);
+  }),
   signInWithGoogle: vi.fn(),
   signOut: vi.fn(),
   updateUserProfile: vi.fn((userId: string, profileData: ProfileData) => {
@@ -129,16 +134,18 @@ const applyWrite = (index: number, response?: AuthResponse) => {
   const write = pendingWrites[index]!;
   const existing = serverProfiles.get(write.userId);
   if (existing) {
+    const next = cloneProfile(existing);
     const nextPrefs = write.data.preferences as Record<string, unknown> | undefined;
-    const storedLlm = (existing.preferences as Record<string, unknown> | undefined)?.llm;
-    Object.assign(existing, write.data);
+    const storedLlm = (next.preferences as Record<string, unknown> | undefined)?.llm;
+    Object.assign(next, structuredClone(write.data));
     // preserveStoredLlm: a write that omits llm keeps the raw stored subtree.
     if (nextPrefs && nextPrefs.llm === undefined && storedLlm !== undefined) {
-      (existing.preferences as Record<string, unknown>).llm = storedLlm;
+      (next.preferences as Record<string, unknown>).llm = storedLlm;
     }
     // Every committed profile write increments the server revision.
-    existing.profile_revision = (existing.profile_revision ?? 0) + 1;
-    existing.updated_at = nextWriteStamp();
+    next.profile_revision = (next.profile_revision ?? 0) + 1;
+    next.updated_at = nextWriteStamp();
+    serverProfiles.set(write.userId, next);
   }
   write.resolve(
     (response ?? {
@@ -146,7 +153,7 @@ const applyWrite = (index: number, response?: AuthResponse) => {
       // The API returns a fresh JSON projection per response, never the stored
       // row by reference — clone so revision comparisons see distinct objects.
       profile: serverProfiles.get(write.userId)
-        ? { ...serverProfiles.get(write.userId)! }
+        ? cloneProfile(serverProfiles.get(write.userId)!)
         : undefined,
     }) as AuthResponse,
   );
@@ -182,9 +189,10 @@ describe('llmSettings + auth account transitions (real stores)', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
-    mockAuthService.getUserProfile.mockImplementation((userId: string) =>
-      Promise.resolve(serverProfiles.get(userId) ?? null),
-    );
+    mockAuthService.getUserProfile.mockImplementation((userId: string) => {
+      const profile = serverProfiles.get(userId);
+      return Promise.resolve(profile ? cloneProfile(profile) : null);
+    });
     pendingWrites.length = 0;
     serverProfiles.clear();
     queryCache.clear();

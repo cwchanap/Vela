@@ -28,6 +28,7 @@ const planInput = (overrides: Partial<Parameters<typeof planRetry>[0]> = {}) => 
   leaves: [] as readonly FrozenLeaf[],
   submittedScalars: {} as Record<string, unknown>,
   originalScalars: {} as Record<string, unknown>,
+  freshScalars: {} as Record<string, unknown>,
   freshPreferences: {} as Record<string, unknown> | undefined,
   freshPreferencesVersion: 'v6' as string | null | undefined,
   freshMarked: true,
@@ -46,6 +47,12 @@ describe('freezePreferenceIntent', () => {
   it('treats an absent plain-object parent as {} so additions become leaves', () => {
     expect(freezePreferenceIntent({ notifications: { a: 1 } }, {})).toEqual([
       { path: ['notifications', 'a'], original: undefined, desired: 1 },
+    ]);
+  });
+
+  it('freezes an absent-to-empty object addition as structural intent', () => {
+    expect(freezePreferenceIntent({ notifications: {} }, {})).toEqual([
+      { path: ['notifications'], original: undefined, desired: {} },
     ]);
   });
 
@@ -272,6 +279,30 @@ describe('planRetry', () => {
       llmWriteContract: false,
       scalars: {},
     });
+  });
+
+  it('omits a scalar the fresh profile already satisfies and keeps outstanding scalars', () => {
+    expect(
+      planRetry(
+        planInput({
+          submittedScalars: { username: 'new', native_language: 'ja' },
+          originalScalars: { username: 'old', native_language: 'en' },
+          freshScalars: { username: 'new', native_language: 'en' },
+        }),
+      ),
+    ).toEqual({ kind: 'put', scalars: { native_language: 'ja' } });
+  });
+
+  it('sends no scalar-only PUT when the fresh profile already satisfies the scalar intent', () => {
+    expect(
+      planRetry(
+        planInput({
+          submittedScalars: { native_language: 'ja' },
+          originalScalars: { native_language: 'en' },
+          freshScalars: { native_language: 'ja' },
+        }),
+      ),
+    ).toEqual({ kind: 'skip' });
   });
 
   it('sends only the scalar fields whose value changed against the original snapshot', () => {
@@ -603,8 +634,8 @@ describe('defineOwn (own-write helper)', () => {
         configurable: true,
       },
     });
-    const target = Object.create(proto) as unknown[];
-    target.length = 2;
+    const target = Object.setPrototypeOf(new Array<unknown>(2), proto) as unknown[];
+    expect(Array.isArray(target)).toBe(true);
     defineOwn(target, String(1), 'own');
     expect(setter).not.toHaveBeenCalled();
     expect(Object.hasOwn(target, 1)).toBe(true);

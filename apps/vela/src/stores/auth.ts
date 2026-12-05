@@ -12,6 +12,7 @@ import { authKeys, llmKeys, PREFERENCES_READ_CONTRACT, ttsKeys } from '@vela/com
 import {
   LLM_RELOAD_REQUIRED_MESSAGE,
   freezePreferenceIntent,
+  isFrozenLeafSatisfied,
   planRetry,
   type FrozenLeaf,
 } from '../utils/preferenceIntent';
@@ -38,6 +39,8 @@ export interface User {
 
 const AUTH_REDIRECT_STORAGE_KEY = 'vela.auth.redirectTo';
 const PREFERENCES_RELOAD_REQUIRED_MESSAGE = 'Reload the page before saving preferences.';
+const PREFERENCES_CONFLICT_MESSAGE =
+  'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.';
 
 const getSafeAuthRedirect = (redirectTo: unknown): string => {
   if (typeof redirectTo !== 'string') {
@@ -132,6 +135,35 @@ export const useAuthStore = defineStore('auth', () => {
     preferencesOmitted: boolean;
   } | null = null;
 
+  // Preference leaves applied only by an unacknowledged no-profile fallback.
+  // They are display state, not server evidence, until an authoritative read
+  // or acknowledgment replaces them.
+  let displayOnlyPreferenceWrites: {
+    generation: number;
+    userId: string;
+    leaves: FrozenLeaf[];
+  } | null = null;
+
+  const clearDisplayOnlyPreferenceWrites = () => {
+    displayOnlyPreferenceWrites = null;
+  };
+
+  const recordDisplayOnlyPreferenceWrites = (
+    generation: number,
+    userId: string,
+    leaves: readonly FrozenLeaf[],
+  ) => {
+    if (leaves.length === 0) return;
+    const existing =
+      displayOnlyPreferenceWrites?.generation === generation &&
+      displayOnlyPreferenceWrites.userId === userId
+        ? displayOnlyPreferenceWrites.leaves
+        : [];
+    const byPath = new Map(existing.map((leaf) => [JSON.stringify(leaf.path), leaf]));
+    for (const leaf of leaves) byPath.set(JSON.stringify(leaf.path), leaf);
+    displayOnlyPreferenceWrites = { generation, userId, leaves: [...byPath.values()] };
+  };
+
   // Getters
   const isAuthenticated = computed(() => !!user.value && !!session.value);
   const userLevel = computed(() => user.value?.current_level ?? 1);
@@ -162,6 +194,7 @@ export const useAuthStore = defineStore('auth', () => {
         user.value = null;
       }
       lastAcknowledgedProfile = null;
+      clearDisplayOnlyPreferenceWrites();
       if (previousUserId) {
         queryClient.invalidateQueries({ queryKey: authKeys.profile(previousUserId) });
       }
@@ -201,6 +234,7 @@ export const useAuthStore = defineStore('auth', () => {
     error.value = null;
     isLoading.value = false;
     lastAcknowledgedProfile = null;
+    clearDisplayOnlyPreferenceWrites();
   };
 
   const userFromProfile = (profile: Profile): User => ({
@@ -247,6 +281,11 @@ export const useAuthStore = defineStore('auth', () => {
     preferences: (data.preferences ?? base.preferences) as unknown as Profile['preferences'],
   });
 
+  // The service serializes before its first await; this captures those wire
+  // values so a later caller mutation cannot rewrite the display fallback.
+  const cloneWireProfileData = (data: ProfileData): ProfileData =>
+    JSON.parse(JSON.stringify(data)) as ProfileData;
+
   /**
    * Run a save acknowledgment (or any server snapshot) through the revision
    * rule. An ignored late equal/lower acknowledgment leaves the tracked
@@ -284,6 +323,7 @@ export const useAuthStore = defineStore('auth', () => {
       generation,
       preferencesOmitted: locked || preferencesOmitted,
     };
+    if (!locked && !preferencesOmitted) clearDisplayOnlyPreferenceWrites();
     setUser(userFromProfile(stored));
   };
 
@@ -318,6 +358,7 @@ export const useAuthStore = defineStore('auth', () => {
       : profile;
     lastAcknowledgedProfile = { profile: stored, generation, preferencesOmitted: stillLocked };
     if (!stillLocked) {
+      clearDisplayOnlyPreferenceWrites();
       // R15: a read that leaves the omitted lock pending carries only the
       // display fallback — it must never enter the query cache. Reads that
       // accept or release the lock install authoritative snapshots.
@@ -354,6 +395,7 @@ export const useAuthStore = defineStore('auth', () => {
       return null;
     }
     lastAcknowledgedProfile = { profile: cached, generation, preferencesOmitted: false };
+    clearDisplayOnlyPreferenceWrites();
     setUser(userFromProfile(cached));
     return cached;
   };
@@ -632,6 +674,25 @@ export const useAuthStore = defineStore('auth', () => {
                 resolvedPreferences,
                 current.preferences as unknown as Record<string, unknown>,
               );
+        const frozenPaths = new Set(frozenLeaves.map((leaf) => JSON.stringify(leaf.path)));
+        const displayOnlyState =
+          displayOnlyPreferenceWrites?.generation === generation &&
+          displayOnlyPreferenceWrites.userId === userId
+            ? displayOnlyPreferenceWrites
+            : null;
+        // A no-profile fallback can already show the submitted value. Freezing
+        // then yields no leaf, but that value is still unacknowledged. Track
+        // exact resubmissions so a 409 refetch must reconcile them instead of
+        // reporting a false no-op success.
+        const displayOnlyResubmissions: FrozenLeaf[] =
+          resolvedPreferences === undefined || displayOnlyState === null
+            ? []
+            : displayOnlyState.leaves.filter(
+                (leaf) =>
+                  leaf.path.length > 0 &&
+                  Object.hasOwn(resolvedPreferences, leaf.path[0] as string) &&
+                  !frozenPaths.has(JSON.stringify(leaf.path)),
+              );
         // Scalars a retry may resend: only fields that actually changed
         // against this pre-write snapshot, never CAS metadata.
         const originalScalars = {
@@ -664,7 +725,7 @@ export const useAuthStore = defineStore('auth', () => {
         let lastPayloadHadLlm =
           payload.preferences !== undefined && Object.hasOwn(payload.preferences, 'llm');
         let preWriteTracked: typeof lastAcknowledgedProfile = lastAcknowledgedProfile;
-        let fallbackSentPayload: ProfileData = payload;
+        let fallbackSentPayload: ProfileData = cloneWireProfileData(payload);
         let currentForAck = current;
         let response: AuthResponse = await authService.updateUserProfile(userId, payload);
 
@@ -724,11 +785,10 @@ export const useAuthStore = defineStore('auth', () => {
             ) {
               queryClient.setQueryData(authKeys.profile(userId), tracked.profile);
             }
-            const trackedComplete =
-              trackedApplies &&
-              !trackedLocked &&
-              tracked.profile.preferences_read_contract === PREFERENCES_READ_CONTRACT;
-            if (trackedComplete) {
+            const trackedUsable = trackedApplies && !trackedLocked;
+            if (trackedUsable) {
+              // An unmarked but unlocked snapshot is still a safe non-LLM
+              // baseline; planRetry refuses LLM intent on it.
               current = userFromProfile(tracked.profile);
             } else {
               setError(
@@ -742,10 +802,30 @@ export const useAuthStore = defineStore('auth', () => {
 
           // Spec §3: replay from the frozen intent against the fresh baseline.
           const baseline = current;
+          if (
+            displayOnlyResubmissions.some(
+              (leaf) =>
+                !isFrozenLeafSatisfied(
+                  leaf,
+                  (baseline.preferences ?? {}) as unknown as Record<string, unknown>,
+                ),
+            )
+          ) {
+            // The fresh row does not carry a value the user explicitly
+            // resubmitted from display-only state. Refuse the hidden no-op;
+            // the next intentional save can overwrite the now-visible value.
+            setError(PREFERENCES_CONFLICT_MESSAGE);
+            return false;
+          }
           const plan = planRetry({
             leaves: frozenLeaves,
             submittedScalars: profileFields,
             originalScalars,
+            freshScalars: {
+              username: baseline.username,
+              avatar_url: baseline.avatar_url,
+              native_language: baseline.native_language,
+            },
             freshPreferences: (baseline.preferences ?? {}) as unknown as Record<string, unknown>,
             freshPreferencesVersion: baseline.preferences_version ?? null,
             freshMarked: baseline.preferences_read_contract === PREFERENCES_READ_CONTRACT,
@@ -771,7 +851,7 @@ export const useAuthStore = defineStore('auth', () => {
             lastPayloadHadLlm =
               plan.preferences !== undefined && Object.hasOwn(plan.preferences, 'llm');
             preWriteTracked = lastAcknowledgedProfile;
-            fallbackSentPayload = payload;
+            fallbackSentPayload = cloneWireProfileData(payload);
             response = await authService.updateUserProfile(userId, payload);
           } else {
             // Nothing remains to write: the fresh snapshot already reflects
@@ -847,6 +927,7 @@ export const useAuthStore = defineStore('auth', () => {
                     applyProfileData(profileFromUser(currentForAck), fallbackProfileData),
                   ),
                 );
+                recordDisplayOnlyPreferenceWrites(generation, userId, frozenLeaves);
               }
             }
             queryClient.invalidateQueries({ queryKey: authKeys.profile(userId) });

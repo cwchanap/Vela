@@ -481,13 +481,21 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
         403,
       );
     }
-    const exists = state.profiles.has(userId);
-    if (!exists) {
+    const existing = state.profiles.get(userId);
+    if (existing) {
+      // Mirror the real POST: an existing row with a null username claims the
+      // supplied username through a profile write, so its revision advances.
+      if (typeof body.username === 'string' && body.username && !existing.username) {
+        existing.username = body.username;
+        existing.profile_revision += 1;
+        existing.updated_at = new Date().toISOString();
+      }
+    } else {
       state.profiles.set(userId, makeProfile({ userId, username: userId, email: null }));
     }
     return jsonResponse(
       route,
-      exists ? { success: true, message: 'Profile already exists' } : { success: true },
+      existing ? { success: true, message: 'Profile already exists' } : { success: true },
     );
   }
 

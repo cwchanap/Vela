@@ -94,7 +94,7 @@ describe('ThemeSection', () => {
     it('surfaces the auth store conflict message on a refused save', async () => {
       const conflictMessage =
         'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.';
-      authStore.error = conflictMessage;
+      themeStore.saveError = conflictMessage;
       vi.spyOn(themeStore, 'saveToUserPreferences').mockResolvedValue(false);
 
       await wrapper.vm.saveThemeToProfile();

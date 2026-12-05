@@ -121,6 +121,13 @@ const diffSubtreeLeaves = (
 ): void => {
   if (isSameJsonValue(baseline, desired)) return;
   if (isPlainRecord(desired) && (baseline === undefined || isPlainRecord(baseline))) {
+    // An absent-to-empty object is structural intent: child-level diffing
+    // cannot represent it because there are no child keys. Nonempty object
+    // additions still become leaves so remote siblings can survive a retry.
+    if (baseline === undefined && Object.keys(desired).length === 0) {
+      leaves.push({ path, original: undefined, desired: {} });
+      return;
+    }
     // A plain-object parent absent in the baseline is treated as {} so
     // additions become leaves instead of one wholesale replacement.
     const base = isPlainRecord(baseline) ? baseline : {};
@@ -267,6 +274,34 @@ const applyLlmLeaves = (seed: LlmPreferences, leaves: readonly FrozenLeaf[]): vo
   }
 };
 
+const normalizeFrozenLeafValue = (leaf: FrozenLeaf, value: unknown): unknown =>
+  leaf.path[0] === 'llm' && leaf.path[1] === 'thinking' && value === null ? undefined : value;
+
+const freshLeafValue = (
+  leaf: FrozenLeaf,
+  freshPreferences: Record<string, unknown> | undefined,
+): unknown => {
+  const freshLlmRaw = freshPreferences === undefined ? undefined : readOwn(freshPreferences, 'llm');
+  const freshEffectiveLlm: LlmPreferences = isLlmPreferences(freshLlmRaw)
+    ? (cloneJsonValue(freshLlmRaw) as LlmPreferences)
+    : createEmptyLlmPreferences();
+  const value =
+    leaf.path[0] === 'llm'
+      ? readPath(freshEffectiveLlm, leaf.path.slice(1))
+      : readPath(freshPreferences, leaf.path);
+  return normalizeFrozenLeafValue(leaf, value);
+};
+
+/** Whether a fresh preference snapshot already carries the frozen leaf's desired value. */
+export const isFrozenLeafSatisfied = (
+  leaf: FrozenLeaf,
+  freshPreferences: Record<string, unknown> | undefined,
+): boolean =>
+  isSameJsonValue(
+    freshLeafValue(leaf, freshPreferences),
+    normalizeFrozenLeafValue(leaf, leaf.desired),
+  );
+
 /**
  * Decide the one 409 retry from frozen intent against the fresh baseline:
  * refuse LLM intent on an unmarked snapshot before any comparison (its
@@ -280,6 +315,7 @@ export const planRetry = (input: {
   leaves: readonly FrozenLeaf[];
   submittedScalars: Record<string, unknown>;
   originalScalars: Record<string, unknown>;
+  freshScalars: Record<string, unknown>;
   freshPreferences: Record<string, unknown> | undefined;
   freshPreferencesVersion: string | null | undefined;
   freshMarked: boolean;
@@ -288,6 +324,7 @@ export const planRetry = (input: {
     leaves,
     submittedScalars,
     originalScalars,
+    freshScalars,
     freshPreferences,
     freshPreferencesVersion,
     freshMarked,
@@ -304,18 +341,11 @@ export const planRetry = (input: {
     : createEmptyLlmPreferences();
   const outstanding: FrozenLeaf[] = [];
   for (const leaf of leaves) {
-    const freshValue =
-      leaf.path[0] === 'llm'
-        ? readPath(freshEffectiveLlm, leaf.path.slice(1))
-        : readPath(freshPreferences, leaf.path);
     // R19: thinking values normalize null → undefined before comparison, so
     // a desired deletion is satisfied by an absent OR null remote value.
-    const isThinkingLeaf = leaf.path[0] === 'llm' && leaf.path[1] === 'thinking';
-    const normalizeThinking = (value: unknown): unknown =>
-      isThinkingLeaf && value === null ? undefined : value;
-    const freshNorm = normalizeThinking(freshValue);
-    if (isSameJsonValue(freshNorm, normalizeThinking(leaf.desired))) continue; // already satisfied
-    if (!isSameJsonValue(freshNorm, normalizeThinking(leaf.original))) {
+    const freshNorm = freshLeafValue(leaf, freshPreferences);
+    if (isFrozenLeafSatisfied(leaf, freshPreferences)) continue; // already satisfied
+    if (!isSameJsonValue(freshNorm, normalizeFrozenLeafValue(leaf, leaf.original))) {
       // The remote moved this leaf to a third value: refuse rather than
       // overwrite a concurrent edit.
       return { kind: 'refuse', message: PREFERENCES_CONFLICT_MESSAGE };
@@ -333,7 +363,10 @@ export const planRetry = (input: {
     // R19: originals are read own-property only (an inherited value is
     // absent → changed) and the payload is written as own data so an
     // inherited setter cannot intercept.
-    if (!isSameJsonValue(submitted, readOwn(originalScalars, key))) {
+    if (
+      !isSameJsonValue(submitted, readOwn(originalScalars, key)) &&
+      !isSameJsonValue(submitted, readOwn(freshScalars, key))
+    ) {
       defineOwn(changedScalars, key, submitted);
     }
   }
