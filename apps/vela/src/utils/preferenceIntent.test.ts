@@ -116,6 +116,31 @@ describe('planRetry', () => {
     expect(planRetry(planInput())).toEqual({ kind: 'skip' });
   });
 
+  it('treats a submitted undefined scalar as not intent and skips when nothing else remains', () => {
+    // UserProfile submits `username: undefined` for an empty input; JSON
+    // drops it on the wire, so the first PUT never carried it — it is not
+    // intent for the replay either (R22).
+    expect(
+      planRetry(
+        planInput({
+          submittedScalars: { username: undefined },
+          originalScalars: { username: 'former-name' },
+        }),
+      ),
+    ).toEqual({ kind: 'skip' });
+  });
+
+  it('resends only defined changed scalars when an undefined sibling is submitted', () => {
+    expect(
+      planRetry(
+        planInput({
+          submittedScalars: { username: undefined, native_language: 'ja' },
+          originalScalars: { username: 'former-name', native_language: 'en' },
+        }),
+      ),
+    ).toEqual({ kind: 'put', scalars: { native_language: 'ja' } });
+  });
+
   it('keeps a remote sibling while applying an outstanding addition into the same subtree', () => {
     const leaves = freezePreferenceIntent({ notifications: { a: 1 } }, {});
     expect(planRetry(planInput({ leaves, freshPreferences: { notifications: { b: 2 } } }))).toEqual(
