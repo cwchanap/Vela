@@ -467,6 +467,11 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
 
   if (path === '/api/profiles/create' && method === 'POST') {
     const body = readJsonBody(route);
+    // Mirror the create schema: profile_revision is server-owned and a
+    // supplied one is rejected before anything is created or mutated.
+    if (body.profile_revision !== undefined) {
+      return jsonResponse(route, { error: 'Invalid profile create' }, 400);
+    }
     const userId = typeof body.user_id === 'string' ? body.user_id : '';
     if (!userId) return jsonResponse(route, { error: 'user_id is required' }, 400);
     if (userId !== authUser.userId) {
@@ -498,6 +503,12 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
 
   if (path === '/api/profiles/update' && method === 'PUT') {
     const body = readJsonBody(route);
+    // Mirror UpdateProfileSchema: profile_revision is server-owned and a
+    // supplied one is a 400 before the request is logged or storage is
+    // touched.
+    if (body.profile_revision !== undefined) {
+      return jsonResponse(route, { error: 'Invalid profile update' }, 400);
+    }
     state.profilePuts.push(body);
     const userId = typeof body.user_id === 'string' ? body.user_id : '';
     if (!userId) return jsonResponse(route, { error: 'user_id is required' }, 400);
