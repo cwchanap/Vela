@@ -104,6 +104,11 @@ describe('useAuthStore', () => {
   beforeEach(async () => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    // clearAllMocks leaves queued mockReturnValueOnce values in place, so a
+    // queued getQueryData entry an earlier test never consumed (the lock
+    // bypass must not read cache data) would leak into a later cache test.
+    // Reset the queue and restore the default null read explicitly.
+    mockQueryClient.getQueryData.mockReset().mockReturnValue(null);
     vi.resetModules();
     window.sessionStorage.clear();
   });
@@ -635,6 +640,10 @@ describe('useAuthStore', () => {
       expect(store.error).toBe('Reload the page before saving preferences.');
       expect(store.user?.profile_revision).toBe(6);
       expect(store.user?.preferences_read_contract).toBeNull();
+      // The bypass never reads cache data: the queued getQueryData value above
+      // must remain unconsumed, so no leftover can silently leak into a later
+      // test (the beforeEach reset is the second line of defense).
+      expect(mockQueryClient.getQueryData).not.toHaveBeenCalled();
     });
   });
 
