@@ -85,7 +85,10 @@ export const useThemeStore = defineStore('theme', () => {
       const submitted = darkMode.value;
       const generation = authStore.sessionGeneration;
       const editEpoch = localEditEpoch;
-      const ok = await authStore.updatePreferences({ darkMode: submitted });
+      const ok = await authStore.updatePreferences(
+        { darkMode: submitted },
+        { unchangedScalarKeysAreIntent: true },
+      );
       // Capture the refusal before the reactive restore wait: a queued save
       // may clear authStore.error while nextTick is pending.
       saveError.value = ok ? null : authStore.error;

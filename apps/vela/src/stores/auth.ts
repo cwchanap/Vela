@@ -31,6 +31,8 @@ export interface User {
   preferences_version?: string | null;
   /** Server-owned snapshot counter carried through from the API profile. */
   profile_revision: number;
+  /** Client-internal rollback marker carried through from the API profile. */
+  profile_revision_unavailable?: boolean;
   preferences_read_contract?: string | null;
   last_activity?: string | undefined;
   created_at: string;
@@ -101,6 +103,14 @@ export const compareProfileRevisions = (
   tracked: Profile | null,
 ): 'accept' | 'ignore' => {
   if (tracked === null || tracked.id !== incoming.id) return 'accept';
+  // Rolled-back revisionless responses cannot be ordered. While either side is
+  // legacy, latest response wins; the first numbered response re-enables ordering.
+  if (
+    incoming.profile_revision_unavailable === true ||
+    tracked.profile_revision_unavailable === true
+  ) {
+    return 'accept';
+  }
   if (incoming.profile_revision > tracked.profile_revision) return 'accept';
   if (incoming.profile_revision < tracked.profile_revision) return 'ignore';
   const incomingComplete = incoming.preferences_read_contract === PREFERENCES_READ_CONTRACT;
@@ -115,6 +125,10 @@ type PreferencesPatch = Record<string, unknown> | PreferencesUpdater;
 type ProfilePatch = Omit<ProfileData, 'preferences'> & {
   preferences?: PreferencesPatch | undefined;
 };
+
+interface PreferenceWriteOptions {
+  unchangedScalarKeysAreIntent?: boolean;
+}
 
 export const useAuthStore = defineStore('auth', () => {
   // State
@@ -249,6 +263,7 @@ export const useAuthStore = defineStore('auth', () => {
     preferences: profile.preferences as unknown as UserPreferences,
     preferences_version: profile.preferences_version ?? null,
     profile_revision: profile.profile_revision,
+    profile_revision_unavailable: profile.profile_revision_unavailable,
     preferences_read_contract: profile.preferences_read_contract ?? null,
     last_activity: profile.last_activity || undefined,
     created_at: profile.created_at,
@@ -268,6 +283,7 @@ export const useAuthStore = defineStore('auth', () => {
     preferences: source.preferences,
     preferences_version: source.preferences_version ?? null,
     profile_revision: source.profile_revision,
+    profile_revision_unavailable: source.profile_revision_unavailable,
     preferences_read_contract: source.preferences_read_contract ?? null,
     created_at: source.created_at,
     updated_at: source.updated_at,
@@ -618,7 +634,10 @@ export const useAuthStore = defineStore('auth', () => {
   /**
    * Update user profile
    */
-  const updateProfile = async (profileData: ProfilePatch) => {
+  const updateProfile = async (
+    profileData: ProfilePatch,
+    preferenceWriteOptions: PreferenceWriteOptions = {},
+  ) => {
     const initiator = user.value;
     if (!initiator) {
       setError('No user logged in');
@@ -673,6 +692,10 @@ export const useAuthStore = defineStore('auth', () => {
             : freezePreferenceIntent(
                 resolvedPreferences,
                 current.preferences as unknown as Record<string, unknown>,
+                {
+                  unchangedScalarKeysAreIntent:
+                    preferenceWriteOptions.unchangedScalarKeysAreIntent === true,
+                },
               );
         const frozenPaths = new Set(frozenLeaves.map((leaf) => JSON.stringify(leaf.path)));
         const displayOnlyState =
@@ -731,12 +754,16 @@ export const useAuthStore = defineStore('auth', () => {
 
         if (response.status === 409 && resolvedPreferences !== undefined) {
           let fresh: Profile | null = null;
+          let freshErrorStatus: number | undefined;
           try {
             fresh = await authService.getUserProfile(userId);
-          } catch {
-            // R14: a rejected conflict refetch is handled exactly like an
-            // empty one below; the session checks decide whether it may
-            // surface.
+          } catch (refetchError) {
+            freshErrorStatus =
+              typeof (refetchError as { status?: unknown }).status === 'number'
+                ? (refetchError as { status: number }).status
+                : undefined;
+            // R14: a rejected conflict refetch is handled like an empty one
+            // below; the session checks decide whether it may surface.
           }
           if (sessionGeneration.value !== generation || user.value?.id !== userId) {
             return false;
@@ -745,7 +772,11 @@ export const useAuthStore = defineStore('auth', () => {
             // R14: a null or rejected conflict refetch while the session is
             // still active must explain the dropped save instead of failing
             // silently.
-            setError('Settings changed elsewhere. Please try saving again.');
+            setError(
+              freshErrorStatus === 401 || freshErrorStatus === 403
+                ? 'Your session cannot save settings. Please sign in again.'
+                : 'Settings changed elsewhere. Please try saving again.',
+            );
             return false;
           }
           const installed = acceptNetworkRead(fresh, generation, userId);
@@ -1022,15 +1053,21 @@ export const useAuthStore = defineStore('auth', () => {
   /**
    * Update user preferences
    */
-  const updatePreferences = async (preferences: Partial<UserPreferences> | PreferencesUpdater) => {
+  const updatePreferences = async (
+    preferences: Partial<UserPreferences> | PreferencesUpdater,
+    preferenceWriteOptions: PreferenceWriteOptions = {},
+  ) => {
     const initiator = user.value;
     if (!initiator) return false;
     const generation = sessionGeneration.value;
 
     try {
-      const success = await updateProfile({
-        preferences: typeof preferences === 'function' ? preferences : { ...preferences },
-      });
+      const success = await updateProfile(
+        {
+          preferences: typeof preferences === 'function' ? preferences : { ...preferences },
+        },
+        preferenceWriteOptions,
+      );
 
       const stillCurrent =
         user.value?.id === initiator.id && sessionGeneration.value === generation;

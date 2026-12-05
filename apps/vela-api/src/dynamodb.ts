@@ -473,7 +473,8 @@ export const profiles = {
     userId: string,
     updates: Partial<Omit<Profile, 'user_id' | 'profile_revision'>>,
     expectedPreferencesVersion?: string | null,
-  ): Promise<Profile | typeof COMMITTED_WITHOUT_PROJECTION> {
+    options: { readCommitted?: boolean } = {},
+  ): Promise<Profile | typeof COMMITTED_WITHOUT_PROJECTION | undefined> {
     try {
       if (expectedPreferencesVersion !== undefined) {
         updates = { ...updates, preferences_version: randomUUID() };
@@ -525,11 +526,11 @@ export const profiles = {
         }),
         ReturnValues: 'NONE',
       });
-      // Resolving ⇒ the write committed. The projection is rebuilt by the
-      // consistent read below, so a corrupt stored revision can never make a
-      // committed write look failed (an ALL_NEW decode error would otherwise
-      // throw out of send() after DynamoDB accepted the update).
+      // Resolving ⇒ the write committed. Callers that need the projection opt
+      // into the consistent read below, so a corrupt stored revision can never
+      // make that committed write look failed.
       await docClient.send(command);
+      if (!options.readCommitted) return undefined;
       return await readCommittedProfile(userId);
     } catch (error) {
       if (expectedPreferencesVersion !== undefined && isConditionalCheckFailedError(error)) {
@@ -539,14 +540,14 @@ export const profiles = {
     }
   },
 
-  // Fills an unset username atomically. Returns the re-read committed profile,
-  // the COMMITTED_WITHOUT_PROJECTION sentinel when that read is unusable, or
-  // null when a concurrent write already set one — null stays reserved for the
-  // lost claim; the existing value always wins.
+  // Fills an unset username atomically. With readCommitted, returns the re-read
+  // committed profile or the sentinel when that read is unusable; null stays
+  // reserved for the lost claim.
   async claimUsername(
     userId: string,
     username: string,
-  ): Promise<Profile | typeof COMMITTED_WITHOUT_PROJECTION | null> {
+    options: { readCommitted?: boolean } = {},
+  ): Promise<Profile | typeof COMMITTED_WITHOUT_PROJECTION | null | undefined> {
     try {
       const command = new UpdateCommand({
         TableName: TABLE_NAMES.PROFILES,
@@ -570,6 +571,7 @@ export const profiles = {
         ReturnValues: 'NONE',
       });
       await docClient.send(command);
+      if (!options.readCommitted) return undefined;
       return await readCommittedProfile(userId);
     } catch (error) {
       if (isConditionalCheckFailedError(error)) return null;

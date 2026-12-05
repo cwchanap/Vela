@@ -405,6 +405,7 @@ describe('Profiles Route', () => {
         preferences: expect.objectContaining({ dailyGoal: 30 }),
       }),
       null,
+      { readCommitted: true },
     );
   });
 
@@ -698,8 +699,9 @@ describe('Profiles Route', () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.profile.profile_revision).toBe(3);
-    // Two arguments: no CAS token, so no preferences_version rotation.
-    expect(mockProfilesDb.update.mock.calls[0]).toHaveLength(2);
+    // Undefined CAS token: no preferences_version rotation.
+    expect(mockProfilesDb.update.mock.calls[0]?.[2]).toBeUndefined();
+    expect(mockProfilesDb.update.mock.calls[0]?.[3]).toEqual({ readCommitted: true });
   });
 
   test('PUT /update returns success without profile when committed revision metadata is invalid', async () => {
@@ -813,7 +815,7 @@ describe('Profiles Route', () => {
     expect(res.status).toBe(200);
     // Exact body: a committed write is never reported as failed.
     expect(await res.json()).toEqual({ success: true });
-    expect(errorCalls).toEqual(['Committed profile revision is invalid']);
+    expect(errorCalls).toEqual(['Committed profile projection is unavailable']);
   });
 
   test('PUT /update treats a projection without a revision attribute as unusable metadata', async () => {
@@ -844,7 +846,7 @@ describe('Profiles Route', () => {
     expect(res.status).toBe(200);
     // Exactly { success: true }: no profile key, no raw projection data.
     expect(await res.json()).toEqual({ success: true });
-    expect(errorCalls).toEqual(['Committed profile revision is invalid']);
+    expect(errorCalls).toEqual(['Committed profile projection is unavailable']);
   });
 
   test('PUT /update keeps a valid revision on the omitted-preferences projection', async () => {

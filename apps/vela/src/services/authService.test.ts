@@ -401,7 +401,7 @@ describe('AuthService', () => {
           accessToken: { toString: () => 'token' } as any,
         },
       } as any);
-      for (const invalid of [undefined, -1, 1.5, Number.NaN, '3', null]) {
+      for (const invalid of [-1, 1.5, Number.NaN, '3', null]) {
         mockFetch.mockResolvedValueOnce({
           ok: true,
           json: vi.fn().mockResolvedValue({
@@ -412,6 +412,28 @@ describe('AuthService', () => {
           'Invalid profile revision',
         );
       }
+    });
+
+    it('accepts a revisionless profile response as a legacy rollback snapshot', async () => {
+      vi.mocked(fetchAuthSession).mockResolvedValue({
+        tokens: {
+          idToken: { toString: () => 'id-token' } as any,
+          accessToken: { toString: () => 'token' } as any,
+        },
+      } as any);
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: vi.fn().mockResolvedValue({
+          profile: { user_id: 'user-123', preferences: {}, username: 'legacy' },
+        }),
+      });
+
+      const result = await authService.getUserProfile('user-123');
+      expect(result).toMatchObject({
+        username: 'legacy',
+        profile_revision: 0,
+        profile_revision_unavailable: true,
+      });
     });
 
     it('carries the read-contract marker from a sanitized profile response', async () => {

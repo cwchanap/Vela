@@ -47,6 +47,8 @@ export interface Profile {
    * snapshots; clients must never send it (the API rejects it with 400).
    */
   profile_revision: number;
+  /** Client-internal rollback marker: the API response omitted the revision. */
+  profile_revision_unavailable?: boolean;
   // Response-only rollout marker: this snapshot is a complete sanitized LLM
   // view. Never sent as a stored preference.
   preferences_read_contract?: string | null;

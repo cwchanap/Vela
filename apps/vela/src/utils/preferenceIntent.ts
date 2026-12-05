@@ -1,3 +1,4 @@
+import { MAX_LLM_THINKING_OVERRIDES } from '@vela/common';
 import type { LlmModelPair, LlmPreferences } from '@vela/common';
 import { cloneLlm, createEmptyLlmPreferences, isLlmPreferences } from './llmPreferences';
 
@@ -153,6 +154,7 @@ const diffSubtreeLeaves = (
 export const freezePreferenceIntent = (
   resolved: Record<string, unknown>,
   baselinePreferences: Record<string, unknown> | undefined,
+  options: { unchangedScalarKeysAreIntent?: boolean } = {},
 ): FrozenLeaf[] => {
   const baseline = baselinePreferences ?? {};
   const leaves: FrozenLeaf[] = [];
@@ -211,6 +213,24 @@ export const freezePreferenceIntent = (
         }
       }
       continue;
+    }
+    if (
+      options.unchangedScalarKeysAreIntent === true &&
+      desired !== undefined &&
+      !isPlainRecord(desired)
+    ) {
+      const baselineValue = readOwn(baseline, key);
+      if (isSameJsonValue(baselineValue, desired)) {
+        // A scalar key in an object patch is complete value intent even when
+        // it equals the stale baseline; composites still diff to leaves so
+        // remote sibling keys can merge.
+        leaves.push({
+          path: [key],
+          original: cloneJsonValue(baselineValue),
+          desired: cloneJsonValue(desired),
+        });
+        continue;
+      }
     }
     diffSubtreeLeaves(readOwn(baseline, key), desired, [key], leaves);
   }
@@ -382,6 +402,11 @@ export const planRetry = (input: {
     // LLM intent always replaces it wholesale.
     const seed = cloneLlm(freshEffectiveLlm);
     applyLlmLeaves(seed, outstanding);
+    if (Object.keys(seed.thinking).length > MAX_LLM_THINKING_OVERRIDES) {
+      // The merged remote state plus explicit intent cannot validate; dropping
+      // either side would silently overwrite a concurrent edit.
+      return { kind: 'refuse', message: PREFERENCES_CONFLICT_MESSAGE };
+    }
     // R19: own-data write so an inherited setter cannot intercept.
     defineOwn(preferences, 'llm', seed);
   } else {

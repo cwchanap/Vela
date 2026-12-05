@@ -148,9 +148,12 @@ const INVALID_SAVE_PROFILE_WARNING = 'Discarding invalid profile returned by a s
 const VALUELESS_READ_WARNING = 'Profile read carried no usable preferences';
 
 const normalizeProfileRecord = (record: ProfileApiRecord): Profile => {
-  // The server normalizes absent stored revisions to 0; a response without a
-  // valid one is malformed metadata, not revision 0.
-  if (!isNonNegativeSafeInteger(record.profile_revision)) {
+  // The new API always emits a revision, normalizing absent stored metadata to
+  // 0. An omitted response field therefore means a rolled-back old API; accept
+  // it as legacy revision 0 and mark it unordered. A present malformed value is
+  // still corrupt metadata.
+  const revisionless = record.profile_revision === undefined;
+  if (!revisionless && !isNonNegativeSafeInteger(record.profile_revision)) {
     throw new Error('Invalid profile revision');
   }
   // A projection that carries no preference values cannot prove a complete
@@ -171,7 +174,8 @@ const normalizeProfileRecord = (record: ProfileApiRecord): Profile => {
       ? record.preferences
       : {}) as unknown as Profile['preferences'],
     preferences_version: record.preferences_version ?? null,
-    profile_revision: record.profile_revision,
+    profile_revision: revisionless ? 0 : record.profile_revision,
+    ...(revisionless ? { profile_revision_unavailable: true } : {}),
     preferences_read_contract: carriesPreferences
       ? (record.preferences_read_contract ?? null)
       : null,
