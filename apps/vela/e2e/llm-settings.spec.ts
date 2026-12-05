@@ -839,10 +839,13 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
     // Delivery acceptance is scoped to the negative Notify itself, captured
     // AFTER Quasar's slide-in transition settles (opacity 1 and fully in
     // frame at 375px).
-    const conflictNotify = secondTab.locator('.q-notification.negative').filter({
-      hasText:
-        'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.',
-    });
+    const conflictNotify = secondTab
+      // Quasar's negative type applies `bg-negative` (no `negative` class).
+      .locator('.q-notification.bg-negative')
+      .filter({
+        hasText:
+          'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.',
+      });
     await expect(conflictNotify).toBeVisible();
     await expect(conflictNotify).toHaveCSS('opacity', '1');
     await expect(conflictNotify).toBeInViewport();
