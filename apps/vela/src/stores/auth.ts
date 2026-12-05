@@ -103,18 +103,21 @@ export const compareProfileRevisions = (
   tracked: Profile | null,
 ): 'accept' | 'ignore' => {
   if (tracked === null || tracked.id !== incoming.id) return 'accept';
-  // Rolled-back revisionless responses cannot be ordered. While either side is
-  // legacy, latest response wins; the first numbered response re-enables ordering.
-  if (
-    incoming.profile_revision_unavailable === true ||
-    tracked.profile_revision_unavailable === true
-  ) {
-    return 'accept';
-  }
-  if (incoming.profile_revision > tracked.profile_revision) return 'accept';
-  if (incoming.profile_revision < tracked.profile_revision) return 'ignore';
   const incomingComplete = incoming.preferences_read_contract === PREFERENCES_READ_CONTRACT;
   const trackedComplete = tracked.preferences_read_contract === PREFERENCES_READ_CONTRACT;
+  // Rolled-back revisionless responses cannot be ordered. While either side is
+  // legacy, latest response wins; the first numbered response re-enables
+  // ordering. One exception: an unmarked/incomplete legacy response must not
+  // strip the write contract from a complete numbered snapshot.
+  if (incoming.profile_revision_unavailable === true) {
+    if (tracked.profile_revision_unavailable !== true && trackedComplete && !incomingComplete) {
+      return 'ignore';
+    }
+    return 'accept';
+  }
+  if (tracked.profile_revision_unavailable === true) return 'accept';
+  if (incoming.profile_revision > tracked.profile_revision) return 'accept';
+  if (incoming.profile_revision < tracked.profile_revision) return 'ignore';
   return incomingComplete && !trackedComplete ? 'accept' : 'ignore';
 };
 

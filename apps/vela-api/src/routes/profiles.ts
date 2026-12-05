@@ -265,7 +265,7 @@ const createProfilesRoute = (env: Env) => {
           updated = await profilesDB.update(
             user_id,
             timestampedUpdates,
-            expected_preferences_version,
+            updates.preferences ? expected_preferences_version : undefined,
             {
               readCommitted: true,
             },

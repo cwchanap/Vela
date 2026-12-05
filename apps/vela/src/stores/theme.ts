@@ -5,12 +5,12 @@ import { useAuthStore } from './auth';
 
 const THEME_STORAGE_KEY = 'vela-dark-mode';
 
-// R29: bumped ONLY by the user-facing setDarkMode. Distinguishes a local user
-// edit from an auth-driven sync so a failed-save restore cannot overwrite a
-// newer local toggle.
-let localEditEpoch = 0;
-
 export const useThemeStore = defineStore('theme', () => {
+  // R29: bumped ONLY by the user-facing setDarkMode. Distinguishes a local user
+  // edit from an auth-driven sync so a failed-save restore cannot overwrite a
+  // newer local toggle.
+  let localEditEpoch = 0;
+
   // State
   const darkMode = ref<boolean>(false);
   const initialized = ref(false);

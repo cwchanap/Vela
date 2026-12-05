@@ -333,6 +333,32 @@ describe('useThemeStore', () => {
       expect(store.darkMode).toBe(true); // submitted draft restored
     });
 
+    it('keeps edit epochs independent across Pinia instances', async () => {
+      const { useThemeStore } = await import('./theme');
+      mockAuthStore.user = { id: 'user-1', preferences: {} };
+      const piniaA = createPinia();
+      const piniaB = createPinia();
+      const storeA = useThemeStore(piniaA);
+      const storeB = useThemeStore(piniaB);
+      storeA.setDarkMode(true); // submitted dark in instance A
+      let resolveSave: ((_ok: boolean) => void) | undefined;
+      mockAuthStore.updatePreferences.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveSave = resolve;
+          }),
+      );
+      const pending = storeA.saveToUserPreferences();
+      // A's refusal sync installs the remote value. An edit in a separate
+      // Pinia instance is not an edit in A and must not block A's restore.
+      storeA.syncWithUserPreferences(false);
+      storeB.setDarkMode(true);
+      mockAuthStore.error = 'Settings changed elsewhere.';
+      resolveSave?.(false);
+      await pending;
+      expect(storeA.darkMode).toBe(true);
+    });
+
     it('does not restore when the session generation changes while pending', async () => {
       const { useThemeStore } = await import('./theme');
       mockAuthStore.user = { id: 'user-1', preferences: {} };

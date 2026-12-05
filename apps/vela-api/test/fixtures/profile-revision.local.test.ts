@@ -284,7 +284,11 @@ function runLocalFixture() {
 
     test('scalar-only PUT advances the revision but preserves the preference UUID', async () => {
       const before = await storedRow();
-      const res = await putJson({ user_id: USER_ID, native_language: 'ja' });
+      const res = await putJson({
+        user_id: USER_ID,
+        native_language: 'ja',
+        expected_preferences_version: before?.preferences_version,
+      });
       expect(res.status).toBe(200);
       const body = await res.json();
       expect(body.profile.profile_revision).toBe(3);
@@ -322,11 +326,16 @@ function runLocalFixture() {
     test('profiles.update defensively ignores a caller-supplied profile_revision', async () => {
       // Cast narrows away the committed-without-projection sentinel: this
       // scenario must return a usable projection or the assertions below fail.
-      const result = (await profilesDb.update(USER_ID, {
-        // Runtime misuse: the reserved field must never become a SET path.
-        profile_revision: 999,
-        native_language: 'en',
-      } as never)) as Record<string, any> | null;
+      const result = (await profilesDb.update(
+        USER_ID,
+        {
+          // Runtime misuse: the reserved field must never become a SET path.
+          profile_revision: 999,
+          native_language: 'en',
+        } as never,
+        undefined,
+        { readCommitted: true },
+      )) as Record<string, any> | null;
       expect(result?.profile_revision).toBe(5);
       expect((await storedRow())?.profile_revision).toBe(5);
       expect((await storedRow())?.native_language).toBe('en');
@@ -377,7 +386,7 @@ function runLocalFixture() {
       expect(await res.json()).toEqual({ success: true });
       expect(errorLogs).toEqual([
         'Profile projection unreadable after committed update',
-        'Committed profile revision is invalid',
+        'Committed profile projection is unavailable',
       ]);
       // Verified through the raw client: the scalar write and the revision
       // increment both persisted despite the undecodable projection.
