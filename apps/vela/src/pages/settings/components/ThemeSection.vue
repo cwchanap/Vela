@@ -70,7 +70,7 @@ const saveThemeToProfile = async () => {
       type: 'negative',
       // A refusal/conflict sets the store's reload-or-resave wording; the
       // generic text only covers failures that set no error message.
-      message: authStore.error || 'Failed to save theme preference',
+      message: themeStore.saveError || 'Failed to save theme preference',
       position: 'top',
     });
   }

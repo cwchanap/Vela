@@ -14,6 +14,7 @@ export const useThemeStore = defineStore('theme', () => {
   // State
   const darkMode = ref<boolean>(false);
   const initialized = ref(false);
+  const saveError = ref<string | null>(null);
 
   // Getters
   const isDark = computed(() => darkMode.value);
@@ -85,6 +86,9 @@ export const useThemeStore = defineStore('theme', () => {
       const generation = authStore.sessionGeneration;
       const editEpoch = localEditEpoch;
       const ok = await authStore.updatePreferences({ darkMode: submitted });
+      // Capture the refusal before the reactive restore wait: a queued save
+      // may clear authStore.error while nextTick is pending.
+      saveError.value = ok ? null : authStore.error;
       // R23/R26/R29: a refused save (conflict/refusal) re-syncs the toggle to
       // the remote value through the auth $subscribe in boot/main.ts. That
       // sync lands within the current scheduler flush, so after nextTick the
@@ -112,6 +116,7 @@ export const useThemeStore = defineStore('theme', () => {
     // State
     darkMode,
     initialized,
+    saveError,
 
     // Getters
     isDark,

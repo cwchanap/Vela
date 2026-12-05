@@ -175,6 +175,7 @@ describe('Profiles Route', () => {
     mockProfilesDb.update.mockResolvedValueOnce({
       user_id: 'test-user',
       username: 'new-name',
+      profile_revision: 1,
       updated_at: new Date().toISOString(),
     });
     const app = createTestApp();
@@ -184,8 +185,13 @@ describe('Profiles Route', () => {
       body: JSON.stringify({ user_id: 'test-user', username: 'new-name' }),
     });
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { success: boolean };
+    const body = (await res.json()) as {
+      success: boolean;
+      profile?: { username?: string; profile_revision?: number };
+    };
     expect(body.success).toBe(true);
+    expect(body.profile?.username).toBe('new-name');
+    expect(body.profile?.profile_revision).toBe(1);
     // The success response is pre-serialized with an explicit content type.
     expect(res.headers.get('content-type')).toBe('application/json; charset=UTF-8');
   });

@@ -846,9 +846,10 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
         hasText:
           'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.',
       });
+    await secondTab.getByTestId('llm-effort-gemini-3.8-flash').scrollIntoViewIfNeeded();
     await expect(conflictNotify).toBeVisible();
     await expect(conflictNotify).toHaveCSS('opacity', '1');
-    await expect(conflictNotify).toBeInViewport();
+    await expect(conflictNotify).toBeInViewport({ ratio: 1 });
     // The Notify only appears after the replay decision, so exactly one PUT
     // (the refused attempt) left this tab: no automatic second PUT.
     expect(putsFromSecondTab).toBe(1);
@@ -858,7 +859,6 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
     expect(storedLlm?.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
     // The refusal leaves the dirty draft in place: 'low' is still selected.
     await expect(secondTab.getByTestId('llm-effort-gemini-3.8-flash')).toHaveValue('low');
-    await secondTab.getByTestId('llm-effort-gemini-3.8-flash').scrollIntoViewIfNeeded();
     await secondTab.screenshot({
       path: test.info().outputPath('same-override-conflict-375.png'),
       fullPage: false,
@@ -885,12 +885,12 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
   }) => {
     // Mirrors the real API's reserved-field rejection: profile_revision is
     // server-owned, so POST and PUT carrying one are 400s that never create
-    // or mutate the profile.
-    apiMock.seedProfile(SYNTHETIC_USER_A);
-    await gotoSettings(page);
-    const before = apiMock.profiles.get(SYNTHETIC_USER_A.userId);
+    // or mutate the profile. A static fixture page gives the page the app
+    // origin without booting the SPA (whose profile GET would auto-create the row).
+    await page.goto('/extension-test.html');
+    expect(apiMock.profiles.has(SYNTHETIC_USER_A.userId)).toBe(false);
 
-    const statuses = await page.evaluate(
+    const absentStatuses = await page.evaluate(
       async ([auth, userId]) => {
         const create = await fetch('/api/profiles/create', {
           method: 'POST',
@@ -907,12 +907,61 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
       [apiMock.expectedAuthorization, SYNTHETIC_USER_A.userId] as const,
     );
 
-    expect(statuses).toEqual([400, 400]);
-    // Nothing was created or mutated, and the rejected PUT was never logged.
+    expect(absentStatuses).toEqual([400, 400]);
+    expect(apiMock.profiles.has(SYNTHETIC_USER_A.userId)).toBe(false);
+
+    apiMock.seedProfile(SYNTHETIC_USER_A);
+    const beforeRevision = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.profile_revision;
+    const beforeUsername = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.username;
+    const updateStatus = await page.evaluate(
+      async ([auth, userId]) => {
+        const update = await fetch('/api/profiles/update', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
+          body: JSON.stringify({ user_id: userId, username: 'hijacked', profile_revision: 7 }),
+        });
+        return update.status;
+      },
+      [apiMock.expectedAuthorization, SYNTHETIC_USER_A.userId] as const,
+    );
+
+    expect(updateStatus).toBe(400);
+    // Nothing was mutated, and the rejected PUTs were never logged.
     const after = apiMock.profiles.get(SYNTHETIC_USER_A.userId);
-    expect(after?.profile_revision).toBe(before?.profile_revision);
-    expect(after?.username).toBe(before?.username);
+    expect(after?.profile_revision).toBe(beforeRevision);
+    expect(after?.username).toBe(beforeUsername);
     expect(apiMock.profilePuts).toHaveLength(0);
+  });
+
+  test('mirrors the username claim revision increment in the synthetic profile API', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    const profile = apiMock.seedProfile(SYNTHETIC_USER_A);
+    profile.username = null;
+    const revisionBeforeClaim = profile.profile_revision;
+    await page.goto('/extension-test.html');
+
+    const post = async (username: string) =>
+      page.evaluate(
+        async ([auth, userId, name]) => {
+          const response = await fetch('/api/profiles/create', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
+            body: JSON.stringify({ user_id: userId, username: name }),
+          });
+          return response.status;
+        },
+        [apiMock.expectedAuthorization, SYNTHETIC_USER_A.userId, username] as const,
+      );
+
+    expect(await post('claimed-name')).toBe(200);
+    expect(profile.username).toBe('claimed-name');
+    expect(profile.profile_revision).toBe(revisionBeforeClaim + 1);
+
+    expect(await post('other-name')).toBe(200);
+    expect(profile.username).toBe('claimed-name');
+    expect(profile.profile_revision).toBe(revisionBeforeClaim + 1);
   });
 
   test('should refuse editable LLM forms when the profile read has no contract', async ({

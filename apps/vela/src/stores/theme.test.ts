@@ -289,6 +289,29 @@ describe('useThemeStore', () => {
       expect(store.darkMode).toBe(false); // the user's newer choice wins over the restore
     });
 
+    it('captures the refusal error before the reactive restore wait', async () => {
+      const { useThemeStore } = await import('./theme');
+      mockAuthStore.user = { id: 'user-1', preferences: {} };
+      const store = useThemeStore();
+      store.setDarkMode(true);
+      const conflict = 'Settings changed elsewhere. Reload to see the remote settings.';
+      let resolveUpdate!: (_ok: boolean) => void;
+      mockAuthStore.updatePreferences.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveUpdate = resolve;
+          }),
+      );
+      mockAuthStore.error = conflict;
+
+      const pending = store.saveToUserPreferences();
+      resolveUpdate(false);
+      await Promise.resolve();
+      mockAuthStore.error = null;
+      expect(await pending).toBe(false);
+      expect(store.saveError).toBe(conflict);
+    });
+
     it('restores the submitted draft when a refused save installs the remote value', async () => {
       const { useThemeStore } = await import('./theme');
       mockAuthStore.user = { id: 'user-1', preferences: {} };
