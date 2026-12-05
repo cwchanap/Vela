@@ -51,4 +51,4 @@ On first 409:
 - **Browser:** existing disjoint-thinking, clear-to-Default and no-profile/failed-refresh retry tests stay green. Add one overlapping thinking two-tab scenario: stale B gets 409, no automatic retry, A persists, dirty B sees conflict feedback, explicit resave succeeds. Capture one ~375px screenshot directly in this test/evidence run; inspect against existing layout for legibility and overflow. No mockup or new visual harness.
 - **Delivery:** API and web unit/compile/lint/typecheck/build, standalone real API E2E and green existing mocked-settings CI; verify E2E outcomes and visual evidence through available MCP tools (not a particular provider). No native or human acceptance. No credential changes, new assets or new PR.
 
-Documentation only; implementation and acceptance remain outstanding.
+Implemented and accepted on PR #103 (design-to-impl run, 2026-12-05); evidence and rulings are in the PR body. The one deliberate deviation from §1 is `ReturnValues: 'NONE'` + consistent read instead of `ALL_NEW` (ledger R7).
