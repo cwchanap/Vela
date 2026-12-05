@@ -76,4 +76,4 @@
 - [ ] Existing disjoint/clear/no-profile browser regressions plus same-field conflict E2E pass; one narrow screenshot inspected; API/browser evidence verified through MCP.
 - [ ] Unit/compile/lint/typecheck/build and normal CI gates pass. All work in one PR; no new database CI service, cleanup script edits, migration, endpoint, credential or layout work.
 
-**Status:** planning docs only; no implementation or test pass claimed.
+**Status:** implemented on this branch (PR #103, 2026-12-05); implementation, test evidence and controller rulings are recorded in the PR body. Deviation from §Task 1 text: the conditional Update uses `ReturnValues: 'NONE'` and the projection comes from a consistent read (ledger R7) so a committed write can never be reported as failed.
