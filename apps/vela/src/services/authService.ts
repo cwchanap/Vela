@@ -125,27 +125,65 @@ interface ProfileApiRecord {
   last_activity?: string | null;
   preferences?: Record<string, unknown>;
   preferences_version?: string | null;
+  profile_revision?: number;
   preferences_read_contract?: string | null;
   created_at?: string;
   updated_at?: string;
 }
 
-const normalizeProfileRecord = (record: ProfileApiRecord): Profile => ({
-  id: record.user_id,
-  username: record.username ?? null,
-  email: record.email ?? null,
-  avatar_url: record.avatar_url ?? null,
-  native_language: record.native_language ?? 'en',
-  current_level: record.current_level ?? 1,
-  total_experience: record.total_experience ?? 0,
-  learning_streak: record.learning_streak ?? 0,
-  last_activity: record.last_activity ?? null,
-  preferences: (record.preferences ?? {}) as unknown as Profile['preferences'],
-  preferences_version: record.preferences_version ?? null,
-  preferences_read_contract: record.preferences_read_contract ?? null,
-  created_at: record.created_at ?? '',
-  updated_at: record.updated_at ?? '',
-});
+const isNonNegativeSafeInteger = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+// A projection proves it carries preference values only with a plain record:
+// null, arrays and non-objects behave like an absent key (marker stripped).
+const isPlainPreferencesRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// Fixed diagnostic for a committed save whose returned projection failed
+// normalization. Never includes the payload.
+const INVALID_SAVE_PROFILE_WARNING = 'Discarding invalid profile returned by a successful save';
+
+// Fixed warning for a GET whose projection carries no usable preferences.
+// Never includes the payload (R20).
+const VALUELESS_READ_WARNING = 'Profile read carried no usable preferences';
+
+const normalizeProfileRecord = (record: ProfileApiRecord): Profile => {
+  // The new API always emits a revision, normalizing absent stored metadata to
+  // 0. An omitted response field therefore means a rolled-back old API; accept
+  // it as legacy revision 0 and mark it unordered. A present malformed value is
+  // still corrupt metadata.
+  const revision = record.profile_revision;
+  const revisionless = revision === undefined;
+  if (!revisionless && !isNonNegativeSafeInteger(revision)) {
+    throw new Error('Invalid profile revision');
+  }
+  // A projection that carries no preference values cannot prove a complete
+  // read, so its read-contract marker (if any) is stripped before the store
+  // ever sees it.
+  const carriesPreferences = isPlainPreferencesRecord(record.preferences);
+  return {
+    id: record.user_id,
+    username: record.username ?? null,
+    email: record.email ?? null,
+    avatar_url: record.avatar_url ?? null,
+    native_language: record.native_language ?? 'en',
+    current_level: record.current_level ?? 1,
+    total_experience: record.total_experience ?? 0,
+    learning_streak: record.learning_streak ?? 0,
+    last_activity: record.last_activity ?? null,
+    preferences: (carriesPreferences
+      ? record.preferences
+      : {}) as unknown as Profile['preferences'],
+    preferences_version: record.preferences_version ?? null,
+    profile_revision: revision ?? 0,
+    ...(revisionless ? { profile_revision_unavailable: true } : {}),
+    preferences_read_contract: carriesPreferences
+      ? (record.preferences_read_contract ?? null)
+      : null,
+    created_at: record.created_at ?? '',
+    updated_at: record.updated_at ?? '',
+  };
+};
 
 class AuthService {
   /**
@@ -291,6 +329,14 @@ class AuthService {
     const data = await httpJsonAuth<{ profile: ProfileApiRecord | null }>(
       `${config.api.url}profiles?user_id=${encodeURIComponent(userId)}`,
     );
+    // R20: a GET projection without usable preferences (absent, or not a
+    // plain record) is a FAILED read, not a baseline — reject it before the
+    // {} shape fallback can erase the omission signal. The fallback stays
+    // only for the PUT omitted-projection path in updateUserProfile.
+    if (data.profile && !isPlainPreferencesRecord(data.profile.preferences)) {
+      console.warn(VALUELESS_READ_WARNING);
+      throw new Error('Profile preferences unavailable');
+    }
     return data.profile ? normalizeProfileRecord(data.profile) : null;
   }
 
@@ -310,11 +356,23 @@ class AuthService {
         }),
       });
 
-      const preferencesOmitted =
-        data.profile != null && !Object.hasOwn(data.profile, 'preferences');
+      if (data.profile == null) {
+        return { success: true, profile: null };
+      }
+      // Normalization of a committed save's projection is separate from the
+      // transport/write failure above: the write happened, so report success
+      // without an authoritative profile rather than a failed save.
+      let profile: Profile;
+      try {
+        profile = normalizeProfileRecord(data.profile);
+      } catch {
+        console.warn(INVALID_SAVE_PROFILE_WARNING);
+        return { success: true, profile: null };
+      }
+      const preferencesOmitted = !isPlainPreferencesRecord(data.profile.preferences);
       return {
         success: true,
-        profile: data.profile ? normalizeProfileRecord(data.profile) : null,
+        profile,
         ...(preferencesOmitted ? { preferencesOmitted: true } : {}),
       };
     } catch (error) {

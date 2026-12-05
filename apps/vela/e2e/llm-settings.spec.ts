@@ -797,6 +797,173 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
     await secondTab.close();
   });
 
+  test('refuses an automatic replay when both tabs edit the same thinking override, then accepts an explicit resave', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-3.8-flash' } },
+    });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google', 'openai']);
+    const secondTab = await page.context().newPage();
+    await gotoSettings(page);
+    await gotoSettings(secondTab);
+
+    // Tab A saves first; tab B's snapshot (and preferences_version) is stale.
+    await openCard(page, 'google');
+    await page.getByTestId('llm-effort-gemini-3.8-flash').click();
+    await page.getByRole('option', { name: 'high', exact: true }).click();
+    const firstSave = waitForProfilePut(page);
+    await page.getByTestId('llm-save-google').click();
+    expect((await firstSave).status()).toBe(200);
+
+    // Stale tab B edits the SAME override: the frozen intent's original (no
+    // override) no longer matches the remote value ('high'), so the replay
+    // must refuse instead of silently overwriting A's write.
+    await openCard(secondTab, 'google');
+    await secondTab.getByTestId('llm-effort-gemini-3.8-flash').click();
+    await secondTab.getByRole('option', { name: 'low', exact: true }).click();
+    let putsFromSecondTab = 0;
+    secondTab.on('request', (request) => {
+      if (request.url().includes('/api/profiles/update') && request.method() === 'PUT') {
+        putsFromSecondTab += 1;
+      }
+    });
+    const conflict = secondTab.waitForResponse(
+      (response) => response.url().includes('/api/profiles/update') && response.status() === 409,
+    );
+    await secondTab.getByTestId('llm-save-google').click();
+    await conflict;
+
+    await secondTab.setViewportSize({ width: 375, height: 812 });
+    // Delivery acceptance is scoped to the negative Notify itself, captured
+    // AFTER Quasar's slide-in transition settles (opacity 1 and fully in
+    // frame at 375px).
+    const conflictNotify = secondTab
+      // Quasar's negative type applies `bg-negative` (no `negative` class).
+      .locator('.q-notification.bg-negative')
+      .filter({
+        hasText:
+          'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.',
+      });
+    await secondTab.getByTestId('llm-effort-gemini-3.8-flash').scrollIntoViewIfNeeded();
+    await expect(conflictNotify).toBeVisible();
+    await expect(conflictNotify).toHaveCSS('opacity', '1');
+    await expect(conflictNotify).toBeInViewport({ ratio: 1 });
+    // The Notify only appears after the replay decision, so exactly one PUT
+    // (the refused attempt) left this tab: no automatic second PUT.
+    expect(putsFromSecondTab).toBe(1);
+    // A's write persists; the conflicted attempt never touched storage.
+    const storedLlm = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.preferences.llm as
+      { thinking?: Record<string, string> } | undefined;
+    expect(storedLlm?.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
+    // The refusal leaves the dirty draft in place: 'low' is still selected.
+    await expect(secondTab.getByTestId('llm-effort-gemini-3.8-flash')).toHaveValue('low');
+    await secondTab.screenshot({
+      path: test.info().outputPath('same-override-conflict-375.png'),
+      fullPage: false,
+    });
+
+    // An explicit resave intentionally overwrites the remote value.
+    const resave = secondTab.waitForResponse(
+      (response) => response.url().includes('/api/profiles/update') && response.status() === 200,
+    );
+    await secondTab.getByTestId('llm-save-google').click();
+    expect((await resave).status()).toBe(200);
+    expect(llmOf(apiMock.lastPut()).thinking).toEqual({ 'gemini-3.8-flash': 'low' });
+    const storedAfterResave = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.preferences.llm as
+      { thinking?: Record<string, string> } | undefined;
+    expect(storedAfterResave?.thinking).toEqual({ 'gemini-3.8-flash': 'low' });
+    // Exactly two PUTs left tab B in total: the refusal and the explicit resave.
+    expect(putsFromSecondTab).toBe(2);
+    await secondTab.close();
+  });
+
+  test('rejects a client-supplied profile_revision in the synthetic profile API', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    // Mirrors the real API's reserved-field rejection: profile_revision is
+    // server-owned, so POST and PUT carrying one are 400s that never create
+    // or mutate the profile. A static fixture page gives the page the app
+    // origin without booting the SPA (whose profile GET would auto-create the row).
+    await page.goto('/extension-test.html');
+    expect(apiMock.profiles.has(SYNTHETIC_USER_A.userId)).toBe(false);
+
+    const absentStatuses = await page.evaluate(
+      async ([auth, userId]) => {
+        const create = await fetch('/api/profiles/create', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
+          body: JSON.stringify({ user_id: userId, profile_revision: 7 }),
+        });
+        const update = await fetch('/api/profiles/update', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
+          body: JSON.stringify({ user_id: userId, username: 'hijacked', profile_revision: 7 }),
+        });
+        return [create.status, update.status];
+      },
+      [apiMock.expectedAuthorization, SYNTHETIC_USER_A.userId] as const,
+    );
+
+    expect(absentStatuses).toEqual([400, 400]);
+    expect(apiMock.profiles.has(SYNTHETIC_USER_A.userId)).toBe(false);
+
+    apiMock.seedProfile(SYNTHETIC_USER_A);
+    const beforeRevision = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.profile_revision;
+    const beforeUsername = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.username;
+    const updateStatus = await page.evaluate(
+      async ([auth, userId]) => {
+        const update = await fetch('/api/profiles/update', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
+          body: JSON.stringify({ user_id: userId, username: 'hijacked', profile_revision: 7 }),
+        });
+        return update.status;
+      },
+      [apiMock.expectedAuthorization, SYNTHETIC_USER_A.userId] as const,
+    );
+
+    expect(updateStatus).toBe(400);
+    // Nothing was mutated, and the rejected PUTs were never logged.
+    const after = apiMock.profiles.get(SYNTHETIC_USER_A.userId);
+    expect(after?.profile_revision).toBe(beforeRevision);
+    expect(after?.username).toBe(beforeUsername);
+    expect(apiMock.profilePuts).toHaveLength(0);
+  });
+
+  test('mirrors the username claim revision increment in the synthetic profile API', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    const profile = apiMock.seedProfile(SYNTHETIC_USER_A);
+    profile.username = null;
+    const revisionBeforeClaim = profile.profile_revision;
+    await page.goto('/extension-test.html');
+
+    const post = async (username: string) =>
+      page.evaluate(
+        async ([auth, userId, name]) => {
+          const response = await fetch('/api/profiles/create', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: auth ?? '' },
+            body: JSON.stringify({ user_id: userId, username: name }),
+          });
+          return response.status;
+        },
+        [apiMock.expectedAuthorization, SYNTHETIC_USER_A.userId, username] as const,
+      );
+
+    expect(await post('claimed-name')).toBe(200);
+    expect(profile.username).toBe('claimed-name');
+    expect(profile.profile_revision).toBe(revisionBeforeClaim + 1);
+
+    expect(await post('other-name')).toBe(200);
+    expect(profile.username).toBe('claimed-name');
+    expect(profile.profile_revision).toBe(revisionBeforeClaim + 1);
+  });
+
   test('should refuse editable LLM forms when the profile read has no contract', async ({
     authedPage: page,
     apiMock,

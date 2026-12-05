@@ -17,10 +17,15 @@ const pendingWrites: {
 
 const serverProfiles = new Map<string, Profile>();
 
+const cloneProfile = (profile: Profile): Profile => structuredClone(profile);
+
 const mockAuthService = {
   getCurrentSession: vi.fn(),
   onAuthStateChange: vi.fn(),
-  getUserProfile: vi.fn((userId: string) => Promise.resolve(serverProfiles.get(userId) ?? null)),
+  getUserProfile: vi.fn((userId: string) => {
+    const profile = serverProfiles.get(userId);
+    return Promise.resolve(profile ? cloneProfile(profile) : null);
+  }),
   signInWithGoogle: vi.fn(),
   signOut: vi.fn(),
   updateUserProfile: vi.fn((userId: string, profileData: ProfileData) => {
@@ -111,6 +116,8 @@ const makeProfile = (user: User): Profile => ({
   learning_streak: user.learning_streak,
   last_activity: null,
   preferences: user.preferences,
+  preferences_version: user.preferences_version ?? null,
+  profile_revision: 1,
   preferences_read_contract: user.preferences_read_contract ?? null,
   created_at: user.created_at,
   updated_at: user.updated_at,
@@ -127,19 +134,27 @@ const applyWrite = (index: number, response?: AuthResponse) => {
   const write = pendingWrites[index]!;
   const existing = serverProfiles.get(write.userId);
   if (existing) {
+    const next = cloneProfile(existing);
     const nextPrefs = write.data.preferences as Record<string, unknown> | undefined;
-    const storedLlm = (existing.preferences as Record<string, unknown> | undefined)?.llm;
-    Object.assign(existing, write.data);
+    const storedLlm = (next.preferences as Record<string, unknown> | undefined)?.llm;
+    Object.assign(next, structuredClone(write.data));
     // preserveStoredLlm: a write that omits llm keeps the raw stored subtree.
     if (nextPrefs && nextPrefs.llm === undefined && storedLlm !== undefined) {
-      (existing.preferences as Record<string, unknown>).llm = storedLlm;
+      (next.preferences as Record<string, unknown>).llm = storedLlm;
     }
-    existing.updated_at = nextWriteStamp();
+    // Every committed profile write increments the server revision.
+    next.profile_revision = (next.profile_revision ?? 0) + 1;
+    next.updated_at = nextWriteStamp();
+    serverProfiles.set(write.userId, next);
   }
   write.resolve(
     (response ?? {
       success: true,
-      profile: serverProfiles.get(write.userId),
+      // The API returns a fresh JSON projection per response, never the stored
+      // row by reference — clone so revision comparisons see distinct objects.
+      profile: serverProfiles.get(write.userId)
+        ? cloneProfile(serverProfiles.get(write.userId)!)
+        : undefined,
     }) as AuthResponse,
   );
 };
@@ -174,9 +189,10 @@ describe('llmSettings + auth account transitions (real stores)', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
-    mockAuthService.getUserProfile.mockImplementation((userId: string) =>
-      Promise.resolve(serverProfiles.get(userId) ?? null),
-    );
+    mockAuthService.getUserProfile.mockImplementation((userId: string) => {
+      const profile = serverProfiles.get(userId);
+      return Promise.resolve(profile ? cloneProfile(profile) : null);
+    });
     pendingWrites.length = 0;
     serverProfiles.clear();
     queryCache.clear();
@@ -427,6 +443,7 @@ describe('llmSettings + auth account transitions (real stores)', () => {
     Object.assign(existing, write.data);
     existing.updated_at = '2030-01-01T00:00:01.000Z';
     existing.preferences_version = 'committed-v1';
+    existing.profile_revision = (existing.profile_revision ?? 0) + 1;
     const omittedProfile = { ...existing } as Partial<Profile>;
     delete omittedProfile.preferences;
     delete omittedProfile.preferences_read_contract;
@@ -434,6 +451,9 @@ describe('llmSettings + auth account transitions (real stores)', () => {
       ...existing,
       preferences: makeProfile(makeUser('user-a', makeLlm())).preferences,
       preferences_version: null,
+      // A torn replica read of the pre-save row: lower revision despite its
+      // newer timestamp.
+      profile_revision: (existing.profile_revision ?? 1) - 1,
     };
     mockAuthService.getUserProfile.mockResolvedValueOnce(staleProfile);
     mockAuthService.getUserProfile.mockResolvedValueOnce(staleProfile);
@@ -705,13 +725,15 @@ describe('llmSettings + auth account transitions (real stores)', () => {
     );
   });
 
-  it('installs an equal-stamp profile change that keeps acknowledged non-secret preferences', async () => {
+  it('installs a progressed profile change that keeps acknowledged non-secret preferences', async () => {
     const { authStore, llmStore } = await acknowledgeGoogleHighSave();
     const acknowledged = serverProfiles.get('user-a')!;
     const progressed: Profile = {
       ...acknowledged,
       total_experience: 500,
       last_activity: '2030-02-01T00:00:00.000Z',
+      // A progress write commits after the acknowledged save.
+      profile_revision: (acknowledged.profile_revision ?? 0) + 1,
     };
     serverProfiles.set('user-a', progressed);
     invalidateProfileCache();
@@ -749,7 +771,7 @@ describe('llmSettings + auth account transitions (real stores)', () => {
     expect(llmStore.llm.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
   });
 
-  it('treats a default provider and model as one acknowledged selection during reconciliation', async () => {
+  it('treats a default provider and model as one acknowledged selection when the save beats a racing read', async () => {
     const { authStore, llmStore } = await stores();
     await signIn(authStore, 'user-a', makeLlm());
     const save = llmStore.saveDefault({ provider: 'openrouter', model: GOOGLE_DEFAULT });
@@ -774,6 +796,8 @@ describe('llmSettings + auth account transitions (real stores)', () => {
       profile: {
         ...base,
         updated_at: stamp,
+        // The committed save carries a higher revision than the racing read.
+        profile_revision: (base.profile_revision ?? 0) + 1,
         preferences: {
           ...(base.preferences as Record<string, unknown>),
           llm: makeLlm({ defaultModel: { provider: 'openrouter', model: GOOGLE_DEFAULT } }),

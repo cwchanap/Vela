@@ -116,6 +116,8 @@ export interface MockProfile {
   learning_streak: number;
   preferences: Record<string, unknown>;
   preferences_version?: string;
+  /** Server-owned snapshot counter; incremented on every successful PUT. */
+  profile_revision: number;
   // Response-only metadata. Mock storage never holds it.
   preferences_read_contract?: string;
   created_at: string;
@@ -255,6 +257,7 @@ const makeProfile = (user: SyntheticUser, preferences?: Record<string, unknown>)
   total_experience: 0,
   learning_streak: 0,
   preferences: { ...defaultPreferences(), ...(preferences ?? {}) },
+  profile_revision: 0,
   created_at: '2026-01-01T00:00:00.000Z',
   updated_at: '2026-01-01T00:00:00.000Z',
 });
@@ -464,6 +467,11 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
 
   if (path === '/api/profiles/create' && method === 'POST') {
     const body = readJsonBody(route);
+    // Mirror the create schema: profile_revision is server-owned and a
+    // supplied one is rejected before anything is created or mutated.
+    if (body.profile_revision !== undefined) {
+      return jsonResponse(route, { error: 'Invalid profile create' }, 400);
+    }
     const userId = typeof body.user_id === 'string' ? body.user_id : '';
     if (!userId) return jsonResponse(route, { error: 'user_id is required' }, 400);
     if (userId !== authUser.userId) {
@@ -473,13 +481,21 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
         403,
       );
     }
-    const exists = state.profiles.has(userId);
-    if (!exists) {
+    const existing = state.profiles.get(userId);
+    if (existing) {
+      // Mirror the real POST: an existing row with a null username claims the
+      // supplied username through a profile write, so its revision advances.
+      if (typeof body.username === 'string' && body.username && !existing.username) {
+        existing.username = body.username;
+        existing.profile_revision += 1;
+        existing.updated_at = new Date().toISOString();
+      }
+    } else {
       state.profiles.set(userId, makeProfile({ userId, username: userId, email: null }));
     }
     return jsonResponse(
       route,
-      exists ? { success: true, message: 'Profile already exists' } : { success: true },
+      existing ? { success: true, message: 'Profile already exists' } : { success: true },
     );
   }
 
@@ -495,6 +511,12 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
 
   if (path === '/api/profiles/update' && method === 'PUT') {
     const body = readJsonBody(route);
+    // Mirror UpdateProfileSchema: profile_revision is server-owned and a
+    // supplied one is a 400 before the request is logged or storage is
+    // touched.
+    if (body.profile_revision !== undefined) {
+      return jsonResponse(route, { error: 'Invalid profile update' }, 400);
+    }
     state.profilePuts.push(body);
     const userId = typeof body.user_id === 'string' ? body.user_id : '';
     if (!userId) return jsonResponse(route, { error: 'user_id is required' }, 400);
@@ -561,6 +583,9 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
     if (body.username !== undefined) profile.username = body.username as string | null;
     if (body.avatar_url !== undefined) profile.avatar_url = body.avatar_url as string | null;
     if (body.native_language !== undefined) profile.native_language = String(body.native_language);
+    // Every committed profile write increments the revision; rejected writes
+    // (400/409/428 above) return before this line.
+    profile.profile_revision += 1;
     profile.updated_at = new Date().toISOString();
     if (state.omitPutProfile) {
       return jsonResponse(route, { success: true });

@@ -91,6 +91,21 @@ describe('ThemeSection', () => {
       });
     });
 
+    it('surfaces the auth store conflict message on a refused save', async () => {
+      const conflictMessage =
+        'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.';
+      themeStore.saveError = conflictMessage;
+      vi.spyOn(themeStore, 'saveToUserPreferences').mockResolvedValue(false);
+
+      await wrapper.vm.saveThemeToProfile();
+
+      expect(Notify.create).toHaveBeenCalledWith({
+        type: 'negative',
+        message: conflictMessage,
+        position: 'top',
+      });
+    });
+
     it('shows no notification when the session changes while the save is pending', async () => {
       let resolveSave: ((_ok: boolean) => void) | undefined;
       vi.spyOn(themeStore, 'saveToUserPreferences').mockImplementation(

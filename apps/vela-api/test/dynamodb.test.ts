@@ -14,6 +14,8 @@ let sentences: typeof import('../src/dynamodb').sentences;
 let savedSentences: typeof import('../src/dynamodb').savedSentences;
 let userVocabularyProgress: typeof import('../src/dynamodb').userVocabularyProgress;
 let profiles: typeof import('../src/dynamodb').profiles;
+let isValidProfileRevision: typeof import('../src/dynamodb').isValidProfileRevision;
+let COMMITTED_WITHOUT_PROJECTION: typeof import('../src/dynamodb').COMMITTED_WITHOUT_PROJECTION;
 let gameSessions: typeof import('../src/dynamodb').gameSessions;
 let dailyProgress: typeof import('../src/dynamodb').dailyProgress;
 let myDictionaries: typeof import('../src/dynamodb').myDictionaries;
@@ -110,6 +112,8 @@ vi.mock('@aws-sdk/lib-dynamodb', () => ({
   savedSentences,
   userVocabularyProgress,
   profiles,
+  isValidProfileRevision,
+  COMMITTED_WITHOUT_PROJECTION,
   gameSessions,
   dailyProgress,
   myDictionaries,
@@ -467,9 +471,17 @@ describe('DynamoDB Operations', () => {
 
     test('should update a profile', async () => {
       const updatedAttrs = { email: 'new@example.com', username: 'newuser' };
-      mockSend.mockResolvedValueOnce({ Attributes: { user_id: mockUserId, ...updatedAttrs } });
+      // First send: the committed UpdateItem acknowledging {} (ReturnValues
+      // 'NONE'). Second send: the consistent re-read that rebuilds the
+      // projection, returning the row with the revision the write added.
+      mockSend.mockResolvedValueOnce({});
+      mockSend.mockResolvedValueOnce({
+        Item: { user_id: mockUserId, ...updatedAttrs, profile_revision: 1 },
+      });
 
-      const result = await profiles.update(mockUserId, updatedAttrs);
+      const result = await profiles.update(mockUserId, updatedAttrs, undefined, {
+        readCommitted: true,
+      });
 
       expect(mockUpdateCommand).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -477,11 +489,33 @@ describe('DynamoDB Operations', () => {
           Key: { user_id: mockUserId },
         }),
       );
-      expect(result).toEqual({ user_id: mockUserId, ...updatedAttrs });
+      expect(result).toEqual({ user_id: mockUserId, ...updatedAttrs, profile_revision: 1 });
+      // The post-commit projection comes from a strongly consistent read of
+      // the committed row.
+      const readCommand = mockGetCommand.mock.calls[0][0];
+      expect(readCommand.ConsistentRead).toBe(true);
+      expect(readCommand.Key).toEqual({ user_id: mockUserId });
+      expect(readCommand.TableName).toBe('vela-profiles');
+    });
+
+    test('update does not pay for a committed projection read unless requested', async () => {
+      mockSend.mockResolvedValueOnce({});
+      await expect(
+        profiles.update(mockUserId, { email: 'new@example.com' }),
+      ).resolves.toBeUndefined();
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockGetCommand).not.toHaveBeenCalled();
+    });
+
+    test('claimUsername does not pay for a committed projection read unless requested', async () => {
+      mockSend.mockResolvedValueOnce({});
+      await expect(profiles.claimUsername(mockUserId, 'oauth-name')).resolves.toBeUndefined();
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockGetCommand).not.toHaveBeenCalled();
     });
 
     test('guards preference replacement with its version and rotates the version', async () => {
-      mockSend.mockResolvedValueOnce({ Attributes: { user_id: mockUserId } });
+      mockSend.mockResolvedValueOnce({});
       await profiles.update(mockUserId, { preferences: { darkMode: true } }, 'old-version');
       const command = mockUpdateCommand.mock.calls[0][0];
       expect(command.ConditionExpression).toBe('#preferencesVersion = :expectedPreferencesVersion');
@@ -490,15 +524,56 @@ describe('DynamoDB Operations', () => {
     });
 
     test('allows a first preference write only when no version exists', async () => {
-      mockSend.mockResolvedValueOnce({ Attributes: { user_id: mockUserId } });
+      mockSend.mockResolvedValueOnce({});
       await profiles.update(mockUserId, { preferences: {} }, null);
       expect(mockUpdateCommand.mock.calls[0][0].ConditionExpression).toBe(
         'attribute_not_exists(#preferencesVersion)',
       );
     });
 
+    test('update increments the profile revision atomically in the same write', async () => {
+      mockSend.mockResolvedValueOnce({});
+      await profiles.update(mockUserId, { email: 'new@example.com' });
+      const command = mockUpdateCommand.mock.calls[0][0];
+      expect(command.UpdateExpression).toBe('SET #email = :email ADD #profileRevision :one');
+      expect(command.ExpressionAttributeNames['#profileRevision']).toBe('profile_revision');
+      expect(command.ExpressionAttributeValues[':one']).toBe(1);
+    });
+
+    test('update strips reserved fields from SET so SET and ADD cannot overlap', async () => {
+      mockSend.mockResolvedValueOnce({});
+      await profiles.update(mockUserId, {
+        email: 'new@example.com',
+        profile_revision: 999,
+        preferences_read_contract: 'complete-llm-v2',
+      } as Partial<Omit<import('../src/dynamodb').Profile, 'user_id' | 'profile_revision'>>);
+      const command = mockUpdateCommand.mock.calls[0][0];
+      expect(command.ExpressionAttributeNames).toEqual({
+        '#email': 'email',
+        '#profileRevision': 'profile_revision',
+      });
+      expect(Object.keys(command.ExpressionAttributeValues).sort()).toEqual([':email', ':one']);
+    });
+
+    test('update with only reserved fields still issues a valid ADD-only expression', async () => {
+      mockSend.mockResolvedValueOnce({});
+      await profiles.update(mockUserId, {
+        profile_revision: 999,
+        preferences_read_contract: 'complete-llm-v2',
+      } as Partial<Omit<import('../src/dynamodb').Profile, 'user_id' | 'profile_revision'>>);
+      expect(mockUpdateCommand.mock.calls[0][0].UpdateExpression).toBe('ADD #profileRevision :one');
+    });
+
+    test('preference CAS keeps the revision increment in the same conditional command', async () => {
+      mockSend.mockResolvedValueOnce({ Attributes: { user_id: mockUserId, profile_revision: 2 } });
+      await profiles.update(mockUserId, { preferences: { darkMode: true } }, 'old-version');
+      const command = mockUpdateCommand.mock.calls[0][0];
+      expect(command.ConditionExpression).toBe('#preferencesVersion = :expectedPreferencesVersion');
+      expect(command.UpdateExpression).toContain('ADD #profileRevision :one');
+    });
+
     test('claimUsername only writes while the stored username is absent, null, or empty', async () => {
-      mockSend.mockResolvedValueOnce({ Attributes: { user_id: mockUserId } });
+      mockSend.mockResolvedValueOnce({});
       await profiles.claimUsername(mockUserId, 'oauth-name');
       const command = mockUpdateCommand.mock.calls[0][0];
       expect(command.ConditionExpression).toBe(
@@ -507,6 +582,110 @@ describe('DynamoDB Operations', () => {
       expect(command.ExpressionAttributeValues[':username']).toBe('oauth-name');
       expect(command.ExpressionAttributeValues[':nullType']).toBe('NULL');
       expect(command.ExpressionAttributeValues[':empty']).toBe('');
+    });
+
+    test('claimUsername increments the profile revision in the same conditional write', async () => {
+      mockSend.mockResolvedValueOnce({});
+      await profiles.claimUsername(mockUserId, 'oauth-name');
+      const command = mockUpdateCommand.mock.calls[0][0];
+      expect(command.UpdateExpression).toBe(
+        'SET #username = :username, #updated_at = :updated_at ADD #profileRevision :one',
+      );
+      expect(command.ExpressionAttributeValues[':one']).toBe(1);
+    });
+
+    test('a failed conditional claim issues no separate revision increment', async () => {
+      mockSend.mockRejectedValueOnce(
+        Object.assign(new Error('Condition failed'), {
+          name: 'ConditionalCheckFailedException',
+        }),
+      );
+      await expect(profiles.claimUsername(mockUserId, 'oauth-name')).resolves.toBeNull();
+      // Condition and increment live in one command, so the failed condition
+      // above is the whole write: no second UpdateCommand may have been sent.
+      expect(mockSend).toHaveBeenCalledTimes(1);
+    });
+
+    test('a rejected preference CAS issues no increment and no post-commit re-read', async () => {
+      mockSend.mockRejectedValueOnce(
+        Object.assign(new Error('Condition failed'), {
+          name: 'ConditionalCheckFailedException',
+        }),
+      );
+      await expect(
+        profiles.update(mockUserId, { preferences: {} }, 'stale-version'),
+      ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+      // One send total: the rejected UpdateItem. No separate increment and no
+      // projection re-read may follow a failed condition.
+      expect(mockSend).toHaveBeenCalledTimes(1);
+    });
+
+    test('the committed UpdateItem acknowledges with ReturnValues NONE and keeps ADD + condition', async () => {
+      mockSend.mockResolvedValueOnce({});
+      await profiles.update(mockUserId, { preferences: { darkMode: true } }, 'old-version');
+      const command = mockUpdateCommand.mock.calls[0][0];
+      // NONE keeps the write acknowledgment decoupled from projection
+      // decoding: send() cannot throw on a committed row's unreadable data.
+      expect(command.ReturnValues).toBe('NONE');
+      expect(command.UpdateExpression).toContain('ADD #profileRevision :one');
+      expect(command.ConditionExpression).toBe('#preferencesVersion = :expectedPreferencesVersion');
+    });
+
+    test('update returns the committed-without-projection sentinel when the post-commit read throws', async () => {
+      // The committed UpdateItem resolves ({} for ReturnValues 'NONE'), then
+      // the consistent re-read fails — here with a TypeError like the
+      // installed SDK's convertNumber decode failures. Every read error maps
+      // to the sentinel: no message-pattern classification, and the committed
+      // write is never reported as failed.
+      mockSend.mockResolvedValueOnce({});
+      mockSend.mockRejectedValueOnce(
+        new TypeError('9007199254740993.5 is not a number this client can decode'),
+      );
+      await expect(
+        profiles.update(mockUserId, { email: 'new@example.com' }, undefined, {
+          readCommitted: true,
+        }),
+      ).resolves.toBe(COMMITTED_WITHOUT_PROJECTION);
+      expect(mockSend).toHaveBeenCalledTimes(2);
+    });
+
+    test('claimUsername returns the sentinel, never null, when the post-commit read throws', async () => {
+      // null is reserved for a lost conditional claim; a committed claim whose
+      // projection is unusable must not look like one.
+      mockSend.mockResolvedValueOnce({});
+      mockSend.mockRejectedValueOnce(
+        new TypeError('9007199254740993.5 is not a number this client can decode'),
+      );
+      await expect(
+        profiles.claimUsername(mockUserId, 'oauth-name', { readCommitted: true }),
+      ).resolves.toBe(COMMITTED_WITHOUT_PROJECTION);
+    });
+
+    test('a service-side ValidationException from a nonnumeric ADD stays a pre-commit write failure', async () => {
+      mockSend.mockRejectedValueOnce(
+        Object.assign(new Error('ValidationException: Invalid UpdateExpression operand'), {
+          name: 'ValidationException',
+          __type: 'com.amazon.coral.validate#ValidationException',
+        }),
+      );
+      await expect(profiles.update(mockUserId, { email: 'new@example.com' })).rejects.toThrow(
+        'DynamoDB operation failed',
+      );
+      // Pre-commit: the write was rejected, so no projection re-read runs.
+      expect(mockSend).toHaveBeenCalledTimes(1);
+    });
+
+    test('isValidProfileRevision accepts only non-negative safe integers', () => {
+      expect(isValidProfileRevision(0)).toBe(true);
+      expect(isValidProfileRevision(42)).toBe(true);
+      expect(isValidProfileRevision(Number.MAX_SAFE_INTEGER)).toBe(true);
+      expect(isValidProfileRevision(-1)).toBe(false);
+      expect(isValidProfileRevision(1.5)).toBe(false);
+      expect(isValidProfileRevision(Number.NaN)).toBe(false);
+      expect(isValidProfileRevision(Number.POSITIVE_INFINITY)).toBe(false);
+      expect(isValidProfileRevision('0')).toBe(false);
+      expect(isValidProfileRevision(null)).toBe(false);
+      expect(isValidProfileRevision(undefined)).toBe(false);
     });
 
     test('claimUsername returns null when a concurrent write already set the username', async () => {

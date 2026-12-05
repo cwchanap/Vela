@@ -24,12 +24,27 @@ export interface Profile {
   learning_streak?: number;
   preferences?: Record<string, unknown>;
   preferences_version?: string;
+  // Server-owned monotonic snapshot counter. Managed by ADD on every profile
+  // update; never a SET target and never client-supplied.
+  profile_revision?: number;
   // Response-only rollout metadata. Never written to DynamoDB.
   preferences_read_contract?: string;
   last_activity?: string;
   created_at?: string;
   updated_at?: string;
 }
+
+/** A profile_revision is valid only as a non-negative safe integer. Absent is
+ *  normalized to 0 by readers; anything else stored is corrupt. */
+export const isValidProfileRevision = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+/** Returned by profiles.update/claimUsername when the write itself committed
+ *  but the post-commit consistent read could not produce a usable projection
+ *  (missing row, invalid revision metadata, or a read-side decode failure).
+ *  The write is durable: callers must report success with unusable metadata,
+ *  never a failed save. */
+export const COMMITTED_WITHOUT_PROJECTION = Symbol('committed-without-profile');
 
 export interface GameSession {
   session_id?: string;
@@ -391,6 +406,38 @@ async function scanByJlptLevel(tableName: string, jlptLevels: number[], limit: n
   return shuffleArray(allItems).slice(0, limit);
 }
 
+/**
+ * Rebuild the projection after a committed profile write. Acknowledgment and
+ * decoding are structurally separated: the committed UpdateItem uses
+ * ReturnValues 'NONE' (send resolving ⇒ durable), and this strongly consistent
+ * read is the only place the stored revision is decoded. Any unusable outcome
+ * — missing row, invalid revision metadata, or a thrown decode error — becomes
+ * the sentinel instead of a failed write. The raw error is never logged:
+ * DynamoDB decode failures can echo stored attribute values.
+ */
+async function readCommittedProfile(
+  userId: string,
+): Promise<Profile | typeof COMMITTED_WITHOUT_PROJECTION> {
+  let item: Profile | undefined;
+  try {
+    const response = await docClient.send(
+      new GetCommand({
+        TableName: TABLE_NAMES.PROFILES,
+        Key: { user_id: userId },
+        ConsistentRead: true,
+      }),
+    );
+    item = response.Item as Profile | undefined;
+  } catch {
+    console.error('Profile projection unreadable after committed update');
+    return COMMITTED_WITHOUT_PROJECTION;
+  }
+  if (!item || !isValidProfileRevision(item.profile_revision)) {
+    return COMMITTED_WITHOUT_PROJECTION;
+  }
+  return item;
+}
+
 // Profiles operations
 export const profiles = {
   async get(userId: string) {
@@ -424,31 +471,38 @@ export const profiles = {
 
   async update(
     userId: string,
-    updates: Partial<Omit<Profile, 'user_id'>>,
+    updates: Partial<Omit<Profile, 'user_id' | 'profile_revision'>>,
     expectedPreferencesVersion?: string | null,
-  ) {
+    options: { readCommitted?: boolean } = {},
+  ): Promise<Profile | typeof COMMITTED_WITHOUT_PROJECTION | undefined> {
     try {
       if (expectedPreferencesVersion !== undefined) {
         updates = { ...updates, preferences_version: randomUUID() };
       }
-      const updateExpression =
-        'SET ' +
-        Object.keys(updates)
-          .map((key) => `#${key} = :${key}`)
-          .join(', ');
-      const expressionAttributeNames = Object.keys(updates).reduce(
+      // Reserved fields are managed below by ADD (or are response-only), so
+      // strip them defensively: SET and ADD must never touch profile_revision.
+      const settable = { ...updates } as Record<string, unknown>;
+      delete settable.profile_revision;
+      delete settable.preferences_read_contract;
+      const setKeys = Object.keys(settable);
+      const updateExpression = setKeys.length
+        ? 'SET ' +
+          setKeys.map((key) => `#${key} = :${key}`).join(', ') +
+          ' ADD #profileRevision :one'
+        : 'ADD #profileRevision :one';
+      const expressionAttributeNames = setKeys.reduce(
         (acc, key) => {
           acc[`#${key}`] = key;
           return acc;
         },
-        {} as Record<string, string>,
+        { '#profileRevision': 'profile_revision' } as Record<string, string>,
       );
-      const expressionAttributeValues = Object.keys(updates).reduce(
+      const expressionAttributeValues = setKeys.reduce(
         (acc, key) => {
-          acc[`:${key}`] = (updates as Record<string, unknown>)[key];
+          acc[`:${key}`] = (settable as Record<string, unknown>)[key];
           return acc;
         },
-        {} as Record<string, unknown>,
+        { ':one': 1 } as Record<string, unknown>,
       );
 
       if (expectedPreferencesVersion !== undefined) {
@@ -470,10 +524,14 @@ export const profiles = {
               ? 'attribute_not_exists(#preferencesVersion)'
               : '#preferencesVersion = :expectedPreferencesVersion',
         }),
-        ReturnValues: 'ALL_NEW',
+        ReturnValues: 'NONE',
       });
-      const response = await docClient.send(command);
-      return response.Attributes;
+      // Resolving ⇒ the write committed. Callers that need the projection opt
+      // into the consistent read below, so a corrupt stored revision can never
+      // make that committed write look failed.
+      await docClient.send(command);
+      if (!options.readCommitted) return undefined;
+      return await readCommittedProfile(userId);
     } catch (error) {
       if (expectedPreferencesVersion !== undefined && isConditionalCheckFailedError(error)) {
         throw error;
@@ -482,27 +540,39 @@ export const profiles = {
     }
   },
 
-  // Fills an unset username atomically. Returns the updated profile, or null
-  // when a concurrent write already set one — the existing value always wins.
-  async claimUsername(userId: string, username: string) {
+  // Fills an unset username atomically. With readCommitted, returns the re-read
+  // committed profile or the sentinel when that read is unusable; null stays
+  // reserved for the lost claim.
+  async claimUsername(
+    userId: string,
+    username: string,
+    options: { readCommitted?: boolean } = {},
+  ): Promise<Profile | typeof COMMITTED_WITHOUT_PROJECTION | null | undefined> {
     try {
       const command = new UpdateCommand({
         TableName: TABLE_NAMES.PROFILES,
         Key: { user_id: userId },
-        UpdateExpression: 'SET #username = :username, #updated_at = :updated_at',
+        UpdateExpression:
+          'SET #username = :username, #updated_at = :updated_at ADD #profileRevision :one',
         ConditionExpression:
           'attribute_not_exists(#username) OR attribute_type(#username, :nullType) OR #username = :empty',
-        ExpressionAttributeNames: { '#username': 'username', '#updated_at': 'updated_at' },
+        ExpressionAttributeNames: {
+          '#username': 'username',
+          '#updated_at': 'updated_at',
+          '#profileRevision': 'profile_revision',
+        },
         ExpressionAttributeValues: {
           ':username': username,
           ':updated_at': new Date().toISOString(),
           ':nullType': 'NULL',
           ':empty': '',
+          ':one': 1,
         },
-        ReturnValues: 'ALL_NEW',
+        ReturnValues: 'NONE',
       });
-      const response = await docClient.send(command);
-      return response.Attributes;
+      await docClient.send(command);
+      if (!options.readCommitted) return undefined;
+      return await readCommittedProfile(userId);
     } catch (error) {
       if (isConditionalCheckFailedError(error)) return null;
       handleDynamoError(error);

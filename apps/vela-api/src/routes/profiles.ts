@@ -14,7 +14,12 @@ import {
 } from '../profile-preferences';
 import { PREFERENCES_READ_CONTRACT } from '@vela/common/contracts/llm';
 import type { Env } from '../types';
-import { profiles as profilesDB, type Profile } from '../dynamodb';
+import {
+  COMMITTED_WITHOUT_PROJECTION,
+  isValidProfileRevision,
+  profiles as profilesDB,
+  type Profile,
+} from '../dynamodb';
 import { requireAuth, type AuthContext } from '../middleware/auth';
 import { UserIdQuerySchema } from '../validation';
 import { sanitizeError } from '../utils/sanitize-error';
@@ -43,8 +48,79 @@ const UpdateProfileSchema = z.preprocess(
     avatar_url: z.string().optional(),
     native_language: z.string().optional(),
     preferences: PreferencesSchema.optional(),
+    // Server-owned counter: never accepted from a client.
+    profile_revision: z.never({ error: 'profile_revision is read-only' }).optional(),
   }),
 );
+
+/**
+ * Response projection for an already-committed update. The write is durable
+ * by the time this runs, so every unusable stored value degrades the response
+ * (omit the profile, omit preferences, or both) instead of producing an error
+ * status. Returns plain objects so the caller controls serialization.
+ */
+const buildProfileUpdateResponse = (
+  updatedProfile: Profile | typeof COMMITTED_WITHOUT_PROJECTION | null | undefined,
+): { success: true; profile?: Profile } => {
+  // The db layer reports a committed write whose projection could not be
+  // rebuilt as the COMMITTED_WITHOUT_PROJECTION sentinel; a missing projection
+  // or invalid revision metadata is equally unusable. All mean the write is
+  // durable: report success without a profile rather than a failed save or raw
+  // data. (A legitimately empty object falls through to the revision check,
+  // which rejects it.)
+  if (updatedProfile === COMMITTED_WITHOUT_PROJECTION || updatedProfile == null) {
+    console.error('Committed profile projection is unavailable');
+    return { success: true };
+  }
+  if (!isValidProfileRevision(updatedProfile.profile_revision)) {
+    console.error('Committed profile revision is invalid');
+    return { success: true };
+  }
+  // Response metadata read from storage is never trusted. Strip it before
+  // handling the committed record and add it back only after sanitization
+  // succeeds.
+  delete updatedProfile.preferences_read_contract;
+  // The update already committed, so a malformed stored preference must not
+  // turn this success response into an error. Sanitize when possible
+  // (including profiles with no stored preferences yet) and fall back to a
+  // projection without preferences otherwise. Only a complete, sanitized
+  // response advertises the read contract. The spread stays outside the
+  // try below: a hostile stored getter must hit the caller's post-commit
+  // boundary, not re-enter sanitization.
+  const responseProfile = { ...updatedProfile };
+  try {
+    const sanitized = sanitizePreferencesForRead(updatedProfile.preferences);
+    if (sanitized) {
+      responseProfile.preferences = sanitized.preferences;
+      if (sanitized.isCompleteLlmSnapshot) {
+        responseProfile.preferences_read_contract = PREFERENCES_READ_CONTRACT;
+      }
+    } else {
+      console.error('Committed preferences failed sanitization');
+      delete responseProfile.preferences;
+      delete responseProfile.preferences_read_contract;
+    }
+  } catch (sanitizeFailure) {
+    console.error(
+      'Preferences sanitization threw for committed profile',
+      sanitizeError(sanitizeFailure, 'profile_sanitize'),
+    );
+    delete responseProfile.preferences;
+    delete responseProfile.preferences_read_contract;
+  }
+  // The write already committed, so a stored value JSON cannot encode (e.g. a
+  // large integer the SDK decodes as bigint) must not turn this success
+  // response into a 500. Serialization is probed first and a success without
+  // the profile is returned instead.
+  const body = { success: true as const, profile: responseProfile };
+  try {
+    JSON.stringify(body);
+  } catch {
+    console.error('Committed profile response serialization failed');
+    return { success: true };
+  }
+  return body;
+};
 
 const createProfilesRoute = (env: Env) => {
   console.debug('Creating profiles route with env:', env ? 'provided' : 'not provided');
@@ -82,6 +158,7 @@ const createProfilesRoute = (env: Env) => {
           total_experience: 0,
           learning_streak: 0,
           preferences: defaultPreferences,
+          profile_revision: 0,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
         };
@@ -94,6 +171,14 @@ const createProfilesRoute = (env: Env) => {
           profile = await profilesDB.get(user_id);
           if (!profile) throw error;
         }
+      }
+      // Legacy rows lack the attribute; only a present-but-invalid stored
+      // revision is corruption. Never echo the raw value.
+      if (profile.profile_revision === undefined) {
+        profile.profile_revision = 0;
+      } else if (!isValidProfileRevision(profile.profile_revision)) {
+        console.error('Invalid profile revision data');
+        return c.json({ error: 'Invalid profile revision data' }, 500);
       }
       const rawPreferences = profile.preferences;
       const sanitized = sanitizePreferencesForRead(rawPreferences);
@@ -175,48 +260,39 @@ const createProfilesRoute = (env: Env) => {
 
         // Add updated_at timestamp
         const timestampedUpdates = { ...updates, updated_at: new Date().toISOString() };
-        let updatedProfile = updates.preferences
-          ? await profilesDB.update(user_id, timestampedUpdates, expected_preferences_version)
-          : await profilesDB.update(user_id, timestampedUpdates);
-
-        if (updatedProfile) {
-          // Response metadata read from storage is never trusted. Strip it
-          // before handling the committed record and add it back only after
-          // sanitization succeeds.
-          delete updatedProfile.preferences_read_contract;
-          // The update already committed, so a malformed stored preference must
-          // not turn this success response into an error. Sanitize when possible
-          // (including profiles with no stored preferences yet) and fall back to
-          // a projection without preferences otherwise. Only a complete,
-          // sanitized response advertises the read contract.
-          const responseProfile = { ...updatedProfile };
-          try {
-            const sanitized = sanitizePreferencesForRead(updatedProfile.preferences);
-            if (sanitized) {
-              responseProfile.preferences = sanitized.preferences;
-              if (sanitized.isCompleteLlmSnapshot) {
-                responseProfile.preferences_read_contract = PREFERENCES_READ_CONTRACT;
-              }
-            } else {
-              console.error('Committed preferences failed sanitization');
-              delete responseProfile.preferences;
-              delete responseProfile.preferences_read_contract;
-            }
-          } catch (sanitizeFailure) {
-            console.error(
-              'Preferences sanitization threw for committed profile',
-              sanitizeError(sanitizeFailure, 'profile_sanitize'),
-            );
-            delete responseProfile.preferences;
-            delete responseProfile.preferences_read_contract;
+        let updated: Profile | typeof COMMITTED_WITHOUT_PROJECTION | null | undefined;
+        try {
+          updated = await profilesDB.update(
+            user_id,
+            timestampedUpdates,
+            updates.preferences ? expected_preferences_version : undefined,
+            {
+              readCommitted: true,
+            },
+          );
+        } catch (e) {
+          // The 409/500 mapping applies ONLY to the update call's own throw.
+          if (e instanceof Error && e.name === 'ConditionalCheckFailedException') {
+            return c.json({ error: 'Preferences changed elsewhere' }, 409);
           }
-          updatedProfile = responseProfile;
+          console.error('profiles update error', sanitizeError(e, 'profile_update'));
+          return c.json({ error: 'Failed to update profile' }, 500);
         }
-        return c.json({ success: true, profile: updatedProfile });
+        // Committed from here on: nothing may turn this into a non-200. The
+        // response is pre-serialized inside the guard so a serialization
+        // failure cannot escape as a half-sent error status.
+        try {
+          const body = buildProfileUpdateResponse(updated);
+          return c.body(JSON.stringify(body), 200, {
+            'content-type': 'application/json; charset=UTF-8',
+          });
+        } catch {
+          console.error('Committed profile response construction failed');
+          return c.json({ success: true });
+        }
       } catch (e) {
-        if (e instanceof Error && e.name === 'ConditionalCheckFailedException') {
-          return c.json({ error: 'Preferences changed elsewhere' }, 409);
-        }
+        // Pre-commit failures only: once the update call resolves, the guarded
+        // post-commit block above answers for itself and never reaches here.
         console.error('profiles update error', sanitizeError(e, 'profile_update'));
         return c.json({ error: 'Failed to update profile' }, 500);
       }
@@ -231,7 +307,14 @@ const createProfilesRoute = (env: Env) => {
         user_id: z.string().min(1, 'user_id is required'),
         email: z.string().email().optional(),
         username: z.string().optional(),
+        // Server-owned counter: never accepted from a client.
+        profile_revision: z.never({ error: 'profile_revision is read-only' }).optional(),
       }),
+      (result, c) => {
+        if (!result.success) {
+          return c.json({ error: 'Invalid profile creation' }, 400);
+        }
+      },
     ),
     async (c) => {
       try {
@@ -267,6 +350,7 @@ const createProfilesRoute = (env: Env) => {
           total_experience: 0,
           learning_streak: 0,
           preferences: defaultPreferences,
+          profile_revision: 0,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
         };

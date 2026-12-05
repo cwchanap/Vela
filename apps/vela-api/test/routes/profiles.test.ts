@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { LLM_PROVIDER_REGISTRY, PREFERENCES_READ_CONTRACT } from '@vela/common/contracts/llm';
 import type { Env } from '../../src/types';
 import { profiles } from '../../src/routes/profiles';
+import { COMMITTED_WITHOUT_PROJECTION } from '../../src/dynamodb';
 import { PreferencesReadSchema } from '../../src/profile-preferences';
 
 const mockProfilesDb = {
@@ -174,6 +175,7 @@ describe('Profiles Route', () => {
     mockProfilesDb.update.mockResolvedValueOnce({
       user_id: 'test-user',
       username: 'new-name',
+      profile_revision: 1,
       updated_at: new Date().toISOString(),
     });
     const app = createTestApp();
@@ -183,8 +185,15 @@ describe('Profiles Route', () => {
       body: JSON.stringify({ user_id: 'test-user', username: 'new-name' }),
     });
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { success: boolean };
+    const body = (await res.json()) as {
+      success: boolean;
+      profile?: { username?: string; profile_revision?: number };
+    };
     expect(body.success).toBe(true);
+    expect(body.profile?.username).toBe('new-name');
+    expect(body.profile?.profile_revision).toBe(1);
+    // The success response is pre-serialized with an explicit content type.
+    expect(res.headers.get('content-type')).toBe('application/json; charset=UTF-8');
   });
 
   test('PUT /update returns 403 when user_id does not match', async () => {
@@ -396,6 +405,7 @@ describe('Profiles Route', () => {
         preferences: expect.objectContaining({ dailyGoal: 30 }),
       }),
       null,
+      { readCommitted: true },
     );
   });
 
@@ -404,6 +414,7 @@ describe('Profiles Route', () => {
       user_id: 'test-user',
       username: 'new-name',
       preferences: { difficulty: 123 },
+      profile_revision: 1,
       updated_at: new Date().toISOString(),
     });
     const app = createTestApp();
@@ -428,6 +439,7 @@ describe('Profiles Route', () => {
       user_id: 'test-user',
       username: 'new-name',
       preferences: { dailyGoal: { toString: 0 } },
+      profile_revision: 1,
       updated_at: new Date().toISOString(),
     });
     const app = createTestApp();
@@ -493,6 +505,7 @@ describe('Profiles Route', () => {
     const stored: Record<string, unknown> = {
       user_id: 'test-user',
       preferences: {},
+      profile_revision: 0,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
@@ -595,6 +608,264 @@ describe('Profiles Route', () => {
     expect(logged).not.toContain(sentinelProperty);
     expect(logged).not.toContain('ZodError');
     expect(mockProfilesDb.update).not.toHaveBeenCalled();
+  });
+
+  test('GET / normalizes an absent stored revision to 0 without mutating', async () => {
+    mockProfilesDb.get.mockResolvedValueOnce({ user_id: 'test-user', username: 'legacy' });
+    const res = await createTestApp().request('/?user_id=test-user');
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.profile.profile_revision).toBe(0);
+    expect(mockProfilesDb.create).not.toHaveBeenCalled();
+    expect(mockProfilesDb.update).not.toHaveBeenCalled();
+  });
+
+  test('GET / auto-creates a profile with revision 0', async () => {
+    mockProfilesDb.get.mockResolvedValueOnce(null);
+    mockProfilesDb.create.mockResolvedValueOnce(undefined);
+    const res = await createTestApp().request('/?user_id=test-user');
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.profile.profile_revision).toBe(0);
+    expect(mockProfilesDb.create).toHaveBeenCalledWith(
+      expect.objectContaining({ profile_revision: 0 }),
+    );
+  });
+
+  test('GET / returns a sanitized 500 for an invalid stored revision', async () => {
+    const { result: res, logged } = await withConsoleCapture(async () => {
+      mockProfilesDb.get.mockResolvedValueOnce({
+        user_id: 'test-user',
+        profile_revision: 'corrupt-revision-sentinel',
+      });
+      return createTestApp().request('/?user_id=test-user');
+    });
+    expect(res.status).toBe(500);
+    const body = await res.json();
+    expect(JSON.stringify(body)).not.toContain('corrupt-revision-sentinel');
+    expect(logged).not.toContain('corrupt-revision-sentinel');
+  });
+
+  test('POST /create writes revision 0 on the new profile', async () => {
+    mockProfilesDb.get.mockResolvedValueOnce(null);
+    mockProfilesDb.create.mockResolvedValueOnce(undefined);
+    const res = await createTestApp().request('/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'test-user' }),
+    });
+    expect(res.status).toBe(200);
+    expect(mockProfilesDb.create).toHaveBeenCalledWith(
+      expect.objectContaining({ profile_revision: 0 }),
+    );
+  });
+
+  test('PUT /update rejects a client-supplied profile_revision with 400', async () => {
+    const res = await putUpdate({
+      user_id: 'test-user',
+      username: 'new-name',
+      profile_revision: 7,
+    });
+    expect(res.status).toBe(400);
+    expect(mockProfilesDb.update).not.toHaveBeenCalled();
+  });
+
+  test('PUT /update returns the rotated version and revision on a successful preference save', async () => {
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { darkMode: true },
+      preferences_version: 'rotated-uuid',
+      profile_revision: 5,
+    });
+    const res = await putUpdate({
+      user_id: 'test-user',
+      expected_preferences_version: null,
+      preferences: { darkMode: true },
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.success).toBe(true);
+    expect(body.profile.profile_revision).toBe(5);
+    expect(body.profile.preferences_version).toBe('rotated-uuid');
+  });
+
+  test('PUT /update bumps the revision on a non-preference save without rotating the version', async () => {
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      username: 'new-name',
+      profile_revision: 3,
+    });
+    const res = await putUpdate({
+      user_id: 'test-user',
+      username: 'new-name',
+      expected_preferences_version: '00000000-0000-7000-8000-000000000000',
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.profile.profile_revision).toBe(3);
+    // Undefined CAS token: no preferences_version rotation, even when the
+    // scalar-only request carries a stale copy of the CAS field.
+    expect(mockProfilesDb.update.mock.calls[0]?.[2]).toBeUndefined();
+    expect(mockProfilesDb.update.mock.calls[0]?.[3]).toEqual({ readCommitted: true });
+  });
+
+  test('PUT /update returns success without profile when committed revision metadata is invalid', async () => {
+    const { result: res, logged } = await withConsoleCapture(async () => {
+      mockProfilesDb.update.mockResolvedValueOnce({
+        user_id: 'test-user',
+        username: 'new-name',
+        profile_revision: 'corrupt-revision-sentinel',
+      });
+      return putUpdate({ user_id: 'test-user', username: 'new-name' });
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.success).toBe(true);
+    expect(body).not.toHaveProperty('profile');
+    expect(JSON.stringify(body)).not.toContain('corrupt-revision-sentinel');
+    expect(logged).not.toContain('corrupt-revision-sentinel');
+  });
+
+  test('POST /create rejects a client-supplied profile_revision with a sanitized 400 and writes nothing', async () => {
+    const res = await createTestApp().request('/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'test-user', profile_revision: 7 }),
+    });
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    // Sanitized: a fixed error shape, no echoes of the rejected value.
+    expect(body).toEqual({ error: 'Invalid profile creation' });
+    expect(JSON.stringify(body)).not.toContain('profile_revision is read-only');
+    expect(mockProfilesDb.get).not.toHaveBeenCalled();
+    expect(mockProfilesDb.create).not.toHaveBeenCalled();
+    expect(mockProfilesDb.claimUsername).not.toHaveBeenCalled();
+    expect(mockProfilesDb.update).not.toHaveBeenCalled();
+  });
+
+  test('PUT /update reports committed success when the committed projection fails JSON serialization', async () => {
+    // Distinct from the undecodable-revision case: here the revision is valid
+    // and sanitization passes, but a stored non-JSON value (a large integer
+    // the DynamoDB SDK decodes as bigint) makes Hono's JSON serialization
+    // throw. The write is committed, so the response must stay a success
+    // without a profile instead of a 500 after the fact.
+    const errorCalls: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errorCalls.push(args.map(serializeLogArg).join(' '));
+    });
+    let res: Response;
+    try {
+      mockProfilesDb.update.mockResolvedValueOnce({
+        user_id: 'test-user',
+        username: 'new-name',
+        total_experience: BigInt(2) ** 70n,
+        profile_revision: 4,
+      });
+      res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(res.status).toBe(200);
+    // Exactly { success: true }: the committed save is never reported failed.
+    expect(await res.json()).toEqual({ success: true });
+    expect(errorCalls).toEqual(['Committed profile response serialization failed']);
+  });
+
+  test('PUT /update reports committed success when the stored preferences getter throws', async () => {
+    // A committed profile whose preferences accessor throws must not turn the
+    // already-durable save into a 500: the post-commit boundary answers with a
+    // success without a profile and one fixed, payload-free diagnostic.
+    const errorCalls: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errorCalls.push(args.map(serializeLogArg).join(' '));
+    });
+    let res: Response;
+    try {
+      const committed: Record<string, unknown> = {
+        user_id: 'test-user',
+        username: 'new-name',
+        profile_revision: 4,
+      };
+      Object.defineProperty(committed, 'preferences', {
+        enumerable: true,
+        get() {
+          throw new Error('preferences accessor boom');
+        },
+      });
+      mockProfilesDb.update.mockResolvedValueOnce(committed);
+      res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ success: true });
+    expect(errorCalls).toEqual(['Committed profile response construction failed']);
+  });
+
+  test('PUT /update reports committed success when the update resolves undefined', async () => {
+    // Spy on console.error only: the route factory's own console.log noise is
+    // not part of this contract. The captured calls must be exactly one fixed
+    // diagnostic — no raw payload, nothing else.
+    const errorCalls: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errorCalls.push(args.map(serializeLogArg).join(' '));
+    });
+    let res: Response;
+    try {
+      mockProfilesDb.update.mockResolvedValueOnce(undefined);
+      res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(res.status).toBe(200);
+    // Exact body: a committed write is never reported as failed.
+    expect(await res.json()).toEqual({ success: true });
+    expect(errorCalls).toEqual(['Committed profile projection is unavailable']);
+  });
+
+  test('PUT /update treats a projection without a revision attribute as unusable metadata', async () => {
+    const { result: res } = await withConsoleCapture(async () => {
+      mockProfilesDb.update.mockResolvedValueOnce({ user_id: 'test-user', username: 'new-name' });
+      return putUpdate({ user_id: 'test-user', username: 'new-name' });
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ success: true });
+  });
+
+  test('PUT /update reports committed success on the committed-without-projection sentinel', async () => {
+    // Guard against a vacuous pass: the sentinel must be the real module symbol.
+    expect(typeof COMMITTED_WITHOUT_PROJECTION).toBe('symbol');
+    // console.error only, so the route factory's console.log noise is excluded:
+    // the sentinel must produce exactly one fixed diagnostic.
+    const errorCalls: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errorCalls.push(args.map(serializeLogArg).join(' '));
+    });
+    let res: Response;
+    try {
+      mockProfilesDb.update.mockResolvedValueOnce(COMMITTED_WITHOUT_PROJECTION);
+      res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(res.status).toBe(200);
+    // Exactly { success: true }: no profile key, no raw projection data.
+    expect(await res.json()).toEqual({ success: true });
+    expect(errorCalls).toEqual(['Committed profile projection is unavailable']);
+  });
+
+  test('PUT /update keeps a valid revision on the omitted-preferences projection', async () => {
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      preferences: { difficulty: 123 },
+      profile_revision: 6,
+    });
+    const res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.success).toBe(true);
+    expect(body.profile).not.toHaveProperty('preferences');
+    expect(body.profile.profile_revision).toBe(6);
   });
 
   test('GET / drops a corrupted non-object llm subtree without failing', async () => {
@@ -714,6 +985,7 @@ describe('Profiles Route', () => {
       username: 'new-name',
       preferences: { difficulty: 123 },
       preferences_read_contract: PREFERENCES_READ_CONTRACT,
+      profile_revision: 1,
       updated_at: '2030-01-01T00:00:00.000Z',
     });
     const res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
