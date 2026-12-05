@@ -152,8 +152,9 @@ const normalizeProfileRecord = (record: ProfileApiRecord): Profile => {
   // 0. An omitted response field therefore means a rolled-back old API; accept
   // it as legacy revision 0 and mark it unordered. A present malformed value is
   // still corrupt metadata.
-  const revisionless = record.profile_revision === undefined;
-  if (!revisionless && !isNonNegativeSafeInteger(record.profile_revision)) {
+  const revision = record.profile_revision;
+  const revisionless = revision === undefined;
+  if (!revisionless && !isNonNegativeSafeInteger(revision)) {
     throw new Error('Invalid profile revision');
   }
   // A projection that carries no preference values cannot prove a complete
@@ -174,7 +175,7 @@ const normalizeProfileRecord = (record: ProfileApiRecord): Profile => {
       ? record.preferences
       : {}) as unknown as Profile['preferences'],
     preferences_version: record.preferences_version ?? null,
-    profile_revision: revisionless ? 0 : record.profile_revision,
+    profile_revision: revision ?? 0,
     ...(revisionless ? { profile_revision_unavailable: true } : {}),
     preferences_read_contract: carriesPreferences
       ? (record.preferences_read_contract ?? null)
