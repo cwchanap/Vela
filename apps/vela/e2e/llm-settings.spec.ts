@@ -797,6 +797,80 @@ test.describe('LLM Settings - Non-secret two-tab settings', () => {
     await secondTab.close();
   });
 
+  test('refuses an automatic replay when both tabs edit the same thinking override, then accepts an explicit resave', async ({
+    authedPage: page,
+    apiMock,
+  }) => {
+    apiMock.seedProfile(SYNTHETIC_USER_A, {
+      llm: { thinking: {}, defaultModel: { provider: 'google', model: 'gemini-3.8-flash' } },
+    });
+    apiMock.seedLlmCredentials(SYNTHETIC_USER_A, ['google', 'openai']);
+    const secondTab = await page.context().newPage();
+    await gotoSettings(page);
+    await gotoSettings(secondTab);
+
+    // Tab A saves first; tab B's snapshot (and preferences_version) is stale.
+    await openCard(page, 'google');
+    await page.getByTestId('llm-effort-gemini-3.8-flash').click();
+    await page.getByRole('option', { name: 'high', exact: true }).click();
+    const firstSave = waitForProfilePut(page);
+    await page.getByTestId('llm-save-google').click();
+    expect((await firstSave).status()).toBe(200);
+
+    // Stale tab B edits the SAME override: the frozen intent's original (no
+    // override) no longer matches the remote value ('high'), so the replay
+    // must refuse instead of silently overwriting A's write.
+    await openCard(secondTab, 'google');
+    await secondTab.getByTestId('llm-effort-gemini-3.8-flash').click();
+    await secondTab.getByRole('option', { name: 'low', exact: true }).click();
+    let putsFromSecondTab = 0;
+    secondTab.on('request', (request) => {
+      if (request.url().includes('/api/profiles/update') && request.method() === 'PUT') {
+        putsFromSecondTab += 1;
+      }
+    });
+    const conflict = secondTab.waitForResponse(
+      (response) => response.url().includes('/api/profiles/update') && response.status() === 409,
+    );
+    await secondTab.getByTestId('llm-save-google').click();
+    await conflict;
+
+    await secondTab.setViewportSize({ width: 375, height: 812 });
+    await expect(
+      secondTab.getByText(
+        'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.',
+      ),
+    ).toBeVisible();
+    // The Notify only appears after the replay decision, so exactly one PUT
+    // (the refused attempt) left this tab: no automatic second PUT.
+    expect(putsFromSecondTab).toBe(1);
+    // A's write persists; the conflicted attempt never touched storage.
+    const storedLlm = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.preferences.llm as
+      { thinking?: Record<string, string> } | undefined;
+    expect(storedLlm?.thinking).toEqual({ 'gemini-3.8-flash': 'high' });
+    // The refusal leaves the dirty draft in place: 'low' is still selected.
+    await expect(secondTab.getByTestId('llm-effort-gemini-3.8-flash')).toHaveValue('low');
+    await secondTab.getByTestId('llm-effort-gemini-3.8-flash').scrollIntoViewIfNeeded();
+    await secondTab.screenshot({
+      path: test.info().outputPath('same-override-conflict-375.png'),
+      fullPage: false,
+    });
+
+    // An explicit resave intentionally overwrites the remote value.
+    const resave = secondTab.waitForResponse(
+      (response) => response.url().includes('/api/profiles/update') && response.status() === 200,
+    );
+    await secondTab.getByTestId('llm-save-google').click();
+    expect((await resave).status()).toBe(200);
+    expect(llmOf(apiMock.lastPut()).thinking).toEqual({ 'gemini-3.8-flash': 'low' });
+    const storedAfterResave = apiMock.profiles.get(SYNTHETIC_USER_A.userId)?.preferences.llm as
+      { thinking?: Record<string, string> } | undefined;
+    expect(storedAfterResave?.thinking).toEqual({ 'gemini-3.8-flash': 'low' });
+    // Exactly two PUTs left tab B in total: the refusal and the explicit resave.
+    expect(putsFromSecondTab).toBe(2);
+    await secondTab.close();
+  });
+
   test('should refuse editable LLM forms when the profile read has no contract', async ({
     authedPage: page,
     apiMock,
