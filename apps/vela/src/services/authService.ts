@@ -143,6 +143,10 @@ const isPlainPreferencesRecord = (value: unknown): value is Record<string, unkno
 // normalization. Never includes the payload.
 const INVALID_SAVE_PROFILE_WARNING = 'Discarding invalid profile returned by a successful save';
 
+// Fixed warning for a GET whose projection carries no usable preferences.
+// Never includes the payload (R20).
+const VALUELESS_READ_WARNING = 'Profile read carried no usable preferences';
+
 const normalizeProfileRecord = (record: ProfileApiRecord): Profile => {
   // The server normalizes absent stored revisions to 0; a response without a
   // valid one is malformed metadata, not revision 0.
@@ -320,6 +324,14 @@ class AuthService {
     const data = await httpJsonAuth<{ profile: ProfileApiRecord | null }>(
       `${config.api.url}profiles?user_id=${encodeURIComponent(userId)}`,
     );
+    // R20: a GET projection without usable preferences (absent, or not a
+    // plain record) is a FAILED read, not a baseline — reject it before the
+    // {} shape fallback can erase the omission signal. The fallback stays
+    // only for the PUT omitted-projection path in updateUserProfile.
+    if (data.profile && !isPlainPreferencesRecord(data.profile.preferences)) {
+      console.warn(VALUELESS_READ_WARNING);
+      throw new Error('Profile preferences unavailable');
+    }
     return data.profile ? normalizeProfileRecord(data.profile) : null;
   }
 
