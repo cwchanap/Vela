@@ -240,7 +240,18 @@ const createProfilesRoute = (env: Env) => {
           delete responseProfile.preferences;
           delete responseProfile.preferences_read_contract;
         }
-        return c.json({ success: true, profile: responseProfile });
+        // The write already committed, so a stored value JSON cannot encode
+        // (e.g. a large integer the SDK decodes as bigint) must not turn this
+        // success response into a 500 via the catch below. Serialization is
+        // probed first and a success without the profile is returned instead.
+        const body = { success: true, profile: responseProfile };
+        try {
+          JSON.stringify(body);
+        } catch {
+          console.error('Committed profile response serialization failed');
+          return c.json({ success: true });
+        }
+        return c.json(body);
       } catch (e) {
         if (e instanceof Error && e.name === 'ConditionalCheckFailedException') {
           return c.json({ error: 'Preferences changed elsewhere' }, 409);
