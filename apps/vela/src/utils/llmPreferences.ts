@@ -37,8 +37,10 @@ export const isLlmPreferences = (value: unknown): value is LlmPreferences => {
   return (
     !!candidate.thinking &&
     typeof candidate.thinking === 'object' &&
+    !Array.isArray(candidate.thinking) &&
     !!dm &&
     typeof dm === 'object' &&
+    !Array.isArray(dm) &&
     Object.hasOwn(dm, 'provider') &&
     Object.hasOwn(dm, 'model') &&
     isKnownProvider(dm.provider) &&

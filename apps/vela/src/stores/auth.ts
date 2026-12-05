@@ -108,9 +108,9 @@ export const compareProfileRevisions = (
   // Rolled-back revisionless responses cannot be ordered. While either side is
   // legacy, latest response wins; the first numbered response re-enables
   // ordering. One exception: an unmarked/incomplete legacy response must not
-  // strip the write contract from a complete numbered snapshot.
+  // overwrite a numbered snapshot's watermark.
   if (incoming.profile_revision_unavailable === true) {
-    if (tracked.profile_revision_unavailable !== true && trackedComplete && !incomingComplete) {
+    if (tracked.profile_revision_unavailable !== true && !incomingComplete) {
       return 'ignore';
     }
     return 'accept';
@@ -119,6 +119,14 @@ export const compareProfileRevisions = (
   if (incoming.profile_revision > tracked.profile_revision) return 'accept';
   if (incoming.profile_revision < tracked.profile_revision) return 'ignore';
   return incomingComplete && !trackedComplete ? 'accept' : 'ignore';
+};
+
+const pathsOverlap = (a: readonly string[], b: readonly string[]): boolean => {
+  const length = Math.min(a.length, b.length);
+  for (let index = 0; index < length; index += 1) {
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
 };
 
 type PreferencesUpdater = (_current: UserPreferences) => Partial<UserPreferences>;
@@ -131,6 +139,7 @@ type ProfilePatch = Omit<ProfileData, 'preferences'> & {
 
 interface PreferenceWriteOptions {
   unchangedScalarKeysAreIntent?: boolean;
+  captureError?: (_errorMessage: string | null) => void;
 }
 
 export const useAuthStore = defineStore('auth', () => {
@@ -529,6 +538,8 @@ export const useAuthStore = defineStore('auth', () => {
           setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
         } else if (
           trackedApplies &&
+          profile.profile_revision_unavailable !== true &&
+          tracked.profile.profile_revision_unavailable !== true &&
           profile.profile_revision === tracked.profile.profile_revision
         ) {
           // An equal-revision network confirmation re-caches the tracked
@@ -652,6 +663,7 @@ export const useAuthStore = defineStore('auth', () => {
     return enqueuePreferenceMutation(async () => {
       let current = user.value;
       if (!current || current.id !== userId || sessionGeneration.value !== generation) {
+        preferenceWriteOptions.captureError?.(null);
         return false;
       }
 
@@ -663,6 +675,7 @@ export const useAuthStore = defineStore('auth', () => {
         trackedAcknowledgment.profile.id === userId
       ) {
         setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
+        preferenceWriteOptions.captureError?.(error.value);
         return false;
       }
 
@@ -701,6 +714,7 @@ export const useAuthStore = defineStore('auth', () => {
                 },
               );
         const frozenPaths = new Set(frozenLeaves.map((leaf) => JSON.stringify(leaf.path)));
+        let displayFallbackLeaves = frozenLeaves;
         const displayOnlyState =
           displayOnlyPreferenceWrites?.generation === generation &&
           displayOnlyPreferenceWrites.userId === userId
@@ -709,16 +723,26 @@ export const useAuthStore = defineStore('auth', () => {
         // A no-profile fallback can already show the submitted value. Freezing
         // then yields no leaf, but that value is still unacknowledged. Track
         // exact resubmissions so a 409 refetch must reconcile them instead of
-        // reporting a false no-op success.
+        // reporting a false no-op success. Unchanged sibling values carried by
+        // a composite/full-form patch are not intent when this save edits
+        // disjoint leaves.
         const displayOnlyResubmissions: FrozenLeaf[] =
           resolvedPreferences === undefined || displayOnlyState === null
             ? []
-            : displayOnlyState.leaves.filter(
-                (leaf) =>
-                  leaf.path.length > 0 &&
-                  Object.hasOwn(resolvedPreferences, leaf.path[0] as string) &&
-                  !frozenPaths.has(JSON.stringify(leaf.path)),
-              );
+            : displayOnlyState.leaves.filter((leaf) => {
+                if (
+                  leaf.path.length === 0 ||
+                  !Object.hasOwn(resolvedPreferences, leaf.path[0] as string) ||
+                  frozenPaths.has(JSON.stringify(leaf.path)) ||
+                  !isFrozenLeafSatisfied(leaf, resolvedPreferences)
+                ) {
+                  return false;
+                }
+                return (
+                  frozenLeaves.length === 0 ||
+                  frozenLeaves.some((frozenLeaf) => pathsOverlap(frozenLeaf.path, leaf.path))
+                );
+              });
         // Scalars a retry may resend: only fields that actually changed
         // against this pre-write snapshot, never CAS metadata.
         const originalScalars = {
@@ -815,6 +839,8 @@ export const useAuthStore = defineStore('auth', () => {
             if (
               trackedApplies &&
               !trackedLocked &&
+              fresh.profile_revision_unavailable !== true &&
+              tracked.profile.profile_revision_unavailable !== true &&
               fresh.profile_revision === tracked.profile.profile_revision
             ) {
               queryClient.setQueryData(authKeys.profile(userId), tracked.profile);
@@ -836,13 +862,20 @@ export const useAuthStore = defineStore('auth', () => {
 
           // Spec §3: replay from the frozen intent against the fresh baseline.
           const baseline = current;
+          const baselinePreferences = (baseline.preferences ?? {}) as unknown as Record<
+            string,
+            unknown
+          >;
+          const baselineMarked = baseline.preferences_read_contract === PREFERENCES_READ_CONTRACT;
+          if (!baselineMarked && displayOnlyResubmissions.some((leaf) => leaf.path[0] === 'llm')) {
+            // An unmarked read can make llm intent look satisfied through the
+            // effective default without proving the server's raw llm state.
+            setError(LLM_RELOAD_REQUIRED_MESSAGE);
+            return false;
+          }
           if (
             displayOnlyResubmissions.some(
-              (leaf) =>
-                !isFrozenLeafSatisfied(
-                  leaf,
-                  (baseline.preferences ?? {}) as unknown as Record<string, unknown>,
-                ),
+              (leaf) => !isFrozenLeafSatisfied(leaf, baselinePreferences),
             )
           ) {
             // The fresh row does not carry a value the user explicitly
@@ -851,6 +884,9 @@ export const useAuthStore = defineStore('auth', () => {
             setError(PREFERENCES_CONFLICT_MESSAGE);
             return false;
           }
+          displayFallbackLeaves = frozenLeaves.filter(
+            (leaf) => !isFrozenLeafSatisfied(leaf, baselinePreferences),
+          );
           const plan = planRetry({
             leaves: frozenLeaves,
             submittedScalars: profileFields,
@@ -860,9 +896,9 @@ export const useAuthStore = defineStore('auth', () => {
               avatar_url: baseline.avatar_url,
               native_language: baseline.native_language,
             },
-            freshPreferences: (baseline.preferences ?? {}) as unknown as Record<string, unknown>,
+            freshPreferences: baselinePreferences,
             freshPreferencesVersion: baseline.preferences_version ?? null,
-            freshMarked: baseline.preferences_read_contract === PREFERENCES_READ_CONTRACT,
+            freshMarked: baselineMarked,
           });
           if (plan.kind === 'refuse') {
             // The fresh snapshot stays displayed; form drafts are untouched.
@@ -961,7 +997,7 @@ export const useAuthStore = defineStore('auth', () => {
                     applyProfileData(profileFromUser(currentForAck), fallbackProfileData),
                   ),
                 );
-                recordDisplayOnlyPreferenceWrites(generation, userId, frozenLeaves);
+                recordDisplayOnlyPreferenceWrites(generation, userId, displayFallbackLeaves);
               }
             }
             queryClient.invalidateQueries({ queryKey: authKeys.profile(userId) });
@@ -983,6 +1019,7 @@ export const useAuthStore = defineStore('auth', () => {
         }
         return false;
       } finally {
+        preferenceWriteOptions.captureError?.(error.value);
         if (sessionGeneration.value === generation && user.value?.id === userId) {
           setLoading(false);
         }

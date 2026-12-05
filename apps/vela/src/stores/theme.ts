@@ -85,13 +85,23 @@ export const useThemeStore = defineStore('theme', () => {
       const submitted = darkMode.value;
       const generation = authStore.sessionGeneration;
       const editEpoch = localEditEpoch;
+      let mutationError: string | null = null;
+      let mutationErrorCaptured = false;
       const ok = await authStore.updatePreferences(
         { darkMode: submitted },
-        { unchangedScalarKeysAreIntent: true },
+        {
+          unchangedScalarKeysAreIntent: true,
+          captureError: (message: string | null) => {
+            mutationError = message;
+            mutationErrorCaptured = true;
+          },
+        },
       );
-      // Capture the refusal before the reactive restore wait: a queued save
-      // may clear authStore.error while nextTick is pending.
-      saveError.value = ok ? null : authStore.error;
+      // The queued auth mutation reports its error before the next queued save
+      // can clear the shared store field. The fallback only keeps unit-test
+      // doubles compatible; the real store always invokes captureError.
+      const failureError = mutationErrorCaptured ? mutationError : authStore.error;
+      saveError.value = ok ? null : failureError;
       // R23/R26/R29: a refused save (conflict/refusal) re-syncs the toggle to
       // the remote value through the auth $subscribe in boot/main.ts. That
       // sync lands within the current scheduler flush, so after nextTick the
@@ -100,7 +110,7 @@ export const useThemeStore = defineStore('theme', () => {
       // epoch is the sole user-edit signal, so a newer local re-toggle (even
       // one equal to the saved value) is left alone. A failure without an
       // error message needs no restore.
-      if (!ok && authStore.error) {
+      if (!ok && failureError) {
         await nextTick();
         if (
           generation === authStore.sessionGeneration &&
@@ -112,6 +122,7 @@ export const useThemeStore = defineStore('theme', () => {
       }
       return ok;
     }
+    saveError.value = null;
     return false;
   };
 

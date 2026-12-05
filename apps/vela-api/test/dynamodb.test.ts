@@ -516,7 +516,6 @@ describe('DynamoDB Operations', () => {
 
     test('guards preference replacement with its version and rotates the version', async () => {
       mockSend.mockResolvedValueOnce({});
-      mockSend.mockResolvedValueOnce({ Item: { user_id: mockUserId } });
       await profiles.update(mockUserId, { preferences: { darkMode: true } }, 'old-version');
       const command = mockUpdateCommand.mock.calls[0][0];
       expect(command.ConditionExpression).toBe('#preferencesVersion = :expectedPreferencesVersion');
@@ -526,7 +525,6 @@ describe('DynamoDB Operations', () => {
 
     test('allows a first preference write only when no version exists', async () => {
       mockSend.mockResolvedValueOnce({});
-      mockSend.mockResolvedValueOnce({ Item: { user_id: mockUserId } });
       await profiles.update(mockUserId, { preferences: {} }, null);
       expect(mockUpdateCommand.mock.calls[0][0].ConditionExpression).toBe(
         'attribute_not_exists(#preferencesVersion)',
@@ -535,7 +533,6 @@ describe('DynamoDB Operations', () => {
 
     test('update increments the profile revision atomically in the same write', async () => {
       mockSend.mockResolvedValueOnce({});
-      mockSend.mockResolvedValueOnce({ Item: { user_id: mockUserId, profile_revision: 1 } });
       await profiles.update(mockUserId, { email: 'new@example.com' });
       const command = mockUpdateCommand.mock.calls[0][0];
       expect(command.UpdateExpression).toBe('SET #email = :email ADD #profileRevision :one');
@@ -545,7 +542,6 @@ describe('DynamoDB Operations', () => {
 
     test('update strips reserved fields from SET so SET and ADD cannot overlap', async () => {
       mockSend.mockResolvedValueOnce({});
-      mockSend.mockResolvedValueOnce({ Item: { user_id: mockUserId } });
       await profiles.update(mockUserId, {
         email: 'new@example.com',
         profile_revision: 999,
@@ -561,7 +557,6 @@ describe('DynamoDB Operations', () => {
 
     test('update with only reserved fields still issues a valid ADD-only expression', async () => {
       mockSend.mockResolvedValueOnce({});
-      mockSend.mockResolvedValueOnce({ Item: { user_id: mockUserId } });
       await profiles.update(mockUserId, {
         profile_revision: 999,
         preferences_read_contract: 'complete-llm-v2',
@@ -579,7 +574,6 @@ describe('DynamoDB Operations', () => {
 
     test('claimUsername only writes while the stored username is absent, null, or empty', async () => {
       mockSend.mockResolvedValueOnce({});
-      mockSend.mockResolvedValueOnce({ Item: { user_id: mockUserId } });
       await profiles.claimUsername(mockUserId, 'oauth-name');
       const command = mockUpdateCommand.mock.calls[0][0];
       expect(command.ConditionExpression).toBe(
@@ -592,7 +586,6 @@ describe('DynamoDB Operations', () => {
 
     test('claimUsername increments the profile revision in the same conditional write', async () => {
       mockSend.mockResolvedValueOnce({});
-      mockSend.mockResolvedValueOnce({ Item: { user_id: mockUserId, profile_revision: 1 } });
       await profiles.claimUsername(mockUserId, 'oauth-name');
       const command = mockUpdateCommand.mock.calls[0][0];
       expect(command.UpdateExpression).toBe(
@@ -629,7 +622,6 @@ describe('DynamoDB Operations', () => {
 
     test('the committed UpdateItem acknowledges with ReturnValues NONE and keeps ADD + condition', async () => {
       mockSend.mockResolvedValueOnce({});
-      mockSend.mockResolvedValueOnce({ Item: { user_id: mockUserId, profile_revision: 1 } });
       await profiles.update(mockUserId, { preferences: { darkMode: true } }, 'old-version');
       const command = mockUpdateCommand.mock.calls[0][0];
       // NONE keeps the write acknowledgment decoupled from projection

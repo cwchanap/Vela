@@ -2111,6 +2111,161 @@ describe('useAuthStore', () => {
       expect(store.error).toBe('Reload the page before saving LLM settings.');
     });
 
+    it('does not let a display-only llm leaf block a disjoint retry', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { llm: { thinking: {}, defaultModel: { ...GOOGLE_PAIR } } },
+          preferences_version: 'v0',
+          profile_revision: 1,
+        }),
+      );
+
+      // A thinking save commits without a usable projection and its refresh
+      // fails, leaving the override as display-only unacknowledged state.
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: true });
+      mockAuthService.getUserProfile.mockRejectedValueOnce(new Error('offline'));
+      expect(
+        await store.updatePreferences({
+          llm: { thinking: { 'gemini-3.8-flash': 'high' }, defaultModel: { ...GOOGLE_PAIR } },
+        }),
+      ).toBe(true);
+      expect(store.user?.preferences.llm).toEqual({
+        thinking: { 'gemini-3.8-flash': 'high' },
+        defaultModel: GOOGLE_PAIR,
+      });
+
+      // A disjoint default-pair save still carries the full llm object, but
+      // the unchanged thinking override is stale sibling state, not new intent.
+      // The remote row moved that override independently; the retry must keep
+      // the remote value instead of refusing as a false resubmission conflict.
+      const fresh = {
+        ...mockProfile,
+        preferences: {
+          llm: { thinking: { 'gemini-3.8-flash': 'low' }, defaultModel: { ...GOOGLE_PAIR } },
+        },
+        preferences_version: 'v1',
+        profile_revision: 2,
+      };
+      const committed = {
+        ...fresh,
+        preferences: {
+          llm: { thinking: { 'gemini-3.8-flash': 'low' }, defaultModel: { ...OPENAI_PAIR } },
+        },
+        preferences_version: 'v2',
+        profile_revision: 3,
+      };
+      mockAuthService.updateUserProfile
+        .mockResolvedValueOnce({ success: false, status: 409 })
+        .mockResolvedValueOnce({ success: true, profile: committed });
+      mockAuthService.getUserProfile.mockResolvedValueOnce(fresh).mockResolvedValueOnce(committed);
+
+      expect(
+        await store.updatePreferences({
+          llm: { thinking: { 'gemini-3.8-flash': 'high' }, defaultModel: { ...OPENAI_PAIR } },
+        }),
+      ).toBe(true);
+
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(3);
+      expect(mockAuthService.updateUserProfile.mock.calls[2]?.[1]).toEqual({
+        preferences: {
+          llm: { thinking: { 'gemini-3.8-flash': 'low' }, defaultModel: { ...OPENAI_PAIR } },
+        },
+        expected_preferences_version: 'v1',
+        llm_write_contract: 'complete-llm-v1',
+      });
+      expect(store.user?.preferences.llm).toEqual({
+        thinking: { 'gemini-3.8-flash': 'low' },
+        defaultModel: OPENAI_PAIR,
+      });
+    });
+
+    it('refuses a display-only llm resubmission when the conflict refetch is unmarked', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { llm: { thinking: {}, defaultModel: { ...OPENAI_PAIR } } },
+          preferences_version: 'v0',
+          profile_revision: 1,
+        }),
+      );
+
+      // Resetting to the registry default committed without a projection.
+      // Because that desired value equals the effective empty llm, an unmarked
+      // refetch with no llm must not be allowed to call it satisfied.
+      const resetToDefault = {
+        llm: { thinking: {}, defaultModel: { ...GOOGLE_PAIR } },
+      };
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: true });
+      mockAuthService.getUserProfile.mockRejectedValueOnce(new Error('offline'));
+      expect(await store.updatePreferences(resetToDefault)).toBe(true);
+
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: {},
+        preferences_version: 'v1',
+        profile_revision: 2,
+        preferences_read_contract: null,
+      });
+
+      expect(await store.updatePreferences(resetToDefault)).toBe(false);
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
+      expect(store.error).toBe('Reload the page before saving LLM settings.');
+    });
+
+    it('records only the leaves sent on a retry after a no-profile retry response', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { darkMode: false, dailyGoal: 30 },
+          preferences_version: 'v0',
+          profile_revision: 1,
+        }),
+      );
+
+      // darkMode is already satisfied on the conflict refetch, so only
+      // dailyGoal is outstanding on the retry PUT. That retry commits without
+      // a usable projection and its refresh fails.
+      mockAuthService.updateUserProfile
+        .mockResolvedValueOnce({ success: false, status: 409 })
+        .mockResolvedValueOnce({ success: true });
+      mockAuthService.getUserProfile
+        .mockResolvedValueOnce({
+          ...mockProfile,
+          preferences: { darkMode: true, dailyGoal: 30 },
+          preferences_version: 'v1',
+          profile_revision: 2,
+        })
+        .mockRejectedValueOnce(new Error('offline'));
+      expect(await store.updatePreferences({ darkMode: true, dailyGoal: 60 })).toBe(true);
+      expect(store.user?.preferences).toMatchObject({ darkMode: true, dailyGoal: 60 });
+
+      // A later full-form resubmission must not treat the already satisfied
+      // darkMode value as unacknowledged display-only intent. dailyGoal is
+      // the only outstanding display-only leaf, and the fresh row satisfies it.
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
+      const refreshed = {
+        ...mockProfile,
+        preferences: { darkMode: false, dailyGoal: 60 },
+        preferences_version: 'v2',
+        profile_revision: 3,
+      };
+      mockAuthService.getUserProfile
+        .mockResolvedValueOnce(refreshed)
+        .mockResolvedValueOnce(refreshed);
+
+      expect(await store.updatePreferences({ darkMode: true, dailyGoal: 60 })).toBe(true);
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(3);
+      expect(store.error).toBeNull();
+    });
+
     it('stops after a second conflict on the frozen replay', async () => {
       const { useAuthStore } = await import('./auth');
       const store = useAuthStore();
@@ -2428,6 +2583,22 @@ describe('useAuthStore', () => {
         expect(compareProfileRevisions(unmarkedRevisionless, completeNumbered)).toBe('ignore');
         expect(compareProfileRevisions(markedRevisionless, completeNumbered)).toBe('accept');
       });
+
+      it('ignores an unmarked revisionless response whenever a numbered snapshot is tracked', async () => {
+        const { compareProfileRevisions } = await import('./auth');
+        const incompleteNumbered = {
+          ...mockProfile,
+          profile_revision: 5,
+          preferences_read_contract: null,
+        };
+        const unmarkedRevisionless = {
+          ...mockProfile,
+          profile_revision: 0,
+          profile_revision_unavailable: true,
+          preferences_read_contract: null,
+        };
+        expect(compareProfileRevisions(unmarkedRevisionless, incompleteNumbered)).toBe('ignore');
+      });
     });
 
     it('ignores a lower-revision read despite a greater timestamp', async () => {
@@ -2645,6 +2816,65 @@ describe('useAuthStore', () => {
       });
       expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(true);
       expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not let an unmarked revisionless read downgrade the omitted-lock watermark', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 30 },
+        preferences_version: 'v5',
+        profile_revision: 5,
+      });
+      await store.loadUserProfile('user-123');
+
+      const { preferences: _omitted, ...omittedProjection } = mockProfile;
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...omittedProjection,
+          username: 'locked-name',
+          preferences_version: 'v6',
+          profile_revision: 6,
+        },
+        preferencesOmitted: true,
+      });
+      mockAuthService.getUserProfile.mockRejectedValueOnce(new Error('offline'));
+      expect(await store.updateProfile({ username: 'locked-name' })).toBe(true);
+      expect(store.user?.profile_revision).toBe(6);
+      expect(store.user?.preferences_read_contract).toBeNull();
+
+      // A rolled-back revisionless read cannot prove ordering or completeness.
+      // It must not replace the numbered watermark protecting the write lock.
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 99 },
+        preferences_version: 'legacy',
+        profile_revision: 0,
+        profile_revision_unavailable: true,
+        preferences_read_contract: null,
+      });
+      await store.loadUserProfile('user-123');
+      expect(store.user?.profile_revision).toBe(6);
+      expect(store.user?.profile_revision_unavailable).toBeUndefined();
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
+
+      // Because the numbered watermark survived, this stale marked read is
+      // ignored instead of unlocking recovery and rolling state back.
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 99 },
+        preferences_version: 'v1',
+        profile_revision: 1,
+      });
+      await store.loadUserProfile('user-123');
+      expect(store.user?.profile_revision).toBe(6);
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
+      expect(store.user?.preferences_read_contract).toBeNull();
+      expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(false);
+      expect(store.error).toBe('Reload the page before saving preferences.');
     });
 
     it('keeps the omitted lock when a marked scalar acknowledgment lands and the refresh fails', async () => {
@@ -3389,6 +3619,82 @@ describe('useAuthStore', () => {
       expect(mockQueryClient.setQueryData.mock.calls.length).toBe(cacheCallsAfterLoad + 1);
     });
 
+    it('does not re-cache a numbered revision-zero snapshot when the ignored read is revisionless', async () => {
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 30 },
+        preferences_version: 'v0',
+        profile_revision: 0,
+      });
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      await store.loadUserProfile('user-123');
+      const cacheCallsAfterLoad = mockQueryClient.setQueryData.mock.calls.length;
+
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 99 },
+        preferences_version: 'legacy',
+        profile_revision: 0,
+        profile_revision_unavailable: true,
+        preferences_read_contract: null,
+      });
+      await store.loadUserProfile('user-123');
+
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
+      expect(store.user?.profile_revision).toBe(0);
+      expect(store.user?.profile_revision_unavailable).toBeUndefined();
+      expect(mockQueryClient.setQueryData.mock.calls.length).toBe(cacheCallsAfterLoad);
+    });
+
+    it('does not re-cache the tracked revision-zero snapshot for a revisionless conflict refetch', async () => {
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { darkMode: false },
+        preferences_version: 'v0',
+        profile_revision: 0,
+      });
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      await store.loadUserProfile('user-123');
+      const cacheCallsAfterLoad = mockQueryClient.setQueryData.mock.calls.length;
+
+      mockAuthService.updateUserProfile
+        .mockResolvedValueOnce({ success: false, status: 409 })
+        .mockResolvedValueOnce({
+          success: true,
+          profile: {
+            ...mockProfile,
+            preferences: { darkMode: true },
+            preferences_version: 'v1',
+            profile_revision: 1,
+          },
+        });
+      mockAuthService.getUserProfile
+        .mockResolvedValueOnce({
+          ...mockProfile,
+          preferences: { darkMode: false },
+          preferences_version: 'legacy',
+          profile_revision: 0,
+          profile_revision_unavailable: true,
+          preferences_read_contract: null,
+        })
+        .mockResolvedValueOnce({
+          ...mockProfile,
+          preferences: { darkMode: true },
+          preferences_version: 'v1',
+          profile_revision: 1,
+        });
+
+      expect(await store.updatePreferences({ darkMode: true })).toBe(true);
+      expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
+      const saveWindowWrites = mockQueryClient.setQueryData.mock.calls.slice(cacheCallsAfterLoad);
+      expect(saveWindowWrites.length).toBe(1);
+      expect((saveWindowWrites[0]?.[1] as { profile_revision?: number }).profile_revision).toBe(1);
+    });
+
     it('after a successful no-profile save with a failed refresh, the next preference write conflicts, refetches, and retries', async () => {
       const { useAuthStore } = await import('./auth');
       const store = useAuthStore();
@@ -3745,6 +4051,56 @@ describe('useAuthStore', () => {
       // No user: the save returns false before any auth interaction.
       expect(await themeStore.saveToUserPreferences()).toBe(false);
       expect(themeStore.darkMode).toBe(true);
+    });
+
+    it('captures a refused theme save error before the next queued save clears it', async () => {
+      const { useAuthStore } = await import('./auth');
+      const { useThemeStore } = await import('./theme');
+      const store = useAuthStore();
+      const themeStore = useThemeStore();
+      store.setSession(mockSession);
+      store.setUser(
+        makeUser({
+          preferences: { darkMode: false },
+          preferences_version: 'v5',
+          profile_revision: 5,
+        }),
+      );
+      themeStore.setDarkMode(true);
+
+      let resolveFirstPut!: (_v: unknown) => void;
+      mockAuthService.updateUserProfile
+        .mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolveFirstPut = res;
+            }),
+        )
+        .mockResolvedValueOnce({
+          success: true,
+          profile: {
+            ...mockProfile,
+            preferences: { darkMode: false, dailyGoal: 60 },
+            preferences_version: 'v6',
+            profile_revision: 6,
+          },
+        });
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { darkMode: false, dailyGoal: 60 },
+        preferences_version: 'v6',
+        profile_revision: 6,
+      });
+
+      const themeSave = themeStore.saveToUserPreferences();
+      const queuedSave = store.updatePreferences({ dailyGoal: 60 });
+      resolveFirstPut({ success: false, status: 400 });
+
+      expect(await themeSave).toBe(false);
+      expect(await queuedSave).toBe(true);
+      expect(themeStore.saveError).toBe(
+        'Some settings are invalid. Check your entries and try again.',
+      );
     });
   });
 

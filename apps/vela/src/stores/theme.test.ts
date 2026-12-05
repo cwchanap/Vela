@@ -200,14 +200,16 @@ describe('useThemeStore', () => {
       expect(await store.saveToUserPreferences()).toBe(true);
       expect(mockAuthStore.updatePreferences).toHaveBeenCalledWith(
         { darkMode: true },
-        { unchangedScalarKeysAreIntent: true },
+        expect.objectContaining({ unchangedScalarKeysAreIntent: true }),
       );
     });
 
     it('does nothing when no user', async () => {
       const { useThemeStore } = await import('./theme');
       const store = useThemeStore();
+      store.saveError = 'stale save error';
       expect(await store.saveToUserPreferences()).toBe(false);
+      expect(store.saveError).toBeNull();
       expect(mockAuthStore.updatePreferences).not.toHaveBeenCalled();
     });
 
