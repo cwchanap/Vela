@@ -695,11 +695,16 @@ describe('Profiles Route', () => {
       username: 'new-name',
       profile_revision: 3,
     });
-    const res = await putUpdate({ user_id: 'test-user', username: 'new-name' });
+    const res = await putUpdate({
+      user_id: 'test-user',
+      username: 'new-name',
+      expected_preferences_version: '00000000-0000-7000-8000-000000000000',
+    });
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.profile.profile_revision).toBe(3);
-    // Undefined CAS token: no preferences_version rotation.
+    // Undefined CAS token: no preferences_version rotation, even when the
+    // scalar-only request carries a stale copy of the CAS field.
     expect(mockProfilesDb.update.mock.calls[0]?.[2]).toBeUndefined();
     expect(mockProfilesDb.update.mock.calls[0]?.[3]).toEqual({ readCommitted: true });
   });

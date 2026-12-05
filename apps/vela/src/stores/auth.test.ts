@@ -2407,6 +2407,27 @@ describe('useAuthStore', () => {
         expect(compareProfileRevisions(unmarked, marked)).toBe('ignore');
         expect(compareProfileRevisions(marked, marked)).toBe('ignore');
       });
+
+      it('ignores only an unmarked revisionless response when a complete numbered snapshot is tracked', async () => {
+        const { compareProfileRevisions } = await import('./auth');
+        const completeNumbered = {
+          ...mockProfile,
+          profile_revision: 5,
+          preferences_read_contract: 'complete-llm-v1',
+        };
+        const unmarkedRevisionless = {
+          ...mockProfile,
+          profile_revision: 0,
+          profile_revision_unavailable: true,
+          preferences_read_contract: null,
+        };
+        const markedRevisionless = {
+          ...unmarkedRevisionless,
+          preferences_read_contract: 'complete-llm-v1',
+        };
+        expect(compareProfileRevisions(unmarkedRevisionless, completeNumbered)).toBe('ignore');
+        expect(compareProfileRevisions(markedRevisionless, completeNumbered)).toBe('accept');
+      });
     });
 
     it('ignores a lower-revision read despite a greater timestamp', async () => {
