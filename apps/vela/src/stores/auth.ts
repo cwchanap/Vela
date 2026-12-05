@@ -32,7 +32,7 @@ export interface User {
   /** Server-owned snapshot counter carried through from the API profile. */
   profile_revision: number;
   /** Client-internal rollback marker carried through from the API profile. */
-  profile_revision_unavailable?: boolean;
+  profile_revision_unavailable?: boolean | undefined;
   preferences_read_contract?: string | null;
   last_activity?: string | undefined;
   created_at: string;

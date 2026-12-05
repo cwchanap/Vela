@@ -48,7 +48,7 @@ export interface Profile {
    */
   profile_revision: number;
   /** Client-internal rollback marker: the API response omitted the revision. */
-  profile_revision_unavailable?: boolean;
+  profile_revision_unavailable?: boolean | undefined;
   // Response-only rollout marker: this snapshot is a complete sanitized LLM
   // view. Never sent as a stored preference.
   preferences_read_contract?: string | null;
