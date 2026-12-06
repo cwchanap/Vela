@@ -206,6 +206,27 @@ describe('LlmProvidersSection', () => {
     expect(JSON.stringify(resolved)).not.toContain('keys');
   });
 
+  it('uses the save-scoped error for failed default save feedback', async () => {
+    vi.spyOn(authStore, 'updatePreferences').mockImplementation(
+      async (_patch, options?: { captureError?: (_message: string | null) => void }) => {
+        options?.captureError?.('captured default conflict');
+        authStore.error = null;
+        return false;
+      },
+    );
+    wrapper = mountSection();
+    await flushPromises();
+    await wrapper
+      .find('[data-testid="llm-default-model-select"]')
+      .setValue('google::gemini-4-argon');
+    await wrapper.find('[data-testid="llm-default-save"]').trigger('click');
+    await flushPromises();
+
+    expect(Notify.create).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'negative', message: 'captured default conflict' }),
+    );
+  });
+
   it('shows and saves a custom OpenRouter model only when OpenRouter is configured', async () => {
     configured.value = ['openrouter'];
     const spy = vi.spyOn(authStore, 'updatePreferences').mockResolvedValue(true);

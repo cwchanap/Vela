@@ -339,6 +339,7 @@ export const useAuthStore = defineStore('auth', () => {
       return;
     }
     const locked = applies && tracked !== null && tracked.preferencesOmitted === true;
+    if (locked && acknowledged.profile_revision_unavailable === true) return;
     const stored = locked
       ? {
           ...acknowledged,
@@ -375,6 +376,8 @@ export const useAuthStore = defineStore('auth', () => {
       return null;
     }
     const locked = trackedApplies && tracked !== null && tracked.preferencesOmitted === true;
+    // While recovery is pending, an unordered rollback projection cannot prove ordering.
+    if (locked && profile.profile_revision_unavailable === true) return null;
     const marked = profile.preferences_read_contract === PREFERENCES_READ_CONTRACT;
     const stillLocked = locked && !marked;
     const stored = stillLocked

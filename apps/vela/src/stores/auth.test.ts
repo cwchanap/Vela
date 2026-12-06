@@ -2812,7 +2812,7 @@ describe('useAuthStore', () => {
       expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(2);
     });
 
-    it('does not let an unmarked revisionless read downgrade the omitted-lock watermark', async () => {
+    it('does not let revisionless reads downgrade the omitted-lock watermark', async () => {
       const { useAuthStore } = await import('./auth');
       const store = useAuthStore();
       store.setSession(mockSession);
@@ -2855,8 +2855,87 @@ describe('useAuthStore', () => {
       expect(store.user?.profile_revision_unavailable).toBeUndefined();
       expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
 
+      // A complete marker proves that preferences exist, not that the
+      // revisionless projection is at or above the pending numbered revision.
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 99 },
+        preferences_version: 'legacy',
+        profile_revision: 0,
+        profile_revision_unavailable: true,
+      });
+      await store.loadUserProfile('user-123');
+      expect(store.user?.profile_revision).toBe(6);
+      expect(store.user?.profile_revision_unavailable).toBeUndefined();
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
+      expect(store.user?.preferences_read_contract).toBeNull();
+
       // Because the numbered watermark survived, this stale marked read is
       // ignored instead of unlocking recovery and rolling state back.
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 99 },
+        preferences_version: 'v1',
+        profile_revision: 1,
+      });
+      await store.loadUserProfile('user-123');
+      expect(store.user?.profile_revision).toBe(6);
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
+      expect(store.user?.preferences_read_contract).toBeNull();
+      expect(await store.updatePreferences({ dailyGoal: 60 })).toBe(false);
+      expect(store.error).toBe('Reload the page before saving preferences.');
+    });
+
+    it('does not let a marked revisionless acknowledgment downgrade the omitted-lock watermark', async () => {
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { dailyGoal: 30 },
+        preferences_version: 'v5',
+        profile_revision: 5,
+      });
+      await store.loadUserProfile('user-123');
+
+      const { preferences: _omitted, ...omittedProjection } = mockProfile;
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...omittedProjection,
+          username: 'locked-name',
+          preferences_version: 'v6',
+          profile_revision: 6,
+        },
+        preferencesOmitted: true,
+      });
+      mockAuthService.getUserProfile.mockRejectedValueOnce(new Error('offline'));
+      expect(await store.updateProfile({ username: 'locked-name' })).toBe(true);
+      expect(store.user?.profile_revision).toBe(6);
+      expect(store.user?.preferences_read_contract).toBeNull();
+
+      // A scalar save may proceed while preference writes are locked, but its
+      // complete revisionless acknowledgment still cannot prove ordering.
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({
+        success: true,
+        profile: {
+          ...mockProfile,
+          username: 'newer-name',
+          preferences: { dailyGoal: 99 },
+          preferences_version: 'legacy',
+          profile_revision: 0,
+          profile_revision_unavailable: true,
+        },
+      });
+      mockAuthService.getUserProfile.mockRejectedValueOnce(new Error('offline'));
+      expect(await store.updateProfile({ username: 'newer-name' })).toBe(true);
+      expect(store.user?.profile_revision).toBe(6);
+      expect(store.user?.profile_revision_unavailable).toBeUndefined();
+      expect(store.user?.preferences).toMatchObject({ dailyGoal: 30 });
+      expect(store.user?.preferences_read_contract).toBeNull();
+
+      // The preserved numbered watermark still rejects a delayed stale read
+      // instead of letting it unlock recovery through the legacy branch.
       mockAuthService.getUserProfile.mockResolvedValueOnce({
         ...mockProfile,
         preferences: { dailyGoal: 99 },

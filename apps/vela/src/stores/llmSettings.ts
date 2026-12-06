@@ -21,6 +21,10 @@ export interface LlmSelection {
 
 export type LlmThinkingPatch = Record<string, LlmEffort | null>;
 
+interface LlmSaveOptions {
+  captureError?: (_errorMessage: string | null) => void;
+}
+
 const REGISTRY_MODEL_IDS = new Set(
   LLM_PROVIDERS.flatMap(
     (provider) => LLM_PROVIDER_REGISTRY[provider].models?.map((model) => model.id) ?? [],
@@ -66,6 +70,7 @@ export const useLLMSettingsStore = defineStore('llmSettings', () => {
   const saveThinking = async (
     provider: LlmProvider,
     thinkingPatch: LlmThinkingPatch = {},
+    options: LlmSaveOptions = {},
   ): Promise<boolean> => {
     if (!auth.user || !canReplaceLlm()) return false;
     const allowedModelIds = new Set(
@@ -94,10 +99,13 @@ export const useLLMSettingsStore = defineStore('llmSettings', () => {
         }
       }
       return { llm: next };
-    });
+    }, options);
   };
 
-  const saveDefault = async (pair: LlmModelPair): Promise<boolean> => {
+  const saveDefault = async (
+    pair: LlmModelPair,
+    options: LlmSaveOptions = {},
+  ): Promise<boolean> => {
     if (!auth.user || !canReplaceLlm()) return false;
     return await auth.updatePreferences((current) => {
       const next = isLlmPreferences(current.llm)
@@ -105,7 +113,7 @@ export const useLLMSettingsStore = defineStore('llmSettings', () => {
         : createEmptyLlmPreferences();
       next.defaultModel = { provider: pair.provider, model: pair.model };
       return { llm: next };
-    });
+    }, options);
   };
 
   return {

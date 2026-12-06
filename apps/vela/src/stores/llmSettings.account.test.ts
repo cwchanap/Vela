@@ -366,6 +366,54 @@ describe('llmSettings + auth account transitions (real stores)', () => {
     }
   });
 
+  it('captures a refused LLM save error before the next queued save clears it', async () => {
+    const { authStore, llmStore } = await stores();
+    await signInWithBasePrefs(authStore);
+
+    let mutationError: string | null = null;
+    let mutationErrorCaptured = false;
+    const llmSave = llmStore.saveThinking(
+      'google',
+      { 'gemini-3.8-flash': 'high' },
+      {
+        captureError: (message: string | null) => {
+          mutationError = message;
+          mutationErrorCaptured = true;
+        },
+      },
+    );
+    const queuedSave = authStore.updatePreferences({ dailyGoal: 60 });
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+
+    const remoteConflict = serverProfiles.get('user-a')!;
+    mockAuthService.getUserProfile.mockResolvedValueOnce({
+      ...remoteConflict,
+      preferences: {
+        ...remoteConflict.preferences,
+        llm: makeLlm({ thinking: { 'gemini-3.8-flash': 'medium' } }),
+      },
+      preferences_version: 'v6',
+      profile_revision: 2,
+    });
+    resolveWrite(0, { success: false, status: 409 });
+    pendingWrites.splice(0, 1);
+    await flushPromises();
+    expect(pendingWrites).toHaveLength(1);
+
+    applyWrite(0);
+    pendingWrites.splice(0, 1);
+    await flushPromises();
+
+    expect(await llmSave).toBe(false);
+    expect(await queuedSave).toBe(true);
+    expect(mutationErrorCaptured).toBe(true);
+    expect(mutationError).toBe(
+      'Settings changed elsewhere. Reload to see the remote settings, or save again to overwrite them.',
+    );
+    expect(authStore.error).toBeNull();
+  });
+
   it('sends the write-contract marker with a save from a complete snapshot', async () => {
     const { authStore, llmStore } = await stores();
     await signIn(authStore, 'user-a');
