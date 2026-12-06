@@ -241,10 +241,17 @@ const saveDefault = async () => {
   const submittedValue = draftPairValue.value;
   const submittedModel = customModelId.value;
   const saveToken = Symbol('default-save');
+  let mutationError: string | null = null;
+  let mutationErrorCaptured = false;
   activeDefaultSave = saveToken;
   savingDefault.value = true;
   try {
-    const ok = await store.saveDefault(pair);
+    const ok = await store.saveDefault(pair, {
+      captureError: (message: string | null) => {
+        mutationError = message;
+        mutationErrorCaptured = true;
+      },
+    });
     if (authStore.sessionGeneration !== generation) return;
     if (ok) {
       if (draftPairValue.value === submittedValue && customModelId.value === submittedModel) {
@@ -254,9 +261,10 @@ const saveDefault = async () => {
       }
       Notify.create({ type: 'positive', message: 'Default model saved', position: 'top' });
     } else {
+      const failureError = mutationErrorCaptured ? mutationError : authStore.error;
       Notify.create({
         type: 'negative',
-        message: authStore.error || 'Failed to save default model',
+        message: failureError || 'Failed to save default model',
         position: 'top',
       });
     }

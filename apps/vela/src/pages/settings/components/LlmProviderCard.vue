@@ -410,9 +410,16 @@ async function saveThinking() {
     }
   }
   const generation = authStore.sessionGeneration;
+  let mutationError: string | null = null;
+  let mutationErrorCaptured = false;
   savingThinking.value = true;
   try {
-    const ok = await store.saveThinking(props.provider, patch);
+    const ok = await store.saveThinking(props.provider, patch, {
+      captureError: (message: string | null) => {
+        mutationError = message;
+        mutationErrorCaptured = true;
+      },
+    });
     if (authStore.sessionGeneration !== generation) return;
     if (ok) {
       // A field unchanged since submission becomes pristine again; a newer
@@ -424,11 +431,12 @@ async function saveThinking() {
         }
       }
     }
+    const failureError = mutationErrorCaptured ? mutationError : authStore.error;
     Notify.create({
       type: ok ? 'positive' : 'negative',
       message: ok
         ? `${label.value} thinking settings saved`
-        : authStore.error || `Failed to save ${label.value} thinking settings`,
+        : failureError || `Failed to save ${label.value} thinking settings`,
       position: 'top',
     });
   } finally {

@@ -1229,6 +1229,23 @@ describe('LlmProviderCard', () => {
     expect(llmStore).toBeDefined();
   });
 
+  it('uses the save-scoped error for failed thinking save feedback', async () => {
+    vi.spyOn(authStore, 'updatePreferences').mockImplementation(
+      async (_patch, options?: { captureError?: (_message: string | null) => void }) => {
+        options?.captureError?.('captured thinking conflict');
+        authStore.error = null;
+        return false;
+      },
+    );
+    wrapper = mountCard();
+    await wrapper.find('[data-testid="llm-effort-gemini-3.8-flash"]').setValue('high');
+    await wrapper.vm.saveThinking();
+
+    expect(Notify.create).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'negative', message: 'captured thinking conflict' }),
+    );
+  });
+
   it('disables credential actions when signed out', () => {
     authStore.clearAuth();
     wrapper = mountCard();
