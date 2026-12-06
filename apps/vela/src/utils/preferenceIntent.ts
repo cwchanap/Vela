@@ -276,7 +276,7 @@ const applyLeaves = (target: Record<string, unknown>, leaves: readonly FrozenLea
     if (failed) return false;
     const lastKey = leaf.path[leaf.path.length - 1] as string;
     if (leaf.desired === undefined) deleteOwn(node, lastKey);
-    else defineOwn(node, lastKey, leaf.desired);
+    else defineOwn(node, lastKey, cloneJsonValue(leaf.desired));
   }
   return true;
 };
@@ -285,11 +285,11 @@ const applyLlmLeaves = (seed: LlmPreferences, leaves: readonly FrozenLeaf[]): vo
   for (const leaf of leaves) {
     if (leaf.path[0] !== 'llm' || leaf.path.length === 1) continue;
     if (leaf.path[1] === 'defaultModel') {
-      defineOwn(seed, 'defaultModel', leaf.desired as LlmModelPair);
+      defineOwn(seed, 'defaultModel', cloneJsonValue(leaf.desired) as LlmModelPair);
     } else if (leaf.path[1] === 'thinking') {
       const modelId = String(leaf.path[2]);
       if (leaf.desired === undefined) deleteOwn(seed.thinking, modelId);
-      else defineOwn(seed.thinking, modelId, leaf.desired);
+      else defineOwn(seed.thinking, modelId, cloneJsonValue(leaf.desired));
     }
   }
 };

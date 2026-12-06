@@ -623,6 +623,30 @@ describe('own-property semantics, arrays, and scalars (fix rounds 2-3)', () => {
 });
 
 describe('planRetry purity', () => {
+  it('detaches applied composite desired values from the frozen leaves', () => {
+    const desired = { nested: { copy: 1 } };
+    const desiredPair = { provider: 'openai', model: 'gpt-6.1-sol' };
+    const leaves: FrozenLeaf[] = [
+      { path: ['notifications'], original: undefined, desired },
+      { path: ['llm', 'defaultModel'], original: GOOGLE_PAIR, desired: desiredPair },
+    ];
+    const plan = planRetry(
+      planInput({
+        leaves,
+        freshPreferences: { llm: { thinking: {}, defaultModel: { ...GOOGLE_PAIR } } },
+      }),
+    );
+    const prefs = putPreferences(plan);
+    const llm = prefs['llm'] as { defaultModel: unknown };
+
+    expect(prefs['notifications']).not.toBe(desired);
+    expect(llm.defaultModel).not.toBe(desiredPair);
+    desired.nested.copy = 999;
+    desiredPair.model = 'rotated';
+    expect((prefs['notifications'] as typeof desired).nested.copy).toBe(1);
+    expect((llm.defaultModel as typeof desiredPair).model).toBe('gpt-6.1-sol');
+  });
+
   it('never mutates its input objects, even deep-frozen ones', () => {
     const leaves = freezePreferenceIntent(
       {

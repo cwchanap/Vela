@@ -196,6 +196,36 @@ describe('Profiles Route', () => {
     expect(res.headers.get('content-type')).toBe('application/json; charset=UTF-8');
   });
 
+  test('PUT /update serializes a committed success response once', async () => {
+    mockProfilesDb.update.mockResolvedValueOnce({
+      user_id: 'test-user',
+      username: 'new-name',
+      profile_revision: 1,
+      updated_at: new Date().toISOString(),
+    });
+    const requestBody = JSON.stringify({ user_id: 'test-user', username: 'new-name' });
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    let res: Response;
+    let successBodySerializationCount = 0;
+    try {
+      res = await createTestApp().request('/update', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: requestBody,
+      });
+      successBodySerializationCount = stringifySpy.mock.calls.filter(
+        ([value]) =>
+          typeof value === 'object' &&
+          value !== null &&
+          (value as { success?: unknown }).success === true,
+      ).length;
+    } finally {
+      stringifySpy.mockRestore();
+    }
+    expect(res.status).toBe(200);
+    expect(successBodySerializationCount).toBe(1);
+  });
+
   test('PUT /update returns 403 when user_id does not match', async () => {
     const app = createTestApp();
     const res = await app.request('/update', {

@@ -538,6 +538,7 @@ export const useAuthStore = defineStore('auth', () => {
           setError(PREFERENCES_RELOAD_REQUIRED_MESSAGE);
         } else if (
           trackedApplies &&
+          displayOnlyPreferenceWrites === null &&
           profile.profile_revision_unavailable !== true &&
           tracked.profile.profile_revision_unavailable !== true &&
           profile.profile_revision === tracked.profile.profile_revision
@@ -545,7 +546,8 @@ export const useAuthStore = defineStore('auth', () => {
           // An equal-revision network confirmation re-caches the tracked
           // snapshot (server-sourced and authoritative) so a post-save
           // invalidation does not force every later read back onto the
-          // network. Local display state stands.
+          // network. Unacknowledged display-only writes instead keep the cache
+          // invalidated so a later read can heal them. Local display state stands.
           queryClient.setQueryData(queryKey, tracked.profile);
         }
       }
@@ -777,6 +779,7 @@ export const useAuthStore = defineStore('auth', () => {
         let preWriteTracked: typeof lastAcknowledgedProfile = lastAcknowledgedProfile;
         let fallbackSentPayload: ProfileData = cloneWireProfileData(payload);
         let currentForAck = current;
+        let conflictRefetchSatisfiedIntent = false;
         let response: AuthResponse = await authService.updateUserProfile(userId, payload);
 
         if (response.status === 409 && resolvedPreferences !== undefined) {
@@ -927,6 +930,7 @@ export const useAuthStore = defineStore('auth', () => {
             // Nothing remains to write: the fresh snapshot already reflects
             // the intent. Acknowledge it and skip the second PUT.
             response = { success: true, profile: profileFromUser(baseline) };
+            conflictRefetchSatisfiedIntent = true;
           }
         }
 
@@ -1000,8 +1004,10 @@ export const useAuthStore = defineStore('auth', () => {
                 recordDisplayOnlyPreferenceWrites(generation, userId, displayFallbackLeaves);
               }
             }
-            queryClient.invalidateQueries({ queryKey: authKeys.profile(userId) });
-            await loadUserProfile(userId);
+            if (!conflictRefetchSatisfiedIntent) {
+              queryClient.invalidateQueries({ queryKey: authKeys.profile(userId) });
+              await loadUserProfile(userId);
+            }
           }
         } catch (err) {
           console.error('Profile was saved but local refresh failed:', err);

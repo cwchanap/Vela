@@ -1447,11 +1447,11 @@ describe('useAuthStore', () => {
         preferences_version: 'v6',
         profile_revision: 6,
       };
-      // Conflict refetch and the post-skip refresh both observe the remote
-      // state that already contains the desired value.
-      mockAuthService.getUserProfile
-        .mockResolvedValueOnce(fresh)
-        .mockResolvedValueOnce({ ...fresh });
+      // The conflict refetch already installed the remote state that contains
+      // the desired value; acknowledging that same snapshot must not force
+      // another invalidation and network read.
+      mockAuthService.getUserProfile.mockResolvedValueOnce(fresh);
+      const invalidationsBeforeSave = mockQueryClient.invalidateQueries.mock.calls.length;
 
       expect(
         await store.updatePreferences(() => {
@@ -1461,6 +1461,8 @@ describe('useAuthStore', () => {
       ).toBe(true);
 
       expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(1);
+      expect(mockAuthService.getUserProfile).toHaveBeenCalledTimes(1);
+      expect(mockQueryClient.invalidateQueries).toHaveBeenCalledTimes(invalidationsBeforeSave);
       expect(updaterCalls).toBe(1);
       expect(store.error).toBeNull();
       expect(store.user?.preferences).toMatchObject({ dailyGoal: 60 });
@@ -1489,9 +1491,7 @@ describe('useAuthStore', () => {
         preferences_version: 'v6',
         profile_revision: 6,
       };
-      mockAuthService.getUserProfile
-        .mockResolvedValueOnce(fresh)
-        .mockResolvedValueOnce({ ...fresh });
+      mockAuthService.getUserProfile.mockResolvedValueOnce(fresh);
 
       expect(
         await store.updateProfile({ username: undefined, preferences: { dailyGoal: 60 } }),
@@ -1582,9 +1582,7 @@ describe('useAuthStore', () => {
         preferences_version: 'v6',
         profile_revision: 6,
       };
-      mockAuthService.getUserProfile
-        .mockResolvedValueOnce(fresh)
-        .mockResolvedValueOnce({ ...fresh });
+      mockAuthService.getUserProfile.mockResolvedValueOnce(fresh);
 
       // "Default" for an override that is already absent in our baseline:
       // null ≡ absent at the thinking boundary, so it is not intent even
@@ -2012,9 +2010,7 @@ describe('useAuthStore', () => {
         profile_revision: 6,
       };
       mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: false, status: 409 });
-      mockAuthService.getUserProfile
-        .mockResolvedValueOnce(fresh)
-        .mockResolvedValueOnce({ ...fresh });
+      mockAuthService.getUserProfile.mockResolvedValueOnce(fresh);
 
       expect(
         await store.updateProfile({ username: 'same-name', preferences: { dailyGoal: 60 } }),
@@ -2257,9 +2253,7 @@ describe('useAuthStore', () => {
         preferences_version: 'v2',
         profile_revision: 3,
       };
-      mockAuthService.getUserProfile
-        .mockResolvedValueOnce(refreshed)
-        .mockResolvedValueOnce(refreshed);
+      mockAuthService.getUserProfile.mockResolvedValueOnce(refreshed);
 
       expect(await store.updatePreferences({ darkMode: true, dailyGoal: 60 })).toBe(true);
       expect(mockAuthService.updateUserProfile).toHaveBeenCalledTimes(3);
@@ -3617,6 +3611,34 @@ describe('useAuthStore', () => {
       await store.loadUserProfile('user-123');
       expect(store.user?.profile_revision).toBe(6);
       expect(mockQueryClient.setQueryData.mock.calls.length).toBe(cacheCallsAfterLoad + 1);
+    });
+
+    it('does not re-cache an equal stale read while display-only preference writes are unacknowledged', async () => {
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { darkMode: false },
+        preferences_version: 'v0',
+        profile_revision: 1,
+      });
+      const { useAuthStore } = await import('./auth');
+      const store = useAuthStore();
+      store.setSession(mockSession);
+      await store.loadUserProfile('user-123');
+      const cacheCallsAfterLoad = mockQueryClient.setQueryData.mock.calls.length;
+
+      // The save commits without a usable projection, then an eventually
+      // consistent refresh still serves the pre-write revision.
+      mockAuthService.updateUserProfile.mockResolvedValueOnce({ success: true });
+      mockAuthService.getUserProfile.mockResolvedValueOnce({
+        ...mockProfile,
+        preferences: { darkMode: false },
+        preferences_version: 'v0',
+        profile_revision: 1,
+      });
+
+      expect(await store.updatePreferences({ darkMode: true })).toBe(true);
+      expect(store.user?.preferences).toMatchObject({ darkMode: true });
+      expect(mockQueryClient.setQueryData.mock.calls.length).toBe(cacheCallsAfterLoad);
     });
 
     it('does not re-cache a numbered revision-zero snapshot when the ignored read is revisionless', async () => {

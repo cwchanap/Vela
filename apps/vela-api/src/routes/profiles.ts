@@ -54,14 +54,14 @@ const UpdateProfileSchema = z.preprocess(
 );
 
 /**
- * Response projection for an already-committed update. The write is durable
- * by the time this runs, so every unusable stored value degrades the response
- * (omit the profile, omit preferences, or both) instead of producing an error
- * status. Returns plain objects so the caller controls serialization.
+ * Serialized response projection for an already-committed update. The write is
+ * durable by the time this runs, so every unusable stored value degrades the
+ * response (omit the profile, omit preferences, or both) instead of producing
+ * an error status.
  */
-const buildProfileUpdateResponse = (
+const serializeProfileUpdateResponse = (
   updatedProfile: Profile | typeof COMMITTED_WITHOUT_PROJECTION | null | undefined,
-): { success: true; profile?: Profile } => {
+): string => {
   // The db layer reports a committed write whose projection could not be
   // rebuilt as the COMMITTED_WITHOUT_PROJECTION sentinel; a missing projection
   // or invalid revision metadata is equally unusable. All mean the write is
@@ -70,11 +70,11 @@ const buildProfileUpdateResponse = (
   // which rejects it.)
   if (updatedProfile === COMMITTED_WITHOUT_PROJECTION || updatedProfile == null) {
     console.error('Committed profile projection is unavailable');
-    return { success: true };
+    return '{"success":true}';
   }
   if (!isValidProfileRevision(updatedProfile.profile_revision)) {
     console.error('Committed profile revision is invalid');
-    return { success: true };
+    return '{"success":true}';
   }
   // Response metadata read from storage is never trusted. Strip it before
   // handling the committed record and add it back only after sanitization
@@ -110,16 +110,14 @@ const buildProfileUpdateResponse = (
   }
   // The write already committed, so a stored value JSON cannot encode (e.g. a
   // large integer the SDK decodes as bigint) must not turn this success
-  // response into a 500. Serialization is probed first and a success without
-  // the profile is returned instead.
+  // response into a 500. A success without the profile is returned instead.
   const body = { success: true as const, profile: responseProfile };
   try {
-    JSON.stringify(body);
+    return JSON.stringify(body);
   } catch {
     console.error('Committed profile response serialization failed');
-    return { success: true };
+    return '{"success":true}';
   }
-  return body;
 };
 
 const createProfilesRoute = (env: Env) => {
@@ -279,11 +277,10 @@ const createProfilesRoute = (env: Env) => {
           return c.json({ error: 'Failed to update profile' }, 500);
         }
         // Committed from here on: nothing may turn this into a non-200. The
-        // response is pre-serialized inside the guard so a serialization
-        // failure cannot escape as a half-sent error status.
+        // response is serialized inside the guard so a serialization failure
+        // cannot escape as a half-sent error status.
         try {
-          const body = buildProfileUpdateResponse(updated);
-          return c.body(JSON.stringify(body), 200, {
+          return c.body(serializeProfileUpdateResponse(updated), 200, {
             'content-type': 'application/json; charset=UTF-8',
           });
         } catch {

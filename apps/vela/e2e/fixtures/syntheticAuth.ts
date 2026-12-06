@@ -470,7 +470,7 @@ const handleApiRoute = async (state: MockApi, route: Route): Promise<void> => {
     // Mirror the create schema: profile_revision is server-owned and a
     // supplied one is rejected before anything is created or mutated.
     if (body.profile_revision !== undefined) {
-      return jsonResponse(route, { error: 'Invalid profile create' }, 400);
+      return jsonResponse(route, { error: 'Invalid profile creation' }, 400);
     }
     const userId = typeof body.user_id === 'string' ? body.user_id : '';
     if (!userId) return jsonResponse(route, { error: 'user_id is required' }, 400);
