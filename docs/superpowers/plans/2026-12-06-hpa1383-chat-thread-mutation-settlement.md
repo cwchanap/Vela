@@ -1,76 +1,69 @@
 # HPA-1383 — Implementation and acceptance plan
 
-Date: 2026-12-06  
+Date: 2026-12-06 (revised after PR #117 reviews)  
 Issue: [HPA-1383](https://linear.app/cwchanap/issue/HPA-1383/chat-thread-renamedelete-mutations-can-hang-silently-when-offline-or)  
-Design: [Fail-fast chat thread mutations](../specs/2026-12-06-hpa1383-chat-thread-mutation-settlement-design.md)  
+Design: [Fail-fast mutation defaults and chat thread settlement](../specs/2026-12-06-hpa1383-chat-thread-mutation-settlement-design.md)  
 Base reviewed: `198953a34214c7827264b4ada136f5b3b6169e0a`.
 
-Deliver all changes on this draft PR (no separate implementation PR). This document is the implementation checklist, not evidence that work already passed. HPA-1381 has its own draft #116; HPA-1323's code is on main, but its operational cutover acceptance is separate. This work can use synthetic authenticated local web tests without AWS/provider credentials or deployment.
+Implement and accept on this same draft PR. No new implementation PR, backend or deployment work. HPA-1381 remains separate; local synthetic authentication avoids dependence on live BYOK cutover or provider credentials.
 
-## 1. Red tests at the composable seam
+## 1. Red tests and existing test migration
 
-Files: `apps/vela/src/composables/queries/useChatThreads.test.ts`, existing `withQueryClient` helper. Reuse deferred promises, `retryClient()` (retry: 1, retryDelay: 0), focusManager/onlineManager, cache fixtures and query cache state. Do not use the ordinary retry:false test client to demonstrate the defect. Ensure every pending promise has a rejection observer immediately; use a bounded wait/race with cleanup and restore online/focus state in finally/afterEach. If the old behavior pauses, explicitly restore managers and drain pending work during teardown so a red test cannot leak to another test.
+Use `createQueryClient()` from @vela/common for the new regression tests, not a copy of production defaults. Where needed merge only test-specific gcTime/retryDelay into its options (retain actual mutation retry/networkMode); for deterministic tests use retryDelay:0, mock the service rejection explicitly, and reset focus/online managers in teardown. Do not modify the global withQueryClient helper. Attach rejection observers immediately; bounded wait/race with timer cleanup, drain old paused work after restoring managers so a failing red test cannot leak. Distinguish mutation state from unrelated paused read queries.
 
-- [ ] For each of PATCH (title and model cases) and DELETE: sign in and seed the list online, then set offline before calling mutateAsync. Assert settlement with error while still offline, no service invocation for the explicit offline guard, no paused mutation in the cache, correct title/model rollback or retained delete row, and no call on reconnect. Use fresh mutation variables and client per case.
-- [ ] For PATCH and DELETE separately: start online, hold first service call on a deferred promise; hide via focusManager.setFocused(false), set offline, then reject first attempt. Verify original error and state error/isPaused false before reconnect (bounded wait, e.g. 1–3 s), restore focus while still offline and assert no replay; restore online and assert call count is exactly one. For PATCH verify field-scoped rollback and unrelated row/model evidence preservation; for DELETE verify no success cache removal.
-- [ ] Verify online-but-hidden rejection also settles once. Verify ordinary online rejection attempts exactly once despite client retry:1. Existing online success tests continue to assert cache writes and non-awaited invalidation.
-- [ ] Adapt the existing patch-order tests titled "keeps a retried rename ahead of a later same-thread rename under the production retry count" and "never transmits a retried rename whose session ended after the first attempt failed": the old automatic retry is intentionally removed. Replace with production-default cases proving a failed predecessor releases its slot, later explicitly issued PATCH transmits in order and wins both server/cache (hold refresh GETs so they cannot mask a rollback bug); an old-session in-flight rejection cannot retransmit or publish stale cache/notify; an old queued PATCH is never sent after session change. Retain the other concurrency, field ownership, timestamp, and generation tests.
-- [ ] Keep existing save regression and successful rename/delete tests. Check no default-config tests are weakened or changed to make regressions pass.
+- [ ] `packages/common/src/config.test.ts`: change old retry:1 expectation to retry:false and assert networkMode:'always' for mutations; retain all query default assertions.
+- [ ] `apps/vela/src/composables/queries/useChatThreads.test.ts`: add four cases using the real client (PATCH title and DELETE × offline-at-start / hidden+offline mid-flight rejection). Seed cache online. Offline-at-start must reach the mocked service, which rejects with a known transport error, and settle before reconnect; a service invocation is expected, not zero calls. Mid-flight: start online, hold first service promise, hide and disconnect, reject, assert original error and no paused mutation before reconnect, refocus while still offline, then restore online. Both scenarios require exactly one service call and no automatic replay after restoration. Verify PATCH rollback and DELETE row retention using existing cache fixtures. No separate model-PATCH scenario: same hook, existing model rollback tests remain.
+- [ ] Adapt the existing "keeps a retried rename ahead of a later same-thread rename under the production retry count" test: retain an intentionally retry:1 custom client to prove the explicit PATCH override is necessary. First PATCH rejects once, releases slot, later issued PATCH sends in order and wins in server/cache. Observe first rejection eagerly and hold list refreshes so they cannot mask cache ordering. Remove the now-impossible "never transmits a retried rename whose session ended after the first attempt failed" scenario; retain the existing stale queued PATCH, field ownership, concurrency, success and session-generation tests. Preserve existing save regression; label custom retry:1 clients as deliberately adversarial, not production defaults.
+- [ ] `apps/vela/src/composables/queries/useChatThreads.auth.test.ts`: replace "rejects a retried delete once the session switches accounts" with a single-attempt failed DELETE using a real production client (do not reuse retryingClient for DELETE). After first authenticated fetch starts, switch auth session, reject with 'network failure', expect original error, exactly one fetch and no second auth lookup, account B cache untouched. Preserve identity-at-dispatch coverage with a focused deferred-auth DELETE case: auth resolves to B for expected A, reject account changed before any fetch, keep B cache unchanged. Keep the existing list read retry tests and PATCH identity test using their custom client. Include this file in targeted commands.
+- [ ] Existing `AIChatPage.test.ts`: update misleading comment labeling retry:1 as production in the save test (keep it as a deliberate override check). Add one new page test for DELETE (step 3). Existing rename/model failure and success coverage remains.
 
-## 2. Minimal production change
+## 2. Small production diff
 
-File: `apps/vela/src/composables/queries/useChatThreads.ts`.
+- [ ] `packages/common/src/config.ts`: set mutation defaults to `networkMode: 'always'`, `retry: false`. Comment why interactive writes should settle on failure and must not replay automatically after lost responses. Leave all query options untouched.
+- [ ] `apps/vela/src/composables/queries/useChatThreads.ts`: explicitly pin retry:false on useUpdateThread with a comment: re-entry would deadlock behind its own slot. Delete IssuedPatch.queued, unwrap initial slot acquisition, delete retry-only else-if re-entry. Preserve predecessor await, stale-session check after await, stale placeholder, releaseSlot onSettled, field ownership, confirmed baselines and non-awaited invalidation. Fix obsolete retry and HTTP-no-timeout comments (fetch/JSON timeout 30 s after auth). Keep useDeleteThread and useSaveChatMessage otherwise unchanged. DELETE inherits both defaults; no error invalidation.
+- [ ] No onlineManager dispatch guard, page changes, new retry or timeout mechanism. Service/auth failure must propagate normally. No auto-replay or treating 404 as success.
+- [ ] Recheck all shared-client consumers on implementation head (web chat/auth/progress/vocabulary/personal dictionaries, mobile and extension bootstraps). Confirm no intended offline outbox, mutation scope or automatic replay dependency; retain existing explicit service-level recovery. If a concrete regression is found, address minimally or report a blocker before changing unrelated feature behavior. Scope is shared config, chat queue cleanup and tests; no unrelated feature refactor.
 
-- [ ] Add explicit `networkMode: 'always'` and `retry: false` to both useUpdateThread and useDeleteThread. Brief comments reference focus gate and why replay of title/model/delete is undesirable. Use onlineManager.isOnline() for a fail-fast dispatch guard, with ordinary Error and the existing caller notifications. For PATCH, guard after acquiring/awaiting its existing predecessor and checking stale-session fence. For DELETE, guard immediately before calling deleteChatThread. Do not change save or shared defaults.
-- [ ] Remove only retry-specific issued.queued / re-entry logic if redundant; preserve per-thread/session slot acquisition, predecessor await, stale placeholder on a queued ended session, releaseSlot onSettled, cache settlement ordering and field ownership. Update obsolete retry and HTTP-timeout comments to reflect single attempt and current 30-second HTTP fetch timeout (not an auth timeout). Never await invalidation. Avoid broad composable refactors.
-- [ ] Leave page markup and success/failure handlers unchanged if tests establish they work. Only fix a proven missing existing cleanup/error behavior within this scope if needed; retain dialog token/pending-delete guards and session-generation fences. No new API contracts or styles.
+## 3. One page regression
 
-## 3. Page-level integration tests
+`apps/vela/src/pages/chat/AIChatPage.test.ts`: use the existing mounting/auth/seed/fetch mock and notifyCreateSpy, supplying createQueryClient with test-only query timing overrides if needed. Mirror the existing hidden/offline save regression, but confirm active-thread DELETE, hold the actual DELETE request, hide/disconnect, reject, refocus still offline.
 
-File: `apps/vela/src/pages/chat/AIChatPage.test.ts`. Reuse real VueQueryPlugin, existing auth setup, seeded threadRows, fetch mock, notifyCreateSpy, deferred gates and test IDs. Override client mutations retry to 1/retryDelay 0 in the relevant tests (mirror save's production-default regression test). Intercept the actual first PATCH/DELETE; fail with a rejected promise, not just an immediately resolved HTTP error. Ensure managers and deferreds are cleaned up.
+- [ ] Verify existing "Failed to delete conversation" notification, confirmation closes, loading/pending token released (reopen same thread), row and active transcript retained, mutation settles without pause. Restore connectivity and confirm no automatic retry. Existing normal delete and rename/model failure tests cover remaining UI behavior. Restore managers/deferreds and use bounded waits.
 
-- [ ] Rename: enter a new title, observe optimistic text, hide/disconnect while request pending, reject; refocus still offline, assert original title, exactly one negative "Failed to rename conversation" notification, no paused mutation and ability to open the row menu/edit again. Test already-offline submit too (zero mutation requests). After reconnect no replay, explicit rename succeeds.
-- [ ] Delete active and/or non-active saved thread: click confirm, observe pending state; hide/disconnect and reject; refocus still offline; assert exactly one negative "Failed to delete conversation", confirmation closed/loading released, pending marker cleared (can reopen/reselect same row), existing row and active transcript retained. Also test already-offline confirm, no request. Reconnect, no replay, explicitly confirm again and verify existing success semantics. No stale-operation notifications after logout/switch.
-- [ ] Saved-model PATCH: select valid alternate configured pair on saved thread, force same failed-hidden-offline interleaving; verify "Failed to change model", prior active model and cache evidence retained, modelPatchPending false, composer/controls usable, no second attempt. Online success remains covered.
-- [ ] Assert network attempt counts after focus and online restoration; do not depend solely on arbitrary sleeps. Use bounded waits and clear timers; assert no query-cache mutation with state.isPaused.
+## 4. Browser regression and MCP acceptance
 
-## 4. Browser E2E and MCP visual acceptance
-
-File: `apps/vela/e2e/chat-sidebar.spec.ts`, reuse syntheticAuth, MockApi.seedThread/seedMessage/seedLlmCredentials and existing test IDs. Existing `playwright.mocked.config.ts` includes chat-sidebar and loopback guard. No live provider call. Use method-specific, exact thread-route interception with a one-shot abort (or hold then abort) and let other methods/requests fall through to the existing mock. Do not rely only on navigator.onLine if Playwright routing still fulfills requests offline. Restore context online and remove temporary routes in finally; no persistent global test hooks.
-
-- [ ] Seed a saved conversation, open /chat and verify baseline. Offline rename attempt: toggle browser context offline after load, submit, observe failure toast + original title; restore online and verify no silent replay; rename explicitly, verify persisted title after reload. For a separate already-started case, hold PATCH until dispatch observed then set offline, abort, and verify failure + rollback before reconnect; record actual attempt count. Unit/page tests deterministically simulate hidden focusManager state; do not rely on headless tab focus behavior for the browser gate.
-- [ ] Offline DELETE confirmation and in-flight abort: verify toast, closed dialog, retained thread/transcript and usable menu; reconnect with no automatic replay, explicit confirmation succeeds, removed row remains removed after reload. Assert no unintended requests using route counters and mock state. Run existing normal send/rename/reload/delete and saved-model switching regression flows.
-- [ ] Use MCP browser to run the user journeys on the local web app using the existing synthetic authenticated harness. If MCP attaches to a separate browser, start the existing harness with synthetic session and route fixtures there (do not add production dev backdoors); use the browser's real offline control or deterministic route abort for errors. Capture evidence before fix from main with equivalent seeded state and after fix from PR head: desktop (1280x800) and narrow web (375x667), sidebar, rename UI, delete confirmation, error notification/cleared pending state, normal recovered layout. Compare against baseline; no Linear UI mockup attached. Check no clipping, horizontal overflow, dialog stuck open, disabled composer from failed model PATCH, or lost transcript. Error-state toast is expected to be the only visual difference from normal baseline. Capture transient toast promptly, not after long background suspension. Do not commit screenshots/traces or secrets; attach safe evidence to PR or CI artifact.
-- [ ] A single browser/web platform is sufficient; desktop + narrow viewport are responsive checks, not separate native platforms. No iOS/device/manual approval gate. If MCP cannot run the interaction or inspect screenshots, report as blocked, keep acceptance unchecked and do not mark issue Done.
+- [ ] Run existing `chat-sidebar.spec.ts` through the existing mocked Playwright configuration (normal send/rename/reload/delete, saved-model switching and responsive overflow) and full mocked suite. No new scripted E2E flows, fixture framework or duplicate hidden-tab simulation: deterministic Vitest tests cover the actual focus gate.
+- [ ] Required MCP E2E: use the existing synthetic authenticated harness on one web browser/platform. Seed a conversation, exercise normal rename, fail one DELETE by aborting/rejecting the actual DELETE request (method-specific existing mock or browser offline with actual network failure; interception alone may still fulfill while offline). Observe failure toast, dialog closed, row/transcript retained and controls usable; restore network, verify no replay, explicitly confirm delete and verify removal. No new production test hooks or live credentials. Reuse existing locators. Do not attempt to reproduce focusManager timing in browser; unit/page tests own that.
+- [ ] MCP screenshot visual check on the same desktop viewport (e.g. 1280x800): inspect chat and failure/recovered state against existing UI layout, with visible notification and no stuck dialog, clipping, overflow or lost transcript. No UI mockup, no CSS/markup change, no separate before/after or narrow screenshot matrix. Existing responsive E2E covers narrow viewport. Save minimal screenshot evidence as PR/CI artifact, not source files. If MCP cannot use the existing harness or inspect the UI, report the blocker rather than add new infrastructure or waive acceptance. No native or human acceptance.
 
 ## 5. Validation and finish
 
-From repository root with locked deps:
+Use locked dependencies and existing CI.
 
 ```sh
 bun install --frozen-lockfile
-cd apps/vela
-bun run test:unit -- src/composables/queries/useChatThreads.test.ts src/pages/chat/AIChatPage.test.ts
+(cd packages/common && bunx vitest run src/config.test.ts)
+(cd apps/vela && bunx vitest run src/composables/queries/useChatThreads.test.ts src/composables/queries/useChatThreads.auth.test.ts src/pages/chat/AIChatPage.test.ts)
+(cd apps/vela && bunx vitest run src/composables/queries/useAuthQueries.test.ts src/composables/queries/useProgressQueries.test.ts src/composables/queries/useVocabularyQueries.test.ts src/composables/queries/useMyDictionariesQueries.test.ts src/pages/dictionary/MyDictionariesPage.test.ts)
 bun run test:unit
 bun run lint
 bun run build
-bun run test:e2e:mocked -- chat-sidebar.spec.ts
-bun run test:e2e:mocked
+(cd apps/vela && bun run test:e2e:mocked)
 ```
 
-- [ ] Verify CLI forwarding at implementation time (use `bunx vitest run <files>` / `bunx playwright test --config playwright.mocked.config.ts chat-sidebar.spec.ts` if the script does not forward filters). Run root lint/build/typecheck/test:unit as required by existing CI and ensure fresh CI at final head.
-- [ ] Confirm only web chat code/test/docs changed; shared defaults, backend and native unaffected. No new backend E2E needed; existing backend suite must remain green in normal CI. Do not deploy to production just for this client-only regression.
-- [ ] Record final SHA, exact commands, pass/fail counts, MCP screenshots/observations, request counts for offline and in-flight failure and no replay, and any unverified gates. Complete in this same PR. Keep Linear open until automated and MCP evidence passes.
+- [ ] Check root typecheck and all existing CI gates on final head. Common policy change affects all shared-client consumers; run full workspace tests/build including mobile/extension through existing CI, no separate native E2E. No backend change, no new backend acceptance.
+- [ ] Confirm no API/infra/markup change; only the shared mutation policy, queue simplification and required regression tests. Record concise final SHA, validation results, MCP screenshot/behavior and any blocker in PR. Keep Linear open until acceptance passes, same PR.
 
-## Acceptance matrix
+## Acceptance summary
 
-| Scenario | Required observable result |
+| Scenario | Required result |
 | --- | --- |
-| Offline before PATCH/DELETE dispatch | Error, no HTTP mutation, no pause, no reconnect replay |
-| Online first attempt fails hidden + offline | Exactly one service attempt; original error and UI notification; settle before reconnect, no pause on refocus |
-| Failed PATCH title/model | Rollback only owned fields; previous model/cache evidence preserved; subsequent same-thread request releases and completes |
-| Failed DELETE | Row and transcript retained, pending marker/dialog cleaned; explicit retry works after reconnect |
-| Successful operations | Same existing persisted rename/model/delete behavior and user/session guards |
-| Visual / responsive | MCP screenshot comparison to main; same layout, visible failure feedback and no stuck controls at both sizes |
+| Offline-start PATCH/DELETE with rejected transport | One attempt, original failure, no pause or replay on reconnect |
+| Hidden/offline first-attempt rejection | Settles before reconnect, existing rollback or retained row |
+| Queued PATCH after failed predecessor | Explicit retry:false defeats custom retry-enabled client; no self-deadlock, later intent wins |
+| Authentication changes | No retry into another account; original expected-user dispatch fence preserved |
+| DELETE UI failure and recovery | Existing error notification; pending marker/dialog clear; explicit new intent succeeds |
+| Shared defaults | Writes fail fast; read retry/refetch policy unchanged; other consumers pass regression suites |
+| E2E / visual | Existing mocked suite plus one MCP web smoke and screenshot check; no native/human gate |
 
-Known limits: browser suspension, a never-settling auth SDK promise, or an ambiguous server commit are not solved by disabling TanStack retries. No promise of a universal wall-clock deadline or exactly-once mutation. Existing HTTP timeout handles fetch stalls after auth; reload after a lost response to reconcile. These are deliberate scope limits for this hobby project.
+Limits: underlying auth/transport and predecessor must settle; no universal wall-clock guarantee. Lost response can leave server outcome unknown; DELETE does not invalidate on error, user reload or existing normal stale-query refetch reconciles. No generalized offline or idempotency work.
