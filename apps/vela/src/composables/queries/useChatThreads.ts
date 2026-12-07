@@ -46,10 +46,11 @@ interface ThreadPatchChain {
   // Actual PATCH HTTP requests run strictly in issue order per chain:
   // a request is transmitted only after the previous request on the same
   // thread settled, so server commit order matches the optimistic cache
-  // write order. The slot is released when the HTTP request settles —
-  // within one generation a stalled PATCH blocks later same-thread
-  // PATCHes until the HTTP client's timeout fails it (a new generation
-  // is never affected).
+  // write order. The slot is released only when the whole mutation
+  // settles. Within one generation a stalled PATCH blocks later
+  // same-thread PATCHes with no wall-clock bound: the 30-second HTTP
+  // timeout starts only after authentication, and a stuck auth refresh or
+  // predecessor can wait indefinitely (a new generation is never affected).
   requestTail: Promise<unknown>;
   pending: number;
   seq: number;
@@ -90,9 +91,10 @@ interface UpdateThreadVariables {
 }
 
 // Bridges onMutate's issue-time decisions (chain registration, staleness)
-// to mutationFn, which TanStack calls without context: a mutation whose
-// session ended before its queued request was dequeued must not be
-// transmitted. Entries die with their variables objects (WeakMap).
+// to mutationFn: a mutation whose session ended before its queued request
+// was dequeued must not be transmitted. TanStack's mutation callback
+// context is unique to one logical mutation, unlike a caller-owned
+// variables object that may be reused; entries die with it (WeakMap).
 interface IssuedPatch {
   sessionGen: number;
   chainKey: string | null;
@@ -101,7 +103,7 @@ interface IssuedPatch {
   // a later PATCH overtake this one and commit an older value last.
   releaseSlot?: (() => void) | undefined;
 }
-const issuedPatchChains = new WeakMap<UpdateThreadVariables, IssuedPatch>();
+const issuedPatchChains = new WeakMap<object, IssuedPatch>();
 
 // A request whose session ended before it could be sent settles with an
 // unconsumed placeholder instead of an error: the operation never ran, so
@@ -138,12 +140,15 @@ export function useUpdateThread() {
   };
 
   return useMutation({
-    // Pinned even though the shared default already sets it: a retry
+    // Pinned even though the shared default already sets them: a retry
     // re-runs mutationFn with the same variables and would re-enter the
-    // queue behind this mutation's own unreleased ordering slot.
+    // queue behind this mutation's own unreleased ordering slot, while an
+    // online-only client would pause offline dispatches before the first
+    // attempt.
+    networkMode: 'always',
     retry: false,
-    mutationFn: async (variables: UpdateThreadVariables) => {
-      const issued = issuedPatchChains.get(variables);
+    mutationFn: async (variables: UpdateThreadVariables, mutationContext) => {
+      const issued = issuedPatchChains.get(mutationContext);
       if (!issued?.chainKey) return skippedPatchRow(variables);
       const chain = threadPatchChains.get(issued.chainKey);
       if (!chain) return skippedPatchRow(variables);
@@ -170,13 +175,13 @@ export function useUpdateThread() {
       }
       return updateChatThread(variables.threadId, variables.patch, variables.userId);
     },
-    onMutate: async (variables): Promise<UpdateThreadContext> => {
+    onMutate: async (variables, mutationContext): Promise<UpdateThreadContext> => {
       const key = chatKeys.threads(variables.userId);
       const sessionGen = authStore.sessionGeneration;
       // Issued after a session/account change: register nowhere, write
       // nothing — its settle callbacks are no-ops too.
       if (isStaleSession(variables.userId, sessionGen)) {
-        issuedPatchChains.set(variables, { sessionGen, chainKey: null });
+        issuedPatchChains.set(mutationContext, { sessionGen, chainKey: null });
         return { key, stale: true };
       }
       const chainKey = `${variables.userId}:${sessionGen}|${variables.threadId}`;
@@ -233,7 +238,7 @@ export function useUpdateThread() {
         chain.writers.model += 1;
         chain.lastWriter.model = seq;
       }
-      issuedPatchChains.set(variables, { sessionGen, chainKey });
+      issuedPatchChains.set(mutationContext, { sessionGen, chainKey });
       await queryClient.cancelQueries({ queryKey: key });
       // The staleness verdict may have expired while the cancel was
       // pending: undo this registration completely and publish nothing.
@@ -242,7 +247,7 @@ export function useUpdateThread() {
         if (fields.model) chain.writers.model -= 1;
         chain.pending -= 1;
         if (chain.pending === 0) threadPatchChains.delete(chainKey);
-        issuedPatchChains.set(variables, { sessionGen, chainKey: null });
+        issuedPatchChains.set(mutationContext, { sessionGen, chainKey: null });
         return { key, stale: true };
       }
       const previous = queryClient.getQueryData<ChatThreadSummaryDTO[]>(key);
@@ -397,10 +402,10 @@ export function useUpdateThread() {
       chain.tail = settled.catch(() => {});
       await settled;
     },
-    onSettled: (_data, _error, variables, context) => {
+    onSettled: (_data, _error, variables, context, mutationContext) => {
       // Final settlement of the mutation: only now is the ordering slot
       // released for the next queued PATCH.
-      issuedPatchChains.get(variables)?.releaseSlot?.();
+      issuedPatchChains.get(mutationContext)?.releaseSlot?.();
       // A callback that outlived its session must not trigger fetches:
       // the invalidate would refetch the old key with the new session's
       // credentials.
@@ -415,6 +420,9 @@ export function useDeleteThread() {
   const queryClient = useQueryClient();
 
   return useMutation({
+    // Interactive deletes must reach the service and settle even when the
+    // ambient client still uses TanStack's online-only mutation default.
+    networkMode: 'always',
     mutationFn: (variables: { threadId: string; userId: string }) =>
       deleteChatThread(variables.threadId, variables.userId),
     onMutate: (variables) => {
@@ -426,8 +434,12 @@ export function useDeleteThread() {
         queryClient.setQueryData<ChatThreadSummaryDTO[]>(context.key, (old) =>
           old ? old.filter((t) => t.ThreadId !== variables.threadId) : [],
         );
-        void queryClient.invalidateQueries({ queryKey: context.key });
       }
+    },
+    onSettled: (_data, _error, _variables, context) => {
+      // A failed DELETE can still have committed when the response was lost:
+      // refresh on either outcome so a tombstoned row does not linger.
+      if (context) void queryClient.invalidateQueries({ queryKey: context.key });
     },
   });
 }
