@@ -27,8 +27,12 @@ describe('config', () => {
       expect(client.getDefaultOptions().queries?.retry).toBe(2);
     });
 
-    it('sets mutation retry to 1', () => {
-      expect(client.getDefaultOptions().mutations?.retry).toBe(1);
+    it('sets mutation retry to false', () => {
+      expect(client.getDefaultOptions().mutations?.retry).toBe(false);
+    });
+
+    it('sets mutation networkMode to always', () => {
+      expect(client.getDefaultOptions().mutations?.networkMode).toBe('always');
     });
 
     it('enables refetchOnWindowFocus', () => {
