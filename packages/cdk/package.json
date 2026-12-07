@@ -33,7 +33,7 @@
     "aws-cdk-lib": "^2.278.0",
     "constructs": "^10.8.1",
     "esbuild": "^0.28.2",
-    "typescript": "~5.5.3"
+    "typescript": "~7.0.2"
   },
   "engines": {
     "node": "^28 || ^26 || ^24 || ^22 || ^20 || ^18",
