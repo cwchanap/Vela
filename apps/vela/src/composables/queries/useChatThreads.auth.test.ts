@@ -221,12 +221,20 @@ describe('chat thread identity binding', () => {
     queryClient.setQueryData(keyB, [thread('t-1', 'B thread with the same public id')]);
 
     const pending = result.mutateAsync({ threadId: 't-1', userId: 'user-a' });
+    // Observe settlement immediately so a rejection can never escape
+    // unhandled while the auth gate below is still held.
+    const outcome = pending.then(
+      () => null,
+      (error: unknown) => error,
+    );
     await vi.waitFor(() => expect(mockFetchAuthSession).toHaveBeenCalledTimes(1));
 
     // Identity is checked at dispatch: auth resolving to account B for an
     // expected-A delete rejects before any fetch is sent.
     resolveAuth(sessionFor('user-b'));
-    await expect(pending).rejects.toThrow(/account changed/i);
+    const error = await outcome;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/account changed/i);
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(queryClient.getQueryData(keyB)).toEqual([
