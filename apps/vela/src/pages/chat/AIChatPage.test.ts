@@ -1763,7 +1763,8 @@ describe('AIChatPage', () => {
       if (failure) {
         throw failure.error;
       }
-    });
+      // 3s settlement wait + 2s drain + setup exceeds the 5s default.
+    }, 15_000);
 
     it('should start a new chat when the currently-active thread is deleted', async () => {
       const chatStore = useChatStore();
