@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { QueryClient } from '@tanstack/vue-query';
+import { createQueryClient } from '@vela/common';
 import { withQueryClient } from '@/test-utils/withQueryClient';
 
 const mockLookupWord = vi.fn();
@@ -66,11 +66,11 @@ describe('useVocabularyQueries', () => {
       alreadyInSRS: true,
     });
     const { useAddFlashcardMutation } = await import('./useVocabularyQueries');
-    const client = new QueryClient({
-      defaultOptions: {
-        queries: { retry: false, gcTime: 0 },
-        mutations: { retry: false, retryDelay: 0, gcTime: 0 },
-      },
+    const client = createQueryClient();
+    const defaults = client.getDefaultOptions();
+    client.setDefaultOptions({
+      ...defaults,
+      mutations: { ...defaults.mutations, retryDelay: 0 },
     });
     const { result, cleanup } = withQueryClient(() => useAddFlashcardMutation(), client);
 

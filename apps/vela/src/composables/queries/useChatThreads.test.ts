@@ -747,7 +747,11 @@ describe('useChatThreads', () => {
       signIn(userA);
       mockDeleteChatThread.mockRejectedValue(new Error('Delete failed'));
       const { useDeleteThread } = await import('./useChatThreads');
-      const { result, queryClient, cleanup: qcCleanup } = withQueryClient(() => useDeleteThread());
+      const {
+        result,
+        queryClient,
+        cleanup: qcCleanup,
+      } = withQueryClient(() => useDeleteThread(), cacheClient());
       cleanup = qcCleanup;
       const existing = [
         { ThreadId: 't-1', title: 'T1', createdAt: 1, updatedAt: 1 },
