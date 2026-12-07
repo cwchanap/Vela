@@ -38,7 +38,7 @@ Use `createQueryClient()` from @vela/common for the new regression tests, not a 
 
 ## 5. Validation and finish
 
-Use locked dependencies and existing CI.
+Use locked dependencies and existing CI. On a fresh checkout, create the synthetic production env files written by `.github/workflows/build-lint.yml` before `bun run build`; the mobile production validator requires `VITE_MOBILE_API_URL` and the Cognito values, and validation stays enabled. The mocked Playwright suite requires the Chromium binary; CI installs it with `(cd apps/vela && bunx playwright install --with-deps chromium)` in `.github/workflows/e2e.yml`.
 
 ```sh
 bun install --frozen-lockfile
@@ -56,14 +56,14 @@ bun run build
 
 ## Acceptance summary
 
-| Scenario | Required result |
-| --- | --- |
-| Offline-start PATCH/DELETE with rejected transport | One attempt, original failure, no pause or replay on reconnect |
-| Hidden/offline first-attempt rejection | Settles before reconnect, existing rollback or retained row |
-| Queued PATCH after failed predecessor | Explicit retry:false defeats custom retry-enabled client; no self-deadlock, later intent wins |
-| Authentication changes | No retry into another account; original expected-user dispatch fence preserved |
-| DELETE UI failure and recovery | Existing error notification; pending marker/dialog clear; explicit new intent succeeds |
-| Shared defaults | Writes fail fast; read retry/refetch policy unchanged; other consumers pass regression suites |
-| E2E / visual | Existing mocked suite plus one MCP web smoke and screenshot check; no native/human gate |
+| Scenario                                           | Required result                                                                               |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Offline-start PATCH/DELETE with rejected transport | One attempt, original failure, no pause or replay on reconnect                                |
+| Hidden/offline first-attempt rejection             | Settles before reconnect, existing rollback or retained row                                   |
+| Queued PATCH after failed predecessor              | Explicit retry:false defeats custom retry-enabled client; no self-deadlock, later intent wins |
+| Authentication changes                             | No retry into another account; original expected-user dispatch fence preserved                |
+| DELETE UI failure and recovery                     | Existing error notification; pending marker/dialog clear; explicit new intent succeeds        |
+| Shared defaults                                    | Writes fail fast; read retry/refetch policy unchanged; other consumers pass regression suites |
+| E2E / visual                                       | Existing mocked suite plus one MCP web smoke and screenshot check; no native/human gate       |
 
 Limits: underlying auth/transport and predecessor must settle; no universal wall-clock guarantee. Lost response can leave server outcome unknown; DELETE does not invalidate on error, user reload or existing normal stale-query refetch reconciles. No generalized offline or idempotency work.
