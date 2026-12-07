@@ -283,12 +283,46 @@ describe('useChatThreads', () => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: threadsKey(userA) });
     });
 
+    it('releases independent ordering slots when the caller reuses one variables object', async () => {
+      signIn(userA);
+      const existing = [thread('t-1', 'Old title')];
+      const confirmed = { ...existing[0]!, title: 'New title', updatedAt: 9_999 };
+      let resolveFirst!: (_value: ChatThreadSummaryDTO) => void;
+      const firstAttempt = new Promise<ChatThreadSummaryDTO>((resolve) => {
+        resolveFirst = resolve;
+      });
+      mockUpdateChatThread.mockImplementationOnce(() => firstAttempt).mockResolvedValue(confirmed);
+      const { useUpdateThread } = await import('./useChatThreads');
+      const { result, queryClient, cleanup: qcCleanup } = withQueryClient(() => useUpdateThread());
+      cleanup = qcCleanup;
+      queryClient.setQueryData(threadsKey(userA), existing);
+
+      const variables = { threadId: 't-1', patch: { title: 'New title' }, userId: 'user-a' };
+      const patch1 = result.mutateAsync(variables);
+      await vi.waitFor(() => expect(mockUpdateChatThread).toHaveBeenCalledTimes(1));
+      const patch2 = result.mutateAsync(variables);
+      await flushPromises();
+      expect(mockUpdateChatThread).toHaveBeenCalledTimes(1); // queued behind the first slot
+
+      resolveFirst(confirmed);
+      await patch1;
+      await vi.waitFor(() => expect(mockUpdateChatThread).toHaveBeenCalledTimes(2), {
+        timeout: 250,
+        interval: 10,
+      });
+      await patch2;
+    });
+
     it('restores the failed rename without discarding unrelated rows', async () => {
       signIn(userA);
       const existing = [thread('t-1', 'Old title'), thread('t-2', 'Other')];
       mockUpdateChatThread.mockRejectedValue(new Error('Rename failed'));
       const { useUpdateThread } = await import('./useChatThreads');
-      const { result, queryClient, cleanup: qcCleanup } = withQueryClient(() => useUpdateThread());
+      const {
+        result,
+        queryClient,
+        cleanup: qcCleanup,
+      } = withQueryClient(() => useUpdateThread(), cacheClient());
       cleanup = qcCleanup;
       queryClient.setQueryData(threadsKey(userA), existing);
       const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
@@ -640,8 +674,8 @@ describe('useChatThreads', () => {
     it('fails a save fast while hidden and offline instead of pausing a retry', async () => {
       signIn(userA);
       // The first attempt is on the wire when the tab hides and the
-      // connection drops; the production client's retry would pause on the
-      // unconditional focus gate and only resume on reconnect.
+      // connection drops; this deliberately retry-enabled client's retry
+      // would pause on the unconditional focus gate and only resume on reconnect.
       let rejectFirst!: (_reason?: unknown) => void;
       const firstAttempt = new Promise<never>((_res, rej) => {
         rejectFirst = rej;
@@ -709,19 +743,25 @@ describe('useChatThreads', () => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: threadsKey(userA) });
     });
 
-    it('does not invalidate the list when delete fails', async () => {
+    it('keeps the row but invalidates the list when delete fails', async () => {
       signIn(userA);
       mockDeleteChatThread.mockRejectedValue(new Error('Delete failed'));
       const { useDeleteThread } = await import('./useChatThreads');
       const { result, queryClient, cleanup: qcCleanup } = withQueryClient(() => useDeleteThread());
       cleanup = qcCleanup;
+      const existing = [
+        { ThreadId: 't-1', title: 'T1', createdAt: 1, updatedAt: 1 },
+        { ThreadId: 't-2', title: 'T2', createdAt: 2, updatedAt: 2 },
+      ];
+      queryClient.setQueryData(threadsKey(userA), existing);
       const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
 
       await expect(result.mutateAsync({ threadId: 't-1', userId: 'user-a' })).rejects.toThrow(
         'Delete failed',
       );
 
-      expect(invalidateSpy).not.toHaveBeenCalled();
+      expect(queryClient.getQueryData(threadsKey(userA))).toEqual(existing);
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: threadsKey(userA) });
     });
 
     it('scopes delete invalidation to the initiating user after an auth switch', async () => {
@@ -758,6 +798,46 @@ describe('useChatThreads', () => {
   // pinned to 0 for determinism. Every scenario ends by restoring
   // connectivity and proving the settled mutation is never replayed.
   describe('fail-fast mutation settlement', () => {
+    it('dispatches PATCH and DELETE offline when the ambient client is online-only', async () => {
+      signIn(userA);
+      const patchError = new Error('patch network failure');
+      const deleteError = new Error('delete network failure');
+      mockUpdateChatThread.mockRejectedValue(patchError);
+      mockDeleteChatThread.mockRejectedValue(deleteError);
+      const onlineOnlyClient = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, gcTime: Infinity },
+          mutations: { networkMode: 'online', retry: false, gcTime: Infinity },
+        },
+      });
+      const { useUpdateThread, useDeleteThread } = await import('./useChatThreads');
+      const { result, cleanup: qcCleanup } = withQueryClient(
+        () => ({ update: useUpdateThread(), remove: useDeleteThread() }),
+        onlineOnlyClient,
+      );
+      cleanup = qcCleanup;
+
+      onlineManager.setOnline(false);
+      const patchOutcome = result.update
+        .mutateAsync({ threadId: 't-1', patch: { title: 'Renamed' }, userId: 'user-a' })
+        .then(
+          () => null,
+          (error: unknown) => error,
+        );
+      const deleteOutcome = result.remove.mutateAsync({ threadId: 't-1', userId: 'user-a' }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      settledOutcomes.push(patchOutcome, deleteOutcome);
+
+      await vi.waitFor(() => {
+        expect(mockUpdateChatThread).toHaveBeenCalledTimes(1);
+        expect(mockDeleteChatThread).toHaveBeenCalledTimes(1);
+      });
+      expect(await settleWithin(patchOutcome)).toBe(patchError);
+      expect(await settleWithin(deleteOutcome)).toBe(deleteError);
+    });
+
     it('settles a PATCH dispatched while offline on its first service failure', async () => {
       signIn(userA);
       const existing = [thread('t-1', 'Original'), thread('t-2', 'Other')];

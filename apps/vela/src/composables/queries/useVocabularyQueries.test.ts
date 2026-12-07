@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { QueryClient } from '@tanstack/vue-query';
 import { withQueryClient } from '@/test-utils/withQueryClient';
 
 const mockLookupWord = vi.fn();
@@ -56,5 +57,38 @@ describe('useVocabularyQueries', () => {
       reading: 'ねこ',
       english_translation: 'cat',
     });
+  });
+
+  it('retries addFlashcard once after a transient failure', async () => {
+    mockAddFlashcard.mockRejectedValueOnce(new Error('cold start')).mockResolvedValue({
+      vocabulary_id: 'vocab-123',
+      created: false,
+      alreadyInSRS: true,
+    });
+    const { useAddFlashcardMutation } = await import('./useVocabularyQueries');
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, gcTime: 0 },
+        mutations: { retry: false, retryDelay: 0, gcTime: 0 },
+      },
+    });
+    const { result, cleanup } = withQueryClient(() => useAddFlashcardMutation(), client);
+
+    try {
+      const resultValue = await result.mutateAsync({
+        japanese_word: '猫',
+        reading: 'ねこ',
+        english_translation: 'cat',
+      });
+
+      expect(resultValue).toEqual({
+        vocabulary_id: 'vocab-123',
+        created: false,
+        alreadyInSRS: true,
+      });
+      expect(mockAddFlashcard).toHaveBeenCalledTimes(2);
+    } finally {
+      cleanup();
+    }
   });
 });

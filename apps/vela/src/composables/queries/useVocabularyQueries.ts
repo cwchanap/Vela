@@ -17,6 +17,10 @@ export function useDictionaryLookupQuery(dictionaryForm: string) {
 
 export function useAddFlashcardMutation() {
   return useMutation({
+    // Safe to repeat: the API uses deterministic vocabulary ids and a
+    // conditional SRS-progress write, so a retry after a lost response or
+    // cold-start failure converges on the existing row.
+    retry: 1,
     mutationFn: (payload: AddFlashcardPayload) => addFlashcard(payload),
   });
 }
