@@ -30,8 +30,11 @@ export function createQueryClient(): QueryClient {
         refetchOnMount: true,
       },
       mutations: {
-        // Retry failed mutations once
-        retry: 1,
+        // Interactive writes must settle on failure, not pause behind the
+        // online/focus gates, and must not auto-replay after a lost
+        // response — the write may already have committed server-side.
+        networkMode: 'always',
+        retry: false,
       },
     },
   });
