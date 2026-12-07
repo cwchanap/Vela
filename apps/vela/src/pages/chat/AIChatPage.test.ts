@@ -1674,13 +1674,14 @@ describe('AIChatPage', () => {
 
       const deleteGate = deferred<void>();
       deleteDelay = deleteGate.promise;
-      await openThreadMenu();
-      await wrapper.find('[data-testid="llm-chat-delete-thread"]').trigger('click');
-      await flushPromises();
-      await wrapper.find('[data-testid="llm-chat-confirm-delete"]').trigger('click');
-      await vi.waitFor(() => expect(deleteFetches()).toHaveLength(1));
-
+      let drainTimedOut = false;
       try {
+        await openThreadMenu();
+        await wrapper.find('[data-testid="llm-chat-delete-thread"]').trigger('click');
+        await flushPromises();
+        await wrapper.find('[data-testid="llm-chat-confirm-delete"]').trigger('click');
+        await vi.waitFor(() => expect(deleteFetches()).toHaveLength(1));
+
         // The DELETE is on the wire when the tab hides and the connection
         // drops; failing it must settle at once — a retried delete pauses
         // on the focus gate and only a reconnect could resume it.
@@ -1728,10 +1729,11 @@ describe('AIChatPage', () => {
         expect(queryClient.isMutating()).toBe(0);
         expect(deleteFetches()).toHaveLength(1);
       } finally {
-        // On a red-phase timeout the mutation is still paused: restore the
-        // managers and drain it while the client, mocks and DOM are still
-        // live so teardown never discards in-flight work. Focus is pinned
-        // (not auto-detected) so the resumed attempt can actually run.
+        // Release any fetch still waiting on the gate, restore the
+        // managers (focus pinned so a resumed attempt can actually run),
+        // then drain while the client, mocks and DOM are still live — a
+        // drain timeout is reported before teardown clears the client.
+        deleteGate.reject(new Error('network down'));
         onlineManager.setOnline(true);
         focusManager.setFocused(true);
         const drainDeadline = Date.now() + 2_000;
@@ -1739,6 +1741,12 @@ describe('AIChatPage', () => {
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
         consoleErrorSpy.mockRestore();
+        // Reported after the finally so a try-block failure keeps its own
+        // error; on the pass path a still-pending mutation fails the test.
+        drainTimedOut = queryClient.isMutating() > 0;
+      }
+      if (drainTimedOut) {
+        throw new Error('timed out draining pending chat mutations');
       }
     });
 
