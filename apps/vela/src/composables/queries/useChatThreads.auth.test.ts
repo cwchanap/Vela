@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ref } from 'vue';
 import { QueryClient } from '@tanstack/vue-query';
-import { chatKeys } from '@vela/common';
+import { chatKeys, createQueryClient } from '@vela/common';
 import { withQueryClient } from '@/test-utils/withQueryClient';
 import { useChatThreads, useDeleteThread, useUpdateThread } from './useChatThreads';
 import type { ChatThreadSummaryDTO } from '@/services/chatHistoryService';
@@ -36,6 +36,10 @@ vi.mock('pinia', async (importOriginal) => {
   };
 });
 
+// Deliberately adversarial client, NOT a production default: retry: 1 on
+// reads and mutations keeps the identity-binding races reachable. The
+// DELETE cases below use productionClient instead — deletes inherit the
+// shared fail-fast defaults and must never retry into another account.
 const retryingClient = () =>
   new QueryClient({
     defaultOptions: {
@@ -43,6 +47,19 @@ const retryingClient = () =>
       mutations: { retry: 1, retryDelay: 0, gcTime: 15 * 60 * 1000 },
     },
   });
+
+// The real production client (createQueryClient from @vela/common) with
+// only the mutation retryDelay pinned to 0: retry/networkMode stay exactly
+// what production ships, which is what these DELETE regressions assert.
+const productionClient = () => {
+  const client = createQueryClient();
+  const defaults = client.getDefaultOptions();
+  client.setDefaultOptions({
+    ...defaults,
+    mutations: { ...defaults.mutations, retryDelay: 0 },
+  });
+  return client;
+};
 
 const sessionFor = (sub: string) => ({
   tokens: {
@@ -141,33 +158,77 @@ describe('chat thread identity binding', () => {
     expect(queryClient.getQueryData(keyB)).toBeUndefined();
   });
 
-  it('rejects a retried delete once the session switches accounts', async () => {
+  it('settles a failed delete on its first attempt when the session switches accounts', async () => {
     let rejectFetch!: (_reason?: unknown) => void;
-    fetchMock
-      .mockImplementationOnce(
-        () =>
-          new Promise((_resolve, reject) => {
-            rejectFetch = reject;
-          }),
-      )
-      .mockResolvedValue(okJson({ ok: true }));
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectFetch = reject;
+        }),
+    );
 
     const {
       result,
       queryClient,
       cleanup: qcCleanup,
-    } = withQueryClient(() => useDeleteThread(), retryingClient());
+    } = withQueryClient(() => useDeleteThread(), productionClient());
     cleanup = qcCleanup;
     queryClient.setQueryData(keyB, [thread('t-1', 'B thread with the same public id')]);
 
     const pending = result.mutateAsync({ threadId: 't-1', userId: 'user-a' });
+    // Attach the settlement observer immediately so the rejection is
+    // captured even if it lands before the assertions below run.
+    const outcome = pending.then(
+      () => null,
+      (error: unknown) => error,
+    );
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
 
     mockFetchAuthSession.mockResolvedValue(sessionFor('user-b'));
     rejectFetch(new Error('network failure'));
 
-    await expect(pending).rejects.toThrow(/account changed/i);
+    // The delete fails fast on the original transport error: no retry may
+    // re-enter auth under the switched session (which would surface
+    // 'account changed' instead) or dispatch a second fetch.
+    const error = await outcome;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe('network failure');
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(mockFetchAuthSession).toHaveBeenCalledTimes(1);
+    expect(queryClient.getQueryData(keyB)).toEqual([
+      thread('t-1', 'B thread with the same public id'),
+    ]);
+  });
+
+  it('rejects a delete before any fetch when auth resolves to another account', async () => {
+    let resolveAuth!: (_value: unknown) => void;
+    mockFetchAuthSession
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAuth = resolve;
+          }),
+      )
+      .mockResolvedValue(sessionFor('user-b'));
+
+    const {
+      result,
+      queryClient,
+      cleanup: qcCleanup,
+    } = withQueryClient(() => useDeleteThread(), productionClient());
+    cleanup = qcCleanup;
+    queryClient.setQueryData(keyB, [thread('t-1', 'B thread with the same public id')]);
+
+    const pending = result.mutateAsync({ threadId: 't-1', userId: 'user-a' });
+    await vi.waitFor(() => expect(mockFetchAuthSession).toHaveBeenCalledTimes(1));
+
+    // Identity is checked at dispatch: auth resolving to account B for an
+    // expected-A delete rejects before any fetch is sent.
+    resolveAuth(sessionFor('user-b'));
+    await expect(pending).rejects.toThrow(/account changed/i);
+
+    expect(fetchMock).not.toHaveBeenCalled();
     expect(queryClient.getQueryData(keyB)).toEqual([
       thread('t-1', 'B thread with the same public id'),
     ]);

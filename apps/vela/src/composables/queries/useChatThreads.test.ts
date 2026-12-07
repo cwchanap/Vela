@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { flushPromises } from '@vue/test-utils';
 import { ref } from 'vue';
 import { QueryClient, focusManager, onlineManager } from '@tanstack/vue-query';
-import { chatKeys } from '@vela/common';
+import { chatKeys, createQueryClient } from '@vela/common';
 import { withQueryClient } from '@/test-utils/withQueryClient';
 import type { ChatThreadModelDTO, ChatThreadSummaryDTO } from '@/services/chatHistoryService';
 
@@ -74,9 +74,10 @@ const cacheClient = () =>
     },
   });
 
-// The production client (packages/common/src/config.ts) retries mutations
-// once. Only the delay differs here (0 instead of TanStack's exponential
-// backoff) to keep the retry window deterministic.
+// Deliberately adversarial client, NOT a production default: it asks for
+// one mutation retry so the PATCH queue's explicit retry:false override is
+// proven load-bearing — a retried mutationFn would queue behind its own
+// unreleased slot. retryDelay 0 keeps the retry window deterministic.
 const retryClient = () =>
   new QueryClient({
     defaultOptions: {
@@ -85,8 +86,26 @@ const retryClient = () =>
     },
   });
 
+// The real production client (createQueryClient from @vela/common): the
+// fail-fast regression tests must exercise the shipped mutation
+// retry/networkMode, not a copy of the defaults. Only the mutation
+// retryDelay is pinned to 0 so a would-be retry stays deterministic.
+const productionClient = () => {
+  const client = createQueryClient();
+  const defaults = client.getDefaultOptions();
+  client.setDefaultOptions({
+    ...defaults,
+    mutations: { ...defaults.mutations, retryDelay: 0 },
+  });
+  return client;
+};
+
 describe('useChatThreads', () => {
   let cleanup: (() => void) | undefined;
+  // Settlement observers for mutations fired by the fail-fast tests. They
+  // never reject (each wraps pending into a value), so teardown can wait on
+  // all of them without a per-test handle.
+  const settledOutcomes: Array<Promise<unknown>> = [];
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -95,13 +114,24 @@ describe('useChatThreads', () => {
     mockSessionGeneration = 0;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // Restore connectivity/focus BEFORE unmounting so a mutation paused
+    // under the old retry defaults can resume and settle — then wait
+    // (bounded) for every tracked settlement so red-phase paused work
+    // cannot leak a replay into the next test.
+    onlineManager.setOnline(true);
+    focusManager.setFocused(undefined);
+    if (settledOutcomes.length > 0) {
+      await Promise.race([
+        Promise.allSettled(settledOutcomes),
+        new Promise((resolve) => setTimeout(resolve, 1_000)),
+      ]);
+      settledOutcomes.length = 0;
+    }
     if (cleanup) {
       cleanup();
       cleanup = undefined;
     }
-    onlineManager.setOnline(true);
-    focusManager.setFocused(undefined);
   });
 
   describe('useChatThreads query', () => {
@@ -677,6 +707,213 @@ describe('useChatThreads', () => {
 
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: threadsKey(userA) });
       expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: threadsKey(userB) });
+    });
+  });
+
+  // HPA-1383 fail-fast settlement: the shared mutation defaults must let an
+  // offline dispatch reach the service once (networkMode 'always') and must
+  // settle the first failure (retry: false) instead of pausing on the
+  // focus/online gates. These run the REAL production client so they stay
+  // red until the shared defaults land; only the mutation retryDelay is
+  // pinned to 0 for determinism. Every scenario ends by restoring
+  // connectivity and proving the settled mutation is never replayed.
+  describe('fail-fast mutation settlement', () => {
+    const settleWithin = <T>(outcome: Promise<T>) =>
+      Promise.race([
+        outcome,
+        new Promise<Error>((resolve) =>
+          setTimeout(() => resolve(new Error('mutation paused instead of settling')), 1_000),
+        ),
+      ]);
+
+    it('settles a PATCH dispatched while offline on its first service failure', async () => {
+      signIn(userA);
+      const existing = [thread('t-1', 'Original'), thread('t-2', 'Other')];
+      const transportError = new Error('network unreachable');
+      mockUpdateChatThread.mockRejectedValue(transportError);
+      const { useUpdateThread } = await import('./useChatThreads');
+      const {
+        result,
+        queryClient,
+        cleanup: qcCleanup,
+      } = withQueryClient(() => useUpdateThread(), productionClient());
+      cleanup = qcCleanup;
+      queryClient.setQueryData(threadsKey(userA), existing);
+
+      onlineManager.setOnline(false);
+      const pending = result.mutateAsync({
+        threadId: 't-1',
+        patch: { title: 'Renamed' },
+        userId: 'user-a',
+      });
+      const outcome = pending.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      settledOutcomes.push(outcome);
+
+      // Offline at dispatch must still reach the service once — a paused
+      // mutation would never call it — and the transport rejection must
+      // settle the mutation before any reconnect.
+      await vi.waitFor(() => expect(mockUpdateChatThread).toHaveBeenCalledTimes(1));
+      const error = await settleWithin(outcome);
+      expect(error).toBe(transportError);
+      expect(result.isPaused.value).toBe(false);
+      expect(result.isError.value).toBe(true);
+      // The failed rename rolled back to the seeded row.
+      expect(queryClient.getQueryData(threadsKey(userA))).toEqual(existing);
+
+      // Reconnecting must not replay the already-settled mutation.
+      onlineManager.setOnline(true);
+      await flushPromises();
+      expect(mockUpdateChatThread).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(threadsKey(userA))).toEqual(existing);
+      expect(mockListChatThreads).not.toHaveBeenCalled();
+    });
+
+    it('settles a PATCH rejected while hidden and offline instead of pausing for a retry', async () => {
+      signIn(userA);
+      const existing = [thread('t-1', 'Original'), thread('t-2', 'Other')];
+      const transportError = new Error('connection reset');
+      let rejectFirst!: (_reason?: unknown) => void;
+      const firstAttempt = new Promise<ChatThreadSummaryDTO>((_resolve, reject) => {
+        rejectFirst = reject;
+      });
+      // Any replay attempt — there must be none — fails the same way.
+      mockUpdateChatThread
+        .mockImplementationOnce(() => firstAttempt)
+        .mockRejectedValue(transportError);
+      const { useUpdateThread } = await import('./useChatThreads');
+      const {
+        result,
+        queryClient,
+        cleanup: qcCleanup,
+      } = withQueryClient(() => useUpdateThread(), productionClient());
+      cleanup = qcCleanup;
+      queryClient.setQueryData(threadsKey(userA), existing);
+
+      const pending = result.mutateAsync({
+        threadId: 't-1',
+        patch: { title: 'Renamed' },
+        userId: 'user-a',
+      });
+      const outcome = pending.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      settledOutcomes.push(outcome);
+      await vi.waitFor(() => expect(mockUpdateChatThread).toHaveBeenCalledTimes(1));
+
+      // The first attempt is on the wire when the tab hides and the
+      // connection drops; failing it must settle the mutation at once — a
+      // retried PATCH would pause on the focus gate and only a reconnect
+      // could resume it.
+      focusManager.setFocused(false);
+      onlineManager.setOnline(false);
+      rejectFirst(transportError);
+      const error = await settleWithin(outcome);
+
+      expect(error).toBe(transportError);
+      expect(result.isPaused.value).toBe(false);
+      expect(result.isError.value).toBe(true);
+      expect(queryClient.getQueryData(threadsKey(userA))).toEqual(existing);
+
+      // Refocusing while still offline cannot resurrect what already
+      // settled, and restoring connectivity must not replay it either.
+      focusManager.setFocused(true);
+      await flushPromises();
+      expect(mockUpdateChatThread).toHaveBeenCalledTimes(1);
+      onlineManager.setOnline(true);
+      await flushPromises();
+      expect(mockUpdateChatThread).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(threadsKey(userA))).toEqual(existing);
+      expect(mockListChatThreads).not.toHaveBeenCalled();
+    });
+
+    it('settles a DELETE dispatched while offline on its first service failure', async () => {
+      signIn(userA);
+      const existing = [thread('t-1', 'Original'), thread('t-2', 'Other')];
+      const transportError = new Error('network unreachable');
+      mockDeleteChatThread.mockRejectedValue(transportError);
+      const { useDeleteThread } = await import('./useChatThreads');
+      const {
+        result,
+        queryClient,
+        cleanup: qcCleanup,
+      } = withQueryClient(() => useDeleteThread(), productionClient());
+      cleanup = qcCleanup;
+      queryClient.setQueryData(threadsKey(userA), existing);
+
+      onlineManager.setOnline(false);
+      const pending = result.mutateAsync({ threadId: 't-1', userId: 'user-a' });
+      const outcome = pending.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      settledOutcomes.push(outcome);
+
+      await vi.waitFor(() => expect(mockDeleteChatThread).toHaveBeenCalledTimes(1));
+      const error = await settleWithin(outcome);
+      expect(error).toBe(transportError);
+      expect(result.isPaused.value).toBe(false);
+      expect(result.isError.value).toBe(true);
+      // A failed DELETE keeps the row: removal happens only on success.
+      expect(queryClient.getQueryData(threadsKey(userA))).toEqual(existing);
+
+      onlineManager.setOnline(true);
+      await flushPromises();
+      expect(mockDeleteChatThread).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(threadsKey(userA))).toEqual(existing);
+      expect(mockListChatThreads).not.toHaveBeenCalled();
+    });
+
+    it('settles a DELETE rejected while hidden and offline instead of pausing for a retry', async () => {
+      signIn(userA);
+      const existing = [thread('t-1', 'Original'), thread('t-2', 'Other')];
+      const transportError = new Error('connection reset');
+      let rejectFirst!: (_reason?: unknown) => void;
+      const firstAttempt = new Promise<void>((_resolve, reject) => {
+        rejectFirst = reject;
+      });
+      // Any replay attempt — there must be none — fails the same way.
+      mockDeleteChatThread
+        .mockImplementationOnce(() => firstAttempt)
+        .mockRejectedValue(transportError);
+      const { useDeleteThread } = await import('./useChatThreads');
+      const {
+        result,
+        queryClient,
+        cleanup: qcCleanup,
+      } = withQueryClient(() => useDeleteThread(), productionClient());
+      cleanup = qcCleanup;
+      queryClient.setQueryData(threadsKey(userA), existing);
+
+      const pending = result.mutateAsync({ threadId: 't-1', userId: 'user-a' });
+      const outcome = pending.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      settledOutcomes.push(outcome);
+      await vi.waitFor(() => expect(mockDeleteChatThread).toHaveBeenCalledTimes(1));
+
+      focusManager.setFocused(false);
+      onlineManager.setOnline(false);
+      rejectFirst(transportError);
+      const error = await settleWithin(outcome);
+
+      expect(error).toBe(transportError);
+      expect(result.isPaused.value).toBe(false);
+      expect(result.isError.value).toBe(true);
+      expect(queryClient.getQueryData(threadsKey(userA))).toEqual(existing);
+
+      focusManager.setFocused(true);
+      await flushPromises();
+      expect(mockDeleteChatThread).toHaveBeenCalledTimes(1);
+      onlineManager.setOnline(true);
+      await flushPromises();
+      expect(mockDeleteChatThread).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(threadsKey(userA))).toEqual(existing);
+      expect(mockListChatThreads).not.toHaveBeenCalled();
     });
   });
 
@@ -1933,24 +2170,24 @@ describe('useChatThreads', () => {
 
       // Findings from patch-order-final-review.md (review of 5131965).
 
-      it('keeps a retried rename ahead of a later same-thread rename under the production retry count', async () => {
+      it('settles a failed rename on one attempt so a later same-thread rename still wins when a custom client requests a retry', async () => {
         const uid = 'po-retry-user';
         server.seed({ ThreadId: 't-1', title: 'Original', createdAt: 500, updatedAt: 1000 });
-        // The production client retries mutations once; retryDelay 0 keeps
-        // the retry window deterministic.
+        // Deliberately adversarial client (retry: 1), NOT a production
+        // default: the hook's explicit retry:false must win — a retried
+        // mutationFn would re-enter the queue behind its own unreleased
+        // slot and deadlock.
         const { result, queryClient } = await mountComposables(uid, retryClient());
         const callsFor = (threadId: string) =>
           mockUpdateChatThread.mock.calls.filter(([id]) => id === threadId).length;
 
-        // Attempt 1 fails transiently; TanStack re-runs mutationFn (retry: 1)
-        // without re-running onMutate.
+        // The first PATCH's single attempt fails; the second PATCH issued
+        // meanwhile is queued behind it on the same thread.
         const failRespond = deferred<void>();
-        const retryRespond = deferred<void>();
         const patch2Respond = deferred<void>();
         patchGates = {
           't-1': [
             { fail: new Error('flaky'), respond: failRespond.promise },
-            { respond: retryRespond.promise },
             { respond: patch2Respond.promise },
           ],
         };
@@ -1959,6 +2196,12 @@ describe('useChatThreads', () => {
           patch: { title: 'First' },
           userId: uid,
         });
+        // Observe the first rejection eagerly: the mutation must settle on
+        // its single attempt instead of pausing for the client's retry.
+        const patch1Outcome = patch1.then(
+          () => null,
+          (error: unknown) => error,
+        );
         await flushPromises();
         expect(cachedRow(queryClient, uid, 't-1')?.title).toBe('First'); // optimistic
         const patch2 = result.update.mutateAsync({
@@ -1968,13 +2211,7 @@ describe('useChatThreads', () => {
         });
         await flushPromises();
         expect(cachedRow(queryClient, uid, 't-1')?.title).toBe('Second'); // optimistic
-
-        failRespond.resolve();
-        // The retry must transmit and commit while the later rename is still
-        // queued: the logical mutation keeps its ordering slot through the
-        // retry instead of releasing it with the failed HTTP attempt.
-        await vi.waitFor(() => expect(callsFor('t-1')).toBe(2));
-        expect(server.rows.get('t-1')!.title).toBe('First');
+        expect(callsFor('t-1')).toBe(1); // patch2 still queued behind patch1's slot
 
         // Hold the follow-up refresh GETs: no fetch may heal the cache.
         listGates = [
@@ -1983,51 +2220,20 @@ describe('useChatThreads', () => {
           new Promise<void>(() => {}),
           new Promise<void>(() => {}),
         ];
-        retryRespond.resolve();
+        failRespond.resolve();
         patch2Respond.resolve();
-        await patch1;
+        const firstError = await patch1Outcome;
         await patch2;
         await flushPromises();
 
-        // The server must end at the user's latest rename — the cached
-        // value's exact counterpart. A retry that commits behind a later
-        // rename would end at the older 'First'.
+        // Exactly one service call per logical mutation: the failed rename
+        // was not retried, its slot was released at settlement, and the
+        // later rename transmitted in order and won on server and cache.
+        expect(firstError).toBeInstanceOf(Error);
+        expect((firstError as Error).message).toBe('flaky');
+        expect(callsFor('t-1')).toBe(2);
         expect(server.rows.get('t-1')!.title).toBe('Second');
         expect(cachedRow(queryClient, uid, 't-1')?.title).toBe('Second');
-      });
-
-      it('never transmits a retried rename whose session ended after the first attempt failed', async () => {
-        const uid = 'po-retry-stale-user';
-        server.seed({ ThreadId: 't-1', title: 'Original', createdAt: 500, updatedAt: 1000 });
-        const { result } = await mountComposables(uid, retryClient());
-        const callsFor = (threadId: string) =>
-          mockUpdateChatThread.mock.calls.filter(([id]) => id === threadId).length;
-
-        // Attempt 1 is on the wire when the session ends; its retry must not
-        // retransmit under the ended session's identity.
-        const failRespond = deferred<void>();
-        patchGates = { 't-1': [{ fail: new Error('flaky'), respond: failRespond.promise }] };
-        const patch = result.update.mutateAsync({
-          threadId: 't-1',
-          patch: { title: 'Renamed' },
-          userId: uid,
-        });
-        await flushPromises();
-        expect(callsFor('t-1')).toBe(1);
-
-        mockUser.value = { id: 'user-b' };
-        mockSession.value = { user: { id: 'user-b' } };
-        failRespond.resolve();
-        await patch;
-        await flushPromises();
-
-        // The retry re-runs mutationFn with no further gates queued: a
-        // retransmission would commit 'Renamed' server-side. The stale
-        // retry must resolve with the unconsumed placeholder instead —
-        // never transmitted and never invalidated (its dead old-session
-        // cache entry heals nowhere and is keyed out by the session).
-        expect(callsFor('t-1')).toBe(1);
-        expect(server.rows.get('t-1')!.title).toBe('Original');
       });
 
       it('does not publish the confirmed rename when the session changes during the onSuccess cancel await', async () => {

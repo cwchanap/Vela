@@ -11,7 +11,7 @@ const mockIconSet = {
   chip: { remove: 'cancel', selected: 'check' },
 };
 import { VueQueryPlugin, QueryClient, focusManager, onlineManager } from '@tanstack/vue-query';
-import { chatKeys, llmKeys } from '@vela/common';
+import { chatKeys, createQueryClient, llmKeys } from '@vela/common';
 import AIChatPage from './AIChatPage.vue';
 import { useChatStore } from '../../stores/chat';
 import { useLLMSettingsStore } from '../../stores/llmSettings';
@@ -881,9 +881,10 @@ describe('AIChatPage', () => {
     });
 
     it('surfaces a failed save while hidden and offline and leaves no paused mutation', async () => {
-      // The production client retries mutations once; mirror that here so a
-      // hidden-tab pause would strand the send (the shared test client runs
-      // mutations with retry unset). retryDelay 0 keeps any resume instant.
+      // Deliberately adversarial client, NOT a production default: retry: 1
+      // proves the save's explicit retry:false/networkMode 'always' options
+      // are load-bearing — a retried save would pause on the focus gate and
+      // strand the composer. retryDelay 0 keeps any resume instant.
       queryClient = new QueryClient({
         defaultOptions: {
           queries: { retry: false },
@@ -1642,6 +1643,80 @@ describe('AIChatPage', () => {
       expect(notifyCreateSpy).toHaveBeenCalledWith(
         expect.objectContaining({ type: 'negative', message: 'Failed to delete conversation' }),
       );
+    });
+
+    it('settles a failed delete of the active thread while hidden and offline without pausing', async () => {
+      // Real production mutation defaults via createQueryClient — only the
+      // query retry and the mutation retryDelay are pinned for
+      // determinism, so the shipped retry/networkMode are what run. Under
+      // the old defaults a hidden+offline failure pauses for a retry that
+      // only a reconnect resumes.
+      const defaults = createQueryClient().getDefaultOptions();
+      queryClient = new QueryClient({
+        defaultOptions: {
+          ...defaults,
+          queries: { ...defaults.queries, retry: false },
+          mutations: { ...defaults.mutations, retryDelay: 0 },
+        },
+      });
+      const chatStore = useChatStore();
+      threadRows = [createMockThread({ ThreadId: 'thread-1', title: 'Test conversation' })];
+      messageRows = [createMockMessage('existing reply', false, 0, 'thread-1')];
+
+      mountComponent();
+      await flushPromises();
+
+      // Open the thread so the DELETE targets the active conversation.
+      await wrapper.find('[data-testid="llm-chat-thread-item"]').trigger('click');
+      await flushPromises();
+      expect(chatStore.chatId).toBe('thread-1');
+      expect(chatStore.messages.some((m) => m.content === 'existing reply')).toBe(true);
+
+      const deleteGate = deferred<void>();
+      deleteDelay = deleteGate.promise;
+      await openThreadMenu();
+      await wrapper.find('[data-testid="llm-chat-delete-thread"]').trigger('click');
+      await flushPromises();
+      await wrapper.find('[data-testid="llm-chat-confirm-delete"]').trigger('click');
+      await vi.waitFor(() => expect(deleteFetches()).toHaveLength(1));
+
+      // The DELETE is on the wire when the tab hides and the connection
+      // drops; failing it must settle at once — a retried delete pauses on
+      // the focus gate and only a reconnect could resume it.
+      onlineManager.setOnline(false);
+      focusManager.setFocused(false);
+      deleteGate.reject(new Error('network down'));
+
+      await vi.waitFor(() => expect(queryClient.isMutating()).toBe(0), { timeout: 3000 });
+      // Refocusing while still offline cannot resume what already settled;
+      // restoring connectivity must not replay it either.
+      focusManager.setFocused(true);
+      await flushPromises();
+      onlineManager.setOnline(true);
+      await flushPromises();
+
+      expect(notifyCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'negative', message: 'Failed to delete conversation' }),
+      );
+      // The confirmation closed and the pending marker was released: the
+      // same thread can be deleted again (this reopen is cancelled).
+      expect(wrapper.text()).not.toContain('Delete Conversation?');
+      await openThreadMenu();
+      await wrapper.find('[data-testid="llm-chat-delete-thread"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.text()).toContain('Delete Conversation?');
+      const cancelButton = wrapper
+        .findAllComponents({ name: 'QBtn' })
+        .find((b) => b.text() === 'Cancel');
+      await cancelButton!.trigger('click');
+      await flushPromises();
+      expect(deleteFetches()).toHaveLength(1);
+
+      // Row and active transcript retained; exactly one DELETE attempt.
+      expect(wrapper.findAll('[data-testid="llm-chat-thread-item"]')).toHaveLength(1);
+      expect(wrapper.text()).toContain('Test conversation');
+      expect(chatStore.chatId).toBe('thread-1');
+      expect(chatStore.messages.some((m) => m.content === 'existing reply')).toBe(true);
     });
 
     it('should start a new chat when the currently-active thread is deleted', async () => {
