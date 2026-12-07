@@ -47,8 +47,9 @@ interface ThreadPatchChain {
   // a request is transmitted only after the previous request on the same
   // thread settled, so server commit order matches the optimistic cache
   // write order. The slot is released when the HTTP request settles —
-  // within one generation a hung PATCH blocks later same-thread PATCHes
-  // (the HTTP client has no timeout; a new generation is never affected).
+  // within one generation a stalled PATCH blocks later same-thread
+  // PATCHes until the HTTP client's timeout fails it (a new generation
+  // is never affected).
   requestTail: Promise<unknown>;
   pending: number;
   seq: number;
@@ -95,11 +96,9 @@ interface UpdateThreadVariables {
 interface IssuedPatch {
   sessionGen: number;
   chainKey: string | null;
-  // The ordering slot is taken once per logical mutation and released at
-  // final settlement (onSettled), never per HTTP attempt: TanStack's retry
-  // re-runs only mutationFn (same variables), and releasing early would
-  // let a later PATCH overtake a retried earlier one.
-  queued?: boolean | undefined;
+  // The ordering slot is taken once per logical mutation at dispatch and
+  // released at final settlement (onSettled): releasing early would let
+  // a later PATCH overtake this one and commit an older value last.
   releaseSlot?: (() => void) | undefined;
 }
 const issuedPatchChains = new WeakMap<UpdateThreadVariables, IssuedPatch>();
@@ -139,6 +138,10 @@ export function useUpdateThread() {
   };
 
   return useMutation({
+    // Pinned even though the shared default already sets it: a retry
+    // re-runs mutationFn with the same variables and would re-enter the
+    // queue behind this mutation's own unreleased ordering slot.
+    retry: false,
     mutationFn: async (variables: UpdateThreadVariables) => {
       const issued = issuedPatchChains.get(variables);
       if (!issued?.chainKey) return skippedPatchRow(variables);
@@ -147,30 +150,22 @@ export function useUpdateThread() {
       // Queue the actual network execution behind earlier same-generation
       // same-thread PATCHes. The optimistic write already happened in
       // onMutate at issue time and is never delayed by this queue. One
-      // slot per LOGICAL mutation: taken on the first attempt and held
-      // through TanStack's retries (retry re-runs only mutationFn, with
-      // the same variables) until final settlement (released in
-      // onSettled) — releasing per HTTP attempt would let a later PATCH
-      // overtake a retried earlier one and commit an older value last.
-      if (!issued.queued) {
-        issued.queued = true;
-        let release!: () => void;
-        const slot = new Promise<void>((resolve) => {
-          release = resolve;
-        });
-        issued.releaseSlot = release;
-        const predecessor = chain.requestTail;
-        chain.requestTail = slot;
-        await predecessor;
-        // A request queued behind an in-flight predecessor whose session
-        // has since ended must never be transmitted.
-        if (isStaleSession(variables.userId, issued.sessionGen)) {
-          return skippedPatchRow(variables);
-        }
-      } else if (isStaleSession(variables.userId, issued.sessionGen)) {
-        // A retry re-runs mutationFn without re-joining the queue (the
-        // ordering slot is already held): the retransmission must still
-        // respect the ended-session fence the first dequeue enforced.
+      // slot per logical mutation — mutationFn runs once (retry:false
+      // above), so the slot is taken here at dispatch and held until
+      // final settlement (released in onSettled): releasing early would
+      // let a later PATCH overtake this one and commit an older value
+      // last.
+      let release!: () => void;
+      const slot = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      issued.releaseSlot = release;
+      const predecessor = chain.requestTail;
+      chain.requestTail = slot;
+      await predecessor;
+      // A request queued behind an in-flight predecessor whose session
+      // has since ended must never be transmitted.
+      if (isStaleSession(variables.userId, issued.sessionGen)) {
         return skippedPatchRow(variables);
       }
       return updateChatThread(variables.threadId, variables.patch, variables.userId);
@@ -403,8 +398,8 @@ export function useUpdateThread() {
       await settled;
     },
     onSettled: (_data, _error, variables, context) => {
-      // Final settlement of the logical mutation (after retries): only now
-      // is the ordering slot released for the next queued PATCH.
+      // Final settlement of the mutation: only now is the ordering slot
+      // released for the next queued PATCH.
       issuedPatchChains.get(variables)?.releaseSlot?.();
       // A callback that outlived its session must not trigger fetches:
       // the invalidate would refetch the old key with the new session's
