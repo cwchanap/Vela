@@ -127,6 +127,27 @@ describe('useChatThreads', () => {
   // all of them without a per-test handle.
   const settledOutcomes: Array<Promise<unknown>> = [];
 
+  // Bounded drain of every tracked settlement. Must run while the owning
+  // QueryClient is still mounted — restoring the managers lets paused work
+  // resume — and BEFORE that client is disposed, or outstanding mutations
+  // can never settle. A timeout is surfaced, not swallowed.
+  const drainSettledOutcomes = async () => {
+    if (settledOutcomes.length === 0) {
+      return;
+    }
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const drained = await Promise.race([
+      Promise.allSettled(settledOutcomes).then(() => true),
+      new Promise<false>((resolve) => {
+        drainTimer = setTimeout(() => resolve(false), 1_000);
+      }),
+    ]).finally(() => clearTimeout(drainTimer));
+    settledOutcomes.length = 0;
+    if (!drained) {
+      throw new Error('timed out draining tracked mutation settlements');
+    }
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockUser.value = null;
@@ -141,25 +162,15 @@ describe('useChatThreads', () => {
     // cannot leak a replay into the next test.
     onlineManager.setOnline(true);
     focusManager.setFocused(undefined);
-    if (settledOutcomes.length > 0) {
-      let drainTimer: ReturnType<typeof setTimeout> | undefined;
-      const drained = await Promise.race([
-        Promise.allSettled(settledOutcomes).then(() => true),
-        new Promise<false>((resolve) => {
-          drainTimer = setTimeout(() => resolve(false), 1_000);
-        }),
-      ]).finally(() => clearTimeout(drainTimer));
-      settledOutcomes.length = 0;
-      // A drain timeout means tracked work is still pending after
-      // connectivity was restored — surface it as a failure instead of
-      // silently dropping the settlement handles.
-      if (!drained) {
-        throw new Error('timed out draining tracked mutation settlements');
+    try {
+      await drainSettledOutcomes();
+    } finally {
+      // Disposal must run even when the drain reports a timeout — a mounted
+      // wrapper keeps its QueryClient subscribed to the global managers.
+      if (cleanup) {
+        cleanup();
+        cleanup = undefined;
       }
-    }
-    if (cleanup) {
-      cleanup();
-      cleanup = undefined;
     }
   });
 
@@ -1129,8 +1140,17 @@ describe('useChatThreads', () => {
       assistantGates = [];
     });
 
-    afterEach(() => {
-      cleanups.splice(0).forEach((cleanup) => cleanup());
+    afterEach(async () => {
+      // Drain tracked mutation settlements while these clients are still
+      // mounted: restoring the managers lets paused work resume, and the
+      // bounded wait surfaces leaks before disposal unsubscribes them.
+      onlineManager.setOnline(true);
+      focusManager.setFocused(undefined);
+      try {
+        await drainSettledOutcomes();
+      } finally {
+        cleanups.splice(0).forEach((dispose) => dispose());
+      }
     });
 
     const deferred = <T>() => {
