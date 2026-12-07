@@ -1674,6 +1674,13 @@ describe('AIChatPage', () => {
 
       const deleteGate = deferred<void>();
       deleteDelay = deleteGate.promise;
+      // A handled branch keeps a teardown-only rejection from surfacing as
+      // an unhandled rejection when dispatch failed before any fetch
+      // consumed the gate.
+      void deleteGate.promise.catch(() => {});
+      // Captured (not rethrown inside finally) so a drain timeout can be
+      // reported alongside the test failure instead of masking it.
+      let failure: { readonly error: unknown } | undefined;
       let drainTimedOut = false;
       try {
         await openThreadMenu();
@@ -1728,11 +1735,14 @@ describe('AIChatPage', () => {
         await flushPromises();
         expect(queryClient.isMutating()).toBe(0);
         expect(deleteFetches()).toHaveLength(1);
+      } catch (error) {
+        failure = { error };
       } finally {
         // Release any fetch still waiting on the gate, restore the
         // managers (focus pinned so a resumed attempt can actually run),
-        // then drain while the client, mocks and DOM are still live — a
-        // drain timeout is reported before teardown clears the client.
+        // then drain while the client, mocks and DOM are still live — both
+        // outcomes are reported after this block, before teardown clears
+        // the client.
         deleteGate.reject(new Error('network down'));
         onlineManager.setOnline(true);
         focusManager.setFocused(true);
@@ -1741,12 +1751,17 @@ describe('AIChatPage', () => {
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
         consoleErrorSpy.mockRestore();
-        // Reported after the finally so a try-block failure keeps its own
-        // error; on the pass path a still-pending mutation fails the test.
         drainTimedOut = queryClient.isMutating() > 0;
       }
       if (drainTimedOut) {
-        throw new Error('timed out draining pending chat mutations');
+        const drainError = new Error('timed out draining pending chat mutations');
+        // Preserve and report both failures when the test also failed.
+        throw failure
+          ? new AggregateError([failure.error, drainError], drainError.message)
+          : drainError;
+      }
+      if (failure) {
+        throw failure.error;
       }
     });
 
