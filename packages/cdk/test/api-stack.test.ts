@@ -324,11 +324,13 @@ describe('ApiStack', () => {
     const lambdaBuild = cdkPackageJson.scripts?.['lambda:build'];
     expect(lambdaBuild).toBeTruthy();
     // esbuild honors the last --target when the flag repeats, so a prefix
-    // regex could pass while an earlier duplicate disagrees. Require exactly
-    // one complete --target= argument equal to the runtime major.
-    const targetArgs = (lambdaBuild ?? '')
-      .split(/\s+/)
-      .filter((arg) => arg.startsWith('--target='));
+    // regex could pass while an earlier duplicate disagrees — and quotes
+    // could hide a second flag from a naive token scan (the script runs via
+    // shell). Restrict the grammar: no quote/escape characters, then require
+    // exactly one argument mentioning a target, equal to the runtime major.
+    expect(lambdaBuild).not.toMatch(/["'`\\]/);
+    const args = (lambdaBuild ?? '').split(/\s+/).filter(Boolean);
+    const targetArgs = args.filter((arg) => arg.includes('target'));
     expect(targetArgs).toEqual([`--target=node${runtimeMajor}`]);
 
     const nodeVersion = readFileSync(

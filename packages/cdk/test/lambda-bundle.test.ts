@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { API_LAMBDA_RUNTIME } from '../lib/api-stack';
 
 /**
@@ -107,7 +107,10 @@ function assertIsolatedWorkDir(workDir: string): void {
   const repoRoot = realpathSync(join(import.meta.dir, '..', '..', '..'));
   const realWorkDir = realpathSync(workDir);
   const rel = relative(repoRoot, realWorkDir);
-  if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
+  // Compare whole leading components: '..' or '../x' means outside, but a
+  // first component like '..tmp' is just a name and still inside.
+  const outside = rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+  if (rel === '' || !outside) {
     throw new Error(
       `Lambda bundle test temp dir ${realWorkDir} is inside the checkout ${repoRoot}; ` +
         'refusing to run with resolvable workspace node_modules',
@@ -129,7 +132,13 @@ function assertIsolatedWorkDir(workDir: string): void {
 function createIsolatedWorkDir(): string {
   const failures: string[] = [];
   for (const parent of [...new Set([tmpdir(), homedir()])]) {
-    const candidate = mkdtempSync(join(parent, 'vela-lambda-bundle-'));
+    let candidate: string;
+    try {
+      candidate = mkdtempSync(join(parent, 'vela-lambda-bundle-'));
+    } catch (error) {
+      failures.push(`${parent}: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
     try {
       assertIsolatedWorkDir(candidate);
       return candidate;
@@ -156,6 +165,10 @@ describe('vela-api Lambda bundle', () => {
 
     const workDir = createIsolatedWorkDir();
     try {
+      // Pin the CommonJS boundary: without a local package.json an ancestor
+      // package.json with "type": "module" could reinterpret index.js, and
+      // Node 24 can require() ESM — masking the CJS artifact under test.
+      writeFileSync(join(workDir, 'package.json'), '{"type":"commonjs"}\n');
       copyFileSync(assetPath, join(workDir, 'index.js'));
       const driverPath = join(workDir, 'driver.cjs');
       writeFileSync(driverPath, DRIVER);
