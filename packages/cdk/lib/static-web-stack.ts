@@ -11,7 +11,7 @@ import {
   FunctionCode,
   FunctionEventType,
 } from 'aws-cdk-lib/aws-cloudfront';
-import { S3Origin, RestApiOrigin } from 'aws-cdk-lib/aws-cloudfront-origins';
+import { RestApiOrigin, S3StaticWebsiteOrigin } from 'aws-cdk-lib/aws-cloudfront-origins';
 import {
   Certificate,
   CertificateValidation,
@@ -89,7 +89,7 @@ function handler(event) {
 
     const distribution = new Distribution(this, 'VelaDistributionNew', {
       defaultBehavior: {
-        origin: new S3Origin(websiteBucket),
+        origin: new S3StaticWebsiteOrigin(websiteBucket),
         viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         cachePolicy: CachePolicy.CACHING_OPTIMIZED,
         functionAssociations: [
