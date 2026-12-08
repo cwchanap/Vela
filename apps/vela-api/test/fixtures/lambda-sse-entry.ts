@@ -2,7 +2,7 @@
  * Entry for the real-Node Lambda adapter regression. Bundles the REAL
  * dictionary SSE serializer (exported from the route) into a hono/aws-lambda
  * handler that the test then invokes with an actual `node` process — the
- * Lambda runtime is NODEJS_20_X, whose `res.text()` consumption rejects
+ * Lambda runtime is NODEJS_24_X, whose `res.text()` consumption rejects
  * string-enqueued ReadableStreams ("Received non-Uint8Array chunk"), so this
  * is the only environment class that catches that defect.
  */

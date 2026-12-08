@@ -1,7 +1,9 @@
 import { App } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { ApiStack } from '../lib/api-stack';
+import { API_LAMBDA_RUNTIME, ApiStack } from '../lib/api-stack';
 import { AuthStack } from '../lib/auth-stack';
 import { DatabaseStack } from '../lib/database-stack';
 import { StorageStack } from '../lib/storage-stack';
@@ -299,6 +301,38 @@ describe('ApiStack', () => {
         ],
       },
     ]);
+  });
+
+  test('pins the vela-api Lambda runtime to the esbuild target and repo Node pin', () => {
+    const template = synthesizeTemplate();
+    const lambda = Object.values(template.findResources('AWS::Lambda::Function')).find(
+      (resource) => resource.Properties?.FunctionName === 'vela-api',
+    );
+
+    expect(lambda).toBeDefined();
+    expect(lambda?.Properties?.Runtime).toBe(API_LAMBDA_RUNTIME.name);
+    expect(lambda?.Properties?.Handler).toBe('index.handler');
+
+    const runtimeMajorMatch = /^nodejs(\d+)\.x$/.exec(API_LAMBDA_RUNTIME.name);
+    expect(runtimeMajorMatch).not.toBeNull();
+    const runtimeMajor = runtimeMajorMatch?.[1];
+    expect(runtimeMajor).toBeTruthy();
+
+    const cdkPackageJson = JSON.parse(
+      readFileSync(join(import.meta.dir, '..', 'package.json'), 'utf8'),
+    ) as { scripts?: Record<string, string> };
+    const lambdaBuild = cdkPackageJson.scripts?.['lambda:build'];
+    expect(lambdaBuild).toBeTruthy();
+    const esbuildTargetMatch = /--target=node(\d+)/.exec(lambdaBuild ?? '');
+    expect(esbuildTargetMatch).not.toBeNull();
+    expect(esbuildTargetMatch?.[1]).toBe(runtimeMajor);
+
+    const nodeVersion = readFileSync(
+      join(import.meta.dir, '..', '..', '..', '.node-version'),
+      'utf8',
+    ).trim();
+    expect(nodeVersion).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(nodeVersion.split('.')[0]).toBe(runtimeMajor);
   });
 
   test('passes the chat threads table name to the Lambda and grants read/write access', () => {
