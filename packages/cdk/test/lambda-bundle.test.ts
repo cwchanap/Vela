@@ -1,8 +1,15 @@
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { API_LAMBDA_RUNTIME } from '../lib/api-stack';
 
 /**
@@ -88,6 +95,54 @@ const CHILD_ENV: Record<string, string> = {
   CORS_ALLOWED_ORIGINS: 'https://vela.example.com',
 };
 
+// The copied asset must resolve modules exactly like the deployed Lambda:
+// files inside the temp dir only, never the checkout's node_modules or a
+// global path. os.tmpdir() honors TMPDIR, which can point inside the
+// workspace, and Node walks every ancestor of the script for node_modules —
+// either would let a require() inside the bundle silently resolve a repo
+// dependency the deployment asset does not contain. Prove the selected temp
+// dir is outside the checkout and has no ancestor node_modules, failing
+// loudly when the platform cannot provide that isolation.
+function assertIsolatedWorkDir(workDir: string): void {
+  const repoRoot = realpathSync(join(import.meta.dir, '..', '..', '..'));
+  const realWorkDir = realpathSync(workDir);
+  const rel = relative(repoRoot, realWorkDir);
+  if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
+    throw new Error(
+      `Lambda bundle test temp dir ${realWorkDir} is inside the checkout ${repoRoot}; ` +
+        'refusing to run with resolvable workspace node_modules',
+    );
+  }
+  for (let dir = realWorkDir; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, 'node_modules'))) {
+      throw new Error(
+        `Lambda bundle test temp dir ancestor ${dir} contains node_modules; ` +
+          'module resolution could mask a dependency missing from the deployment asset',
+      );
+    }
+    if (dirname(dir) === dir) break;
+  }
+}
+
+// Try each portable temp parent in turn and keep the first dir that proves
+// isolation; throw with every rejection when none qualifies.
+function createIsolatedWorkDir(): string {
+  const failures: string[] = [];
+  for (const parent of [...new Set([tmpdir(), homedir()])]) {
+    const candidate = mkdtempSync(join(parent, 'vela-lambda-bundle-'));
+    try {
+      assertIsolatedWorkDir(candidate);
+      return candidate;
+    } catch (error) {
+      failures.push(`${candidate}: ${error instanceof Error ? error.message : String(error)}`);
+      rmSync(candidate, { recursive: true, force: true });
+    }
+  }
+  throw new Error(
+    `no isolated temp dir available for the Lambda bundle test:\n${failures.join('\n')}`,
+  );
+}
+
 describe('vela-api Lambda bundle', () => {
   test('dist/lambda/index.js boots and serves auth-gated routes under real Node', () => {
     const assetPath = join(import.meta.dir, '..', 'dist', 'lambda', 'index.js');
@@ -99,20 +154,24 @@ describe('vela-api Lambda bundle', () => {
       throw new Error('node executable not found on PATH; required for the Lambda bundle test');
     }
 
-    const workDir = mkdtempSync(join(tmpdir(), 'vela-lambda-bundle-'));
+    const workDir = createIsolatedWorkDir();
     try {
       copyFileSync(assetPath, join(workDir, 'index.js'));
       const driverPath = join(workDir, 'driver.cjs');
       writeFileSync(driverPath, DRIVER);
 
-      const run = spawnSync(nodePath, [driverPath], {
+      const run = spawnSync(nodePath, ['--no-global-search-paths', driverPath], {
         cwd: workDir,
         env: CHILD_ENV,
         encoding: 'utf8',
         timeout: 60_000,
       });
-      expect(run.error).toBeUndefined();
-      expect(run.status).toBe(0);
+      if (run.error || run.status !== 0) {
+        throw new Error(
+          `node driver failed (error=${run.error ? String(run.error) : 'none'} ` +
+            `status=${run.status} signal=${run.signal}):\n${run.stdout}\n${run.stderr}`,
+        );
+      }
 
       const combinedOutput = `${run.stdout}\n${run.stderr}`;
       expect(combinedOutput).toContain('Auth verifier initialized');

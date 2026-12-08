@@ -197,11 +197,11 @@ describe('StaticWebStack', () => {
     const defaultBehavior = distributionConfig?.DefaultCacheBehavior;
     expect(defaultBehavior).toBeDefined();
 
-    const origins = (distributionConfig?.Origins ?? []) as Array<{
+    const origins: Array<{
       Id?: string;
       DomainName?: unknown;
       CustomOriginConfig?: { OriginProtocolPolicy?: string };
-    }>;
+    }> = distributionConfig?.Origins ?? [];
     const origin = origins.find((candidate) => candidate.Id === defaultBehavior.TargetOriginId);
     expect(origin).toBeDefined();
 
