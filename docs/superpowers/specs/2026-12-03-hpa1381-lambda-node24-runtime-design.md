@@ -1,8 +1,8 @@
 # HPA-1381 — API Lambda Node.js 24 and CDK origin maintenance design
 
 Date: 2026-12-03
-Updated: 2026-12-07 (reviewed against main `198953a` and [initial review](https://github.com/cwchanap/Vela/pull/116#pullrequestreview-6225715508) and [follow-up review](https://github.com/cwchanap/Vela/pull/116#pullrequestreview-6226811502))
-Status: Proposed (design only)
+Updated: 2026-12-08 (implementation review follow-up; earlier rounds: [initial review](https://github.com/cwchanap/Vela/pull/116#pullrequestreview-6225715508), [follow-up review](https://github.com/cwchanap/Vela/pull/116#pullrequestreview-6226811502), main `198953a`)
+Status: Implemented locally; pre-merge validation and deployment pending
 Linear: https://linear.app/cwchanap/issue/HPA-1381/upgrade-api-lambda-off-deprecated-nodejs-20-runtime
 
 ## Goal and baseline

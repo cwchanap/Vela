@@ -45,7 +45,7 @@ const event = (httpMethod, path, headers) => ({
 const resultFor = (res) => ({ statusCode: res.statusCode, body: res.body });
 
 (async () => {
-  const out = { nodeVersion: process.versions.node };
+  const out = { nodeVersion: process.versions.node, bunVersion: process.versions.bun ?? null };
   out.root = resultFor(await handler(event('GET', '/'), {}));
   out.noAuth = resultFor(await handler(event('GET', '/api/chat-history/threads'), {}));
   out.badJwt = resultFor(
@@ -194,14 +194,29 @@ describe('vela-api Lambda bundle', () => {
       expect(line).toBeTruthy();
       const result = JSON.parse(line!.slice('RESULT:'.length)) as {
         nodeVersion: string;
+        bunVersion: string | null;
         root: { statusCode: number; body: string };
         noAuth: { statusCode: number; body: string };
         badJwt: { statusCode: number; body: string };
       };
 
+      if (result.bunVersion !== null) {
+        throw new Error(
+          `Lambda bundle test requires real Node, but ${nodePath} ran Bun ${result.bunVersion}; ` +
+            'install/activate the .node-version Node so the Bun node shim is not used',
+        );
+      }
+
       const runtimeMajorMatch = /^nodejs(\d+)\.x$/.exec(API_LAMBDA_RUNTIME.name);
       expect(runtimeMajorMatch).not.toBeNull();
-      expect(result.nodeVersion.split('.')[0]).toBe(runtimeMajorMatch?.[1]);
+      const runtimeMajor = runtimeMajorMatch?.[1];
+      const nodeMajor = result.nodeVersion.split('.')[0];
+      if (nodeMajor !== runtimeMajor) {
+        throw new Error(
+          `Lambda bundle test requires Node ${runtimeMajor}.x from .node-version, ` +
+            `but ${nodePath} ran Node ${result.nodeVersion}`,
+        );
+      }
 
       expect(result.root.statusCode).toBe(200);
       expect(result.root.body).toBe('Vela API - Hello Hono!');
