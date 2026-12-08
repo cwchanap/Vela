@@ -29,7 +29,7 @@
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.1178.0",
     "@aws-sdk/lib-dynamodb": "^3.1178.0",
-    "@quasar/extras": "^1.16.4",
+    "@quasar/extras": "^2.1.0",
     "@tanstack/vue-query": "^5.108.4",
     "@vela/common": "workspace:*",
     "aws-amplify": "^6.22.2",
