@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 /**
  * Real Node regression for the deployed Lambda path: the API's Lambda runtime
- * is NODEJS_20_X and `hono/aws-lambda` serializes the route Response with
+ * is NODEJS_24_X and `hono/aws-lambda` serializes the route Response with
  * `await res.text()`, which rejects ReadableStreams enqueuing strings
  * ("Received non-Uint8Array chunk"). Bun tolerates string chunks, so only an
  * actual `node` child process reproduces the deployed failure. The fixture

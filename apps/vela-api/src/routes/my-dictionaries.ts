@@ -69,7 +69,7 @@ function analysisSseHeaders(
  * claim browser progress until response streaming is delivered separately.
  *
  * Exported for the real-Node Lambda adapter regression test; the deployed
- * Node 20 runtime requires byte chunks here (string chunks throw
+ * Node 24 runtime requires byte chunks here (string chunks throw
  * "Received non-Uint8Array chunk" inside the adapter's `res.text()`).
  */
 export function createAnalysisSseStream(

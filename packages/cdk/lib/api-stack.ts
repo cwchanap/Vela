@@ -13,6 +13,8 @@ import { DEFAULT_WEBSITE_DOMAIN } from './constants';
 declare const __dirname: string;
 declare const process: any;
 
+export const API_LAMBDA_RUNTIME = Runtime.NODEJS_24_X;
+
 export interface ApiStackProps extends StackProps {
   auth: AuthStack;
   database: DatabaseStack;
@@ -59,7 +61,7 @@ export class ApiStack extends Stack {
 
     const apiLambda = new Function(this, 'VelaApiFunction', {
       functionName: 'vela-api',
-      runtime: Runtime.NODEJS_20_X,
+      runtime: API_LAMBDA_RUNTIME,
       handler: 'index.handler',
       code: Code.fromAsset(path.join(__dirname, '../dist/lambda')),
       timeout: Duration.seconds(60),
