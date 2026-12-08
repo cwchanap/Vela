@@ -29,15 +29,23 @@ const res = await handler(
   },
   {},
 );
-console.log('RESULT:' + JSON.stringify({ statusCode: res.statusCode, body: res.body, isBase64Encoded: !!res.isBase64Encoded }));
+console.log('RESULT:' + JSON.stringify({ statusCode: res.statusCode, body: res.body, isBase64Encoded: !!res.isBase64Encoded, bunVersion: process.versions.bun ?? null }));
 `.trimStart();
 
 describe('dictionary SSE through the real Node Lambda adapter', () => {
   test('handler serializes the analysis SSE body under Node (byte chunks required)', async () => {
-    const nodeCheck = spawnSync('node', ['--version'], { encoding: 'utf8' });
+    const nodeCheck = spawnSync('node', ['-p', 'process.versions.bun ?? null'], {
+      encoding: 'utf8',
+    });
     if (nodeCheck.error || nodeCheck.status !== 0) {
       throw new Error(
         'node is required for the Lambda adapter regression: ' + String(nodeCheck.error),
+      );
+    }
+    if (nodeCheck.stdout.trim() !== 'null') {
+      throw new Error(
+        `Lambda adapter regression requires real Node, but node ran Bun ${nodeCheck.stdout.trim()}; ` +
+          'install/activate the .node-version Node so the Bun node shim is not used',
       );
     }
 
@@ -78,6 +86,12 @@ describe('dictionary SSE through the real Node Lambda adapter', () => {
       const line = run.stdout.split('\n').find((l) => l.startsWith('RESULT:'));
       expect(line).toBeTruthy();
       const result = JSON.parse(line!.slice('RESULT:'.length));
+      if (result.bunVersion !== null) {
+        throw new Error(
+          `Lambda adapter regression requires real Node, but node ran Bun ${result.bunVersion}; ` +
+            'install/activate the .node-version Node so the Bun node shim is not used',
+        );
+      }
       // text/event-stream is exempted from the adapter's default binary
       // check (the REST API declares no binaryMediaTypes, so a base64 body
       // would reach the browser undecoded) — assert the raw frame text.
