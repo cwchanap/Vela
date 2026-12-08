@@ -182,4 +182,43 @@ describe('StaticWebStack', () => {
       delete process.env.VELA_DOMAIN_NAME;
     }
   });
+
+  // HPA-1381: the default behavior must keep resolving to the public S3
+  // *website* endpoint over plain HTTP. S3StaticWebsiteOrigin renders as a
+  // custom origin whose DomainName is the host portion of the bucket's
+  // WebsiteURL attribute. Resolve ids from the synthesized template instead of
+  // hard-coding logical ids, matching how this file looks up other resources.
+  test('default behavior origin targets the bucket website domain over http-only', () => {
+    const { template } = synthesize();
+
+    const distributions = template.findResources('AWS::CloudFront::Distribution');
+    expect(Object.keys(distributions)).toHaveLength(1);
+    const distributionConfig = Object.values(distributions)[0].Properties?.DistributionConfig;
+    const defaultBehavior = distributionConfig?.DefaultCacheBehavior;
+    expect(defaultBehavior).toBeDefined();
+
+    const origins = (distributionConfig?.Origins ?? []) as Array<{
+      Id?: string;
+      DomainName?: unknown;
+      CustomOriginConfig?: { OriginProtocolPolicy?: string };
+    }>;
+    const origin = origins.find((candidate) => candidate.Id === defaultBehavior.TargetOriginId);
+    expect(origin).toBeDefined();
+
+    const buckets = template.findResources('AWS::S3::Bucket');
+    const websiteBucketIds = Object.keys(buckets).filter(
+      (id) => buckets[id].Properties?.WebsiteConfiguration !== undefined,
+    );
+    expect(websiteBucketIds).toHaveLength(1);
+
+    expect(origin?.DomainName).toEqual({
+      'Fn::Select': [
+        2,
+        {
+          'Fn::Split': ['/', { 'Fn::GetAtt': [websiteBucketIds[0], 'WebsiteURL'] }],
+        },
+      ],
+    });
+    expect(origin?.CustomOriginConfig?.OriginProtocolPolicy).toBe('http-only');
+  });
 });
