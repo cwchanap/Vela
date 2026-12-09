@@ -152,16 +152,41 @@ function createIsolatedWorkDir(): string {
   );
 }
 
+// Version-manager shims need PATH/HOME to locate their real Node. Probe with
+// the parent env, then run the reported binary under CHILD_ENV.
+function resolveNodeExecutable(): string {
+  // eslint-disable-next-line no-undef -- Bun global provided by the bun test runner
+  const shimPath = Bun.which('node');
+  if (!shimPath) {
+    throw new Error('node executable not found on PATH; required for the Lambda bundle test');
+  }
+
+  const probe = spawnSync(shimPath, ['-p', 'process.execPath'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  if (probe.error || probe.status !== 0) {
+    throw new Error(
+      `node preflight failed (error=${probe.error ? String(probe.error) : 'none'} ` +
+        `status=${probe.status} signal=${probe.signal}):\n${probe.stdout}\n${probe.stderr}`,
+    );
+  }
+
+  const executable = probe.stdout.trim();
+  if (!isAbsolute(executable)) {
+    throw new Error(
+      `node preflight did not print an absolute executable path: ${JSON.stringify(probe.stdout)}`,
+    );
+  }
+  return executable;
+}
+
 describe('vela-api Lambda bundle', () => {
   test('dist/lambda/index.js boots and serves auth-gated routes under real Node', () => {
     const assetPath = join(import.meta.dir, '..', 'dist', 'lambda', 'index.js');
     expect(existsSync(assetPath)).toBe(true);
 
-    // eslint-disable-next-line no-undef -- Bun global provided by the bun test runner
-    const nodePath = Bun.which('node');
-    if (!nodePath) {
-      throw new Error('node executable not found on PATH; required for the Lambda bundle test');
-    }
+    const nodePath = resolveNodeExecutable();
 
     const workDir = createIsolatedWorkDir();
     try {
