@@ -90,7 +90,7 @@ function requiredCardString(value: unknown, field: string): string {
   return trimmed;
 }
 
-function optionalCardReading(value: unknown, field: string): string | undefined {
+function optionalCardString(value: unknown, field: string): string | undefined {
   if (value === null || value === undefined) return undefined;
   const trimmed = srsDueCardReaders.requireString(value, field).trim();
   return trimmed === '' ? undefined : trimmed;
@@ -118,15 +118,24 @@ export function parseSrsDueCards(value: unknown): SrsReviewCard[] {
 
     const field = `items[${index}].vocabulary`;
     const record = srsDueCardReaders.requireRecord(vocabulary, field);
+    // Live rows may carry the word in legacy `japanese`; canonical
+    // `japanese_word` wins and a blank canonical falls back, matching web
+    // normalizeVocabulary precedence. Only the consulted field is validated.
+    const japaneseWord =
+      optionalCardString(record.japanese_word, `${field}.japanese_word`) ??
+      optionalCardString(record.japanese, `${field}.japanese`);
+    if (japaneseWord === undefined) {
+      throw new TypeError(`invalid_srs_due_cards_${field}.japanese_word`);
+    }
     const card: SrsReviewCard = {
       id: requiredCardString(record.id, `${field}.id`),
-      japanese_word: requiredCardString(record.japanese_word, `${field}.japanese_word`),
+      japanese_word: japaneseWord,
       english_translation: requiredCardString(
         record.english_translation,
         `${field}.english_translation`,
       ),
     };
-    const hiragana = optionalCardReading(record.hiragana, `${field}.hiragana`);
+    const hiragana = optionalCardString(record.hiragana, `${field}.hiragana`);
     if (hiragana !== undefined) {
       card.hiragana = hiragana;
     }
