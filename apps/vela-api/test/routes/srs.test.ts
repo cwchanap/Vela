@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeEach, afterAll, vi } from 'bun:test';
 import { Hono } from 'hono';
 import type { Context, Next } from 'hono';
+import { parseSrsDueCards } from '@vela/common/contracts/srs';
 import * as srsUtils from '../../src/utils/srs';
 
 const mockUserVocabularyProgress = {
@@ -118,7 +119,13 @@ describe('SRS Routes', () => {
       const progress = makeProgress({ vocabulary_id: 'vocab-1' });
       mockUserVocabularyProgress.getDueItems.mockResolvedValue([progress]);
       mockVocabulary.getByIds.mockResolvedValue({
-        'vocab-1': { id: 'vocab-1', word: '猫', jlpt_level: 5 },
+        'vocab-1': {
+          id: 'vocab-1',
+          japanese_word: '猫',
+          hiragana: 'ねこ',
+          english_translation: 'cat',
+          jlpt_level: 5,
+        },
       });
 
       const app = createTestApp();
@@ -128,8 +135,11 @@ describe('SRS Routes', () => {
       const data = await res.json();
       expect(data.items).toHaveLength(1);
       expect(data.items[0].progress.vocabulary_id).toBe('vocab-1');
-      expect(data.items[0].vocabulary.word).toBe('猫');
+      expect(data.items[0].vocabulary.japanese_word).toBe('猫');
       expect(data.total).toBe(1);
+      expect(parseSrsDueCards(data)).toEqual([
+        { id: 'vocab-1', japanese_word: '猫', english_translation: 'cat', hiragana: 'ねこ' },
+      ]);
     });
 
     test('returns empty list when no items are due', async () => {
@@ -142,6 +152,35 @@ describe('SRS Routes', () => {
       const data = await res.json();
       expect(data.items).toHaveLength(0);
       expect(data.total).toBe(0);
+      expect(parseSrsDueCards(data)).toEqual([]);
+    });
+
+    test('keeps null vocabulary for missing entries and the shared parser skips them', async () => {
+      mockUserVocabularyProgress.getDueItems.mockResolvedValue([
+        makeProgress({ vocabulary_id: 'vocab-1' }),
+        makeProgress({ vocabulary_id: 'vocab-missing' }),
+      ]);
+      mockVocabulary.getByIds.mockResolvedValue({
+        'vocab-1': {
+          id: 'vocab-1',
+          japanese_word: '猫',
+          hiragana: 'ねこ',
+          english_translation: 'cat',
+          jlpt_level: 5,
+        },
+        // 'vocab-missing' is absent from the map, so the handler emits null.
+      });
+
+      const app = createTestApp();
+      const res = await app.request('/api/srs/due');
+
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.items).toHaveLength(2);
+      expect(data.items[1].vocabulary).toBeNull();
+      expect(parseSrsDueCards(data)).toEqual([
+        { id: 'vocab-1', japanese_word: '猫', english_translation: 'cat', hiragana: 'ねこ' },
+      ]);
     });
 
     test('respects the limit query parameter', async () => {
@@ -152,7 +191,12 @@ describe('SRS Routes', () => {
 
       const vocabMap: Record<string, unknown> = {};
       for (let i = 1; i <= 10; i++) {
-        vocabMap[`vocab-${i}`] = { id: `vocab-${i}`, word: `word${i}`, jlpt_level: 5 };
+        vocabMap[`vocab-${i}`] = {
+          id: `vocab-${i}`,
+          japanese_word: `word${i}`,
+          english_translation: `english${i}`,
+          jlpt_level: 5,
+        };
       }
       mockVocabulary.getByIds.mockResolvedValue(vocabMap);
 
@@ -163,6 +207,7 @@ describe('SRS Routes', () => {
       const data = await res.json();
       expect(data.items).toHaveLength(3);
       expect(data.total).toBe(10);
+      expect(parseSrsDueCards(data)).toHaveLength(3);
     });
 
     test('filters items by JLPT level when jlpt query parameter is provided', async () => {
@@ -172,8 +217,19 @@ describe('SRS Routes', () => {
       ];
       mockUserVocabularyProgress.getDueItems.mockResolvedValue(dueItems);
       mockVocabulary.getByIds.mockResolvedValue({
-        'vocab-n5': { id: 'vocab-n5', word: '猫', jlpt_level: 5 },
-        'vocab-n3': { id: 'vocab-n3', word: '政治', jlpt_level: 3 },
+        'vocab-n5': {
+          id: 'vocab-n5',
+          japanese_word: '猫',
+          hiragana: 'ねこ',
+          english_translation: 'cat',
+          jlpt_level: 5,
+        },
+        'vocab-n3': {
+          id: 'vocab-n3',
+          japanese_word: '政治',
+          english_translation: 'politics',
+          jlpt_level: 3,
+        },
       });
 
       const app = createTestApp();
@@ -183,6 +239,9 @@ describe('SRS Routes', () => {
       const data = await res.json();
       expect(data.items).toHaveLength(1);
       expect(data.items[0].progress.vocabulary_id).toBe('vocab-n5');
+      expect(parseSrsDueCards(data)).toEqual([
+        { id: 'vocab-n5', japanese_word: '猫', english_translation: 'cat', hiragana: 'ねこ' },
+      ]);
     });
 
     test('returns 500 when DynamoDB throws an error', async () => {
@@ -208,7 +267,8 @@ describe('SRS Routes', () => {
       for (let i = 1; i <= 60; i++) {
         vocabMap[`vocab-${i}`] = {
           id: `vocab-${i}`,
-          word: `word${i}`,
+          japanese_word: `word${i}`,
+          english_translation: `english${i}`,
           jlpt_level: i <= 10 ? 5 : 3,
         };
       }
@@ -363,6 +423,11 @@ describe('SRS Routes', () => {
         'test-user-id',
         'vocab-1',
         expect.any(String),
+      );
+      expect(mockUserVocabularyProgress.updateAfterReview).toHaveBeenCalledWith(
+        'test-user-id',
+        'vocab-1',
+        expect.objectContaining({ last_quality: 4 }),
       );
     });
 

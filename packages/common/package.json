@@ -18,6 +18,10 @@
       "types": "./dist/contracts/llm.d.ts",
       "import": "./dist/contracts/llm.js"
     },
+    "./contracts/srs": {
+      "types": "./dist/contracts/srs.d.ts",
+      "import": "./dist/contracts/srs.js"
+    },
     "./contracts/tts": {
       "types": "./dist/contracts/tts.d.ts",
       "import": "./dist/contracts/tts.js"

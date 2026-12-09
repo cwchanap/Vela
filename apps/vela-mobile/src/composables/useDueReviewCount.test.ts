@@ -80,7 +80,11 @@ function mountHarness(
     dispose: vi.fn(),
   };
   const getStats = vi.fn(options.getStats ?? (async () => stats));
-  const service: MobileSrsService = { getStats };
+  const service: MobileSrsService = {
+    getStats,
+    getDueCards: vi.fn<MobileSrsService['getDueCards']>(),
+    recordReview: vi.fn<MobileSrsService['recordReview']>(),
+  };
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: options.retry ?? false, gcTime: 0 } },
   });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseSrsStats, type SRSStats } from './srs';
+import { parseSrsDueCards, parseSrsStats, SRS_QUALITY_RATINGS, type SRSStats } from './srs';
 
 const validStats: SRSStats = {
   total_items: 12,
@@ -44,5 +44,201 @@ describe('parseSrsStats', () => {
     expect(() => parseSrsStats({ ...validStats, mastery_breakdown })).toThrow(
       'invalid_srs_stats:mastery_breakdown.mastered',
     );
+  });
+});
+
+function dueItem(vocabulary: unknown) {
+  return {
+    progress: {
+      user_id: 'user-1',
+      vocabulary_id: 'vocab-1',
+      next_review_date: '2026-12-08T00:00:00.000Z',
+      ease_factor: 2.5,
+      interval: 0,
+      repetitions: 0,
+      last_quality: null,
+      last_reviewed_at: null,
+      first_learned_at: '2026-12-01T00:00:00.000Z',
+      total_reviews: 0,
+      correct_count: 0,
+    },
+    vocabulary,
+  };
+}
+
+function dueVocabulary(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'vocab-1',
+    japanese_word: '猫',
+    hiragana: 'ねこ',
+    english_translation: 'cat',
+    jlpt_level: 5,
+    ...overrides,
+  };
+}
+
+describe('parseSrsDueCards', () => {
+  it('parses usable vocabulary cards and ignores progress and total', () => {
+    const value = {
+      items: [
+        {
+          progress: 'not inspected',
+          vocabulary: dueVocabulary(),
+        },
+      ],
+      total: 'not inspected either',
+    };
+
+    expect(parseSrsDueCards(value)).toEqual([
+      { id: 'vocab-1', japanese_word: '猫', english_translation: 'cat', hiragana: 'ねこ' },
+    ]);
+  });
+
+  it('returns an empty deck for an empty items array', () => {
+    expect(parseSrsDueCards({ items: [], total: 0 })).toEqual([]);
+  });
+
+  it('skips null vocabulary and keeps usable siblings', () => {
+    const cards = parseSrsDueCards({
+      items: [
+        dueItem(dueVocabulary()),
+        dueItem(null),
+        dueItem(dueVocabulary({ id: 'vocab-2', japanese_word: '犬', english_translation: 'dog' })),
+      ],
+      total: 3,
+    });
+
+    expect(cards).toEqual([
+      { id: 'vocab-1', japanese_word: '猫', english_translation: 'cat', hiragana: 'ねこ' },
+      { id: 'vocab-2', japanese_word: '犬', english_translation: 'dog', hiragana: 'ねこ' },
+    ]);
+  });
+
+  it('returns an empty deck when every vocabulary is null', () => {
+    expect(parseSrsDueCards({ items: [dueItem(null), dueItem(null)], total: 2 })).toEqual([]);
+  });
+
+  it.each([
+    ['absent', { hiragana: undefined }],
+    ['null', { hiragana: null }],
+    ['empty', { hiragana: '' }],
+    ['whitespace-only', { hiragana: '   ' }],
+  ])('normalizes %s hiragana to no reading', (_label, overrides) => {
+    const [card] = parseSrsDueCards({ items: [dueItem(dueVocabulary(overrides))], total: 1 });
+
+    expect(card).toEqual({ id: 'vocab-1', japanese_word: '猫', english_translation: 'cat' });
+    expect(card?.hiragana).toBeUndefined();
+  });
+
+  it('trims a padded nonblank reading', () => {
+    const [card] = parseSrsDueCards({
+      items: [dueItem(dueVocabulary({ hiragana: '  ねこ  ' }))],
+      total: 1,
+    });
+
+    expect(card?.hiragana).toBe('ねこ');
+  });
+
+  it('trims padded required fields', () => {
+    const [card] = parseSrsDueCards({
+      items: [
+        dueItem(
+          dueVocabulary({
+            id: ' vocab-1 ',
+            japanese_word: ' 猫 ',
+            english_translation: ' cat ',
+          }),
+        ),
+      ],
+      total: 1,
+    });
+
+    expect(card).toEqual({
+      id: 'vocab-1',
+      japanese_word: '猫',
+      english_translation: 'cat',
+      hiragana: 'ねこ',
+    });
+  });
+
+  it.each([
+    ['number', 42],
+    ['object', { reading: 'ねこ' }],
+    ['boolean', true],
+  ])('rejects %s hiragana', (_label, hiragana) => {
+    expect(() =>
+      parseSrsDueCards({ items: [dueItem(dueVocabulary({ hiragana }))], total: 1 }),
+    ).toThrow('invalid_srs_due_cards');
+  });
+
+  it.each([
+    ['blank id', { id: '   ' }],
+    ['empty japanese_word', { japanese_word: '' }],
+    ['non-string english_translation', { english_translation: 7 }],
+    ['missing id', { id: undefined }],
+  ])('rejects %s', (_label, overrides) => {
+    expect(() =>
+      parseSrsDueCards({ items: [dueItem(dueVocabulary(overrides))], total: 1 }),
+    ).toThrow('invalid_srs_due_cards');
+  });
+
+  it.each([
+    ['non-object root', 'due'],
+    ['null root', null],
+    ['missing items', { total: 3 }],
+    ['non-array items', { items: {} }],
+    ['null items', { items: null }],
+  ])('rejects invalid envelope: %s', (_label, value) => {
+    expect(() => parseSrsDueCards(value)).toThrow('invalid_srs_due_cards');
+  });
+
+  it.each([
+    ['string', '猫'],
+    ['number', 5],
+    ['array', []],
+    ['boolean', false],
+  ])('rejects malformed nonnull vocabulary: %s', (_label, vocabulary) => {
+    expect(() => parseSrsDueCards({ items: [dueItem(vocabulary)], total: 1 })).toThrow(
+      'invalid_srs_due_cards',
+    );
+  });
+
+  it('rejects items without a vocabulary record', () => {
+    expect(() => parseSrsDueCards({ items: [{}], total: 1 })).toThrow('invalid_srs_due_cards');
+    expect(() => parseSrsDueCards({ items: [null], total: 1 })).toThrow('invalid_srs_due_cards');
+  });
+
+  it('returns every usable card without deduplication or a cap', () => {
+    const items = Array.from({ length: 12 }, (_, index) =>
+      dueItem(
+        dueVocabulary({
+          id: `vocab-${index}`,
+          japanese_word: `word${index}`,
+          english_translation: `english${index}`,
+          hiragana: null,
+        }),
+      ),
+    );
+    items.push(
+      dueItem(
+        dueVocabulary({
+          id: 'vocab-0',
+          japanese_word: 'word0',
+          english_translation: 'english0',
+          hiragana: null,
+        }),
+      ),
+    );
+
+    const cards = parseSrsDueCards({ items, total: 13 });
+
+    expect(cards).toHaveLength(13);
+    expect(cards[0]).toEqual(cards[12]);
+  });
+});
+
+describe('SRS_QUALITY_RATINGS', () => {
+  it('exposes the shared four-point rating values', () => {
+    expect(SRS_QUALITY_RATINGS).toEqual({ AGAIN: 1, HARD: 3, GOOD: 4, EASY: 5 });
   });
 });
