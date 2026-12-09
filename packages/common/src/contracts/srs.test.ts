@@ -180,13 +180,22 @@ describe('parseSrsDueCards', () => {
     expect(card?.japanese_word).toBe('犬');
   });
 
-  it('ignores a malformed legacy field when canonical wins', () => {
+  it('treats null canonical as absent and uses legacy', () => {
     const [card] = parseSrsDueCards({
-      items: [dueItem(dueVocabulary({ japanese: 42 }))],
+      items: [dueItem(dueVocabulary({ japanese_word: null, japanese: '猫' }))],
       total: 1,
     });
 
     expect(card?.japanese_word).toBe('猫');
+  });
+
+  it('rejects a malformed legacy field even when canonical wins', () => {
+    expect(() =>
+      parseSrsDueCards({
+        items: [dueItem(dueVocabulary({ japanese: 42 }))],
+        total: 1,
+      }),
+    ).toThrow('invalid_srs_due_cards');
   });
 
   it.each([
