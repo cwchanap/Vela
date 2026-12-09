@@ -108,15 +108,16 @@
             label="Furigana"
             color="primary"
             dense
-            class="review__furigana-toggle"
+            class="mobile-touch-target review__furigana-toggle"
             data-testid="review-furigana-toggle"
           />
 
           <q-card v-if="card !== null" class="review__card q-my-md">
             <q-card-section class="review__card-section text-center q-pa-lg">
               <div class="review__word text-h4" lang="ja">
-                <ruby v-if="showRuby"
-                  >{{ card.japanese_word }}<rt>{{ reading }}</rt></ruby
+                <ruby v-if="showRuby" class="review__ruby"
+                  ><span class="review__ruby-base">{{ card.japanese_word }}</span
+                  ><rt>{{ reading }}</rt></ruby
                 >
                 <span v-else>{{ card.japanese_word }}</span>
               </div>
@@ -129,8 +130,9 @@
                 <p class="review__answer-label text-caption text-grey-7 q-my-none">Answer</p>
                 <p class="review__translation text-h6 q-my-sm">{{ card.english_translation }}</p>
                 <div class="review__reference text-body2 text-grey-7 q-mt-sm" lang="ja">
-                  <ruby v-if="showRuby"
-                    >{{ card.japanese_word }}<rt>{{ reading }}</rt></ruby
+                  <ruby v-if="showRuby" class="review__ruby"
+                    ><span class="review__ruby-base">{{ card.japanese_word }}</span
+                    ><rt>{{ reading }}</rt></ruby
                   >
                   <span v-else>{{ card.japanese_word }}</span>
                 </div>
@@ -157,7 +159,7 @@
                 aria-label="Rate your recall"
               >
                 <q-btn
-                  class="mobile-touch-target review__rating"
+                  class="mobile-touch-target review__rating review__rating--again"
                   outline
                   color="negative"
                   label="Again"
@@ -166,7 +168,7 @@
                   @click="beginRating(RATING.AGAIN)"
                 />
                 <q-btn
-                  class="mobile-touch-target review__rating"
+                  class="mobile-touch-target review__rating review__rating--hard"
                   outline
                   color="warning"
                   label="Hard"
@@ -175,7 +177,7 @@
                   @click="beginRating(RATING.HARD)"
                 />
                 <q-btn
-                  class="mobile-touch-target review__rating"
+                  class="mobile-touch-target review__rating review__rating--good"
                   outline
                   color="primary"
                   label="Good"
@@ -184,7 +186,7 @@
                   @click="beginRating(RATING.GOOD)"
                 />
                 <q-btn
-                  class="mobile-touch-target review__rating"
+                  class="mobile-touch-target review__rating review__rating--easy"
                   outline
                   color="positive"
                   label="Easy"
@@ -292,6 +294,47 @@ function goHome(): void {
 
 .review__rating {
   width: 100%;
+}
+
+/* WebKit keeps ruby bases and annotations unbreakable (UA nowrap on rt and on
+ * non-rb ruby children such as our base span), so a long word overflows the
+ * card. white-space: normal on both the base and the annotation lets the pair
+ * wrap per css-ruby-1 "breaking within bases" while preserving ruby/rt
+ * semantics. */
+.review__ruby-base,
+.review__ruby rt {
+  white-space: normal;
+}
+
+/* Quasar outline buttons derive label and border color from one text-* class,
+ * and the brand warning/negative/positive colors only reach ~2.2-3.6:1 on the
+ * white card (primary reaches 3.4:1 on the dark card). These label colors hold
+ * >=4.5:1 on the card in each theme; the outline border keeps its semantic
+ * color via currentColor on the button root. */
+.review__rating--again :deep(.q-btn__content) {
+  color: #b91c1c;
+}
+.review__rating--hard :deep(.q-btn__content) {
+  color: #92400e;
+}
+.review__rating--good :deep(.q-btn__content) {
+  color: #4338ca;
+}
+.review__rating--easy :deep(.q-btn__content) {
+  color: #166534;
+}
+
+body.body--dark .review__rating--again :deep(.q-btn__content) {
+  color: #fb7185;
+}
+body.body--dark .review__rating--hard :deep(.q-btn__content) {
+  color: #fbbf24;
+}
+body.body--dark .review__rating--good :deep(.q-btn__content) {
+  color: #a5b4fc;
+}
+body.body--dark .review__rating--easy :deep(.q-btn__content) {
+  color: #34d399;
 }
 
 .review__actions {

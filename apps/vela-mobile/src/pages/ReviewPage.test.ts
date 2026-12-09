@@ -197,6 +197,50 @@ describe('ReviewPage', () => {
     expect(router.currentRoute.value.fullPath).toBe('/');
   });
 
+  it('renders ruby base and annotation hooks on prompt and reference', async () => {
+    const { wrapper } = await mountPage({ deck: deck(1) });
+
+    // A styleable base span plus rt inside ruby lets WebKit wrap long words;
+    // bare-text ruby bases are unbreakable there (UA nowrap on implicit bases).
+    const promptRuby = wrapper.get('.review__word ruby.review__ruby');
+    expect(promptRuby.find('.review__ruby-base').text()).toBe('ことば-vocab-01');
+    expect(promptRuby.find('rt').text()).toBe('よみ-vocab-01');
+
+    await wrapper.get('[data-testid="review-reveal"]').trigger('click');
+
+    const referenceRuby = wrapper.get('.review__reference ruby.review__ruby');
+    expect(referenceRuby.find('.review__ruby-base').text()).toBe('ことば-vocab-01');
+    expect(referenceRuby.find('rt').text()).toBe('よみ-vocab-01');
+  });
+
+  it('marks each rating button for per-theme accessible label colors', async () => {
+    const { wrapper } = await mountPage({ deck: deck(1) });
+
+    await wrapper.get('[data-testid="review-reveal"]').trigger('click');
+
+    // Quasar outline buttons color label and border together; these hooks let
+    // scoped CSS give labels contrast-safe colors while borders stay semantic.
+    const expected: Record<string, string> = {
+      again: 'review__rating--again',
+      hard: 'review__rating--hard',
+      good: 'review__rating--good',
+      easy: 'review__rating--easy',
+    };
+    for (const [id, className] of Object.entries(expected)) {
+      expect(wrapper.get(`[data-testid="review-rate-${id}"]`).classes()).toContain(className);
+    }
+  });
+
+  it('gives the furigana toggle the shared 44px touch target', async () => {
+    const { wrapper } = await mountPage({ deck: deck(1) });
+
+    // QToggle's root handles clicks, so min-height on the root grows the
+    // whole row into the required touch target.
+    expect(wrapper.get('[data-testid="review-furigana-toggle"]').classes()).toContain(
+      'mobile-touch-target',
+    );
+  });
+
   it('renders no ruby for a card without a reading', async () => {
     const noReading: SrsReviewCard = {
       id: 'vocab-01',
