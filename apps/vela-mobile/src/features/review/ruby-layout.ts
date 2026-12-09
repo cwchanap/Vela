@@ -3,22 +3,7 @@
 // above the first base fragment (leaving the rest unannotated), and an
 // unbreakable rt wider than the line overflows the card. rubyNeedsFallback
 // detects those defective layouts after render so the page can swap in plain
-// text plus a reading line. exceedsInlineRubyLimits covers text too long for
-// ruby on any viewport. Both stay DOM-pure so the WebKit check script can run
-// rubyNeedsFallback inside a real browser page.
-
-// Beyond these lengths a ruby run cannot fit on one line even at the widest
-// card (~632px of content): 20 CJK chars at text-h4 exceed it, and 40
-// half-size rt chars do too.
-export const REVIEW_RUBY_MAX_BASE_CHARS = 20;
-export const REVIEW_RUBY_MAX_READING_CHARS = 40;
-
-export function exceedsInlineRubyLimits(word: string, reading: string | null | undefined): boolean {
-  return (
-    Array.from(word).length > REVIEW_RUBY_MAX_BASE_CHARS ||
-    (reading != null && Array.from(reading).length > REVIEW_RUBY_MAX_READING_CHARS)
-  );
-}
+// text plus a reading line. It stays DOM-pure and dependency-free.
 
 export function rubyNeedsFallback(region: HTMLElement | null): boolean {
   const ruby = region?.querySelector('ruby');
