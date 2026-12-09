@@ -92,10 +92,7 @@ function requiredCardString(value: unknown, field: string): string {
 
 function optionalCardReading(value: unknown, field: string): string | undefined {
   if (value === null || value === undefined) return undefined;
-  if (typeof value !== 'string') {
-    throw new TypeError(`invalid_srs_due_cards_${field}`);
-  }
-  const trimmed = value.trim();
+  const trimmed = srsDueCardReaders.requireString(value, field).trim();
   return trimmed === '' ? undefined : trimmed;
 }
 
