@@ -220,6 +220,24 @@ describe('MobileLayout', () => {
     expect(appScss).toContain('env(safe-area-inset-right, 0px)');
   });
 
+  it('narrows nav tab side padding so all five tabs fit at 320px', () => {
+    // Regression: at Quasar's default 16px side padding the five tabs need
+    // ~369px and q-tabs switches to horizontal scroll, clipping the More tab
+    // on 320px-wide devices. The layout must keep the strip within ~320px.
+    const source = readFileSync(resolve(__dirname, './MobileLayout.vue'), 'utf8');
+    const rule = source.match(/\.nav-tabs\s+:deep\(\.q-tab\)\s*\{([^}]*)\}/);
+    expect(rule, 'MobileLayout must scope a .nav-tabs .q-tab padding override').not.toBeNull();
+    const body = rule?.[1] ?? '';
+    const sidePadding = (prop: string): number => {
+      const m = body.match(new RegExp(`${prop}:\\s*(\\d+)px`));
+      return m ? Number(m[1]) : Number.NaN;
+    };
+    // Quasar default is 16px per side; anything >=12px still overflows 320px
+    // (5 tabs x ~(label + 2*padding) must stay <= ~320px total).
+    expect(sidePadding('padding-left')).toBeLessThanOrEqual(8);
+    expect(sidePadding('padding-right')).toBeLessThanOrEqual(8);
+  });
+
   it('applies horizontal safe-area padding to the page container for every core route', async () => {
     const appScss = readFileSync(resolve(__dirname, '../css/app.scss'), 'utf8');
     expect(appScss).toContain('.mobile-page-container--safe-x');
