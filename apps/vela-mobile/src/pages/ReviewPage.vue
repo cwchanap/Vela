@@ -120,11 +120,9 @@
                   ><rt>{{ reading }}</rt></ruby
                 >
                 <span v-else>{{ card.japanese_word }}</span>
-                <span
-                  v-if="showRuby && wordRubyFallback"
-                  class="review__ruby-fallback-reading text-grey-7"
-                  >{{ reading }}</span
-                >
+                <span v-if="showRuby && wordRubyFallback" class="review__ruby-fallback-reading">{{
+                  reading
+                }}</span>
               </div>
 
               <div
@@ -146,7 +144,7 @@
                   <span v-else>{{ card.japanese_word }}</span>
                   <span
                     v-if="showRuby && referenceRubyFallback"
-                    class="review__ruby-fallback-reading text-grey-7"
+                    class="review__ruby-fallback-reading"
                     >{{ reading }}</span
                   >
                 </div>
@@ -230,7 +228,7 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } fr
 import { useRouter } from 'vue-router';
 import { SRS_QUALITY_RATINGS } from '@vela/common';
 import { selectReviewCard, selectReviewSummary } from '@/features/review/model';
-import { exceedsInlineRubyLimits, rubyNeedsFallback } from '@/features/review/ruby-layout';
+import { rubyNeedsFallback } from '@/features/review/ruby-layout';
 import { useOnlineSrsReview } from '@/features/review/useOnlineSrsReview';
 import { pushMobileRoute } from '@/router/mobile-navigation';
 import { MOBILE_AUTH_KEY } from '@/services/mobile-auth';
@@ -269,17 +267,13 @@ const wordRegion = ref<HTMLElement | null>(null);
 const referenceRegion = ref<HTMLElement | null>(null);
 const wordRubyFallback = ref(false);
 const referenceRubyFallback = ref(false);
-const rubyTextTooLong = computed(() =>
-  exceedsInlineRubyLimits(card.value?.japanese_word ?? '', reading.value || null),
-);
 
 function reevaluateRubyFallbacks(): void {
-  const forceFallback = rubyTextTooLong.value;
   if (!wordRubyFallback.value) {
-    wordRubyFallback.value = forceFallback || rubyNeedsFallback(wordRegion.value);
+    wordRubyFallback.value = rubyNeedsFallback(wordRegion.value);
   }
   if (!referenceRubyFallback.value) {
-    referenceRubyFallback.value = forceFallback || rubyNeedsFallback(referenceRegion.value);
+    referenceRubyFallback.value = rubyNeedsFallback(referenceRegion.value);
   }
 }
 
@@ -369,12 +363,18 @@ function goHome(): void {
 
 /* Fallback for ruby WebKit cannot render correctly (see ruby-layout.ts): the
  * word wraps as plain text and the reading sits on its own line underneath,
- * still clearly attached to the full base. Size tracks rt's half-size. */
+ * still clearly attached to the full base. Size tracks rt's half-size; the
+ * colors hold >=4.5:1 on the white card and the #11101e dark card (grey-7's
+ * #757575 only reaches ~4.1:1 on dark). */
 .review__ruby-fallback-reading {
   display: block;
   font-size: 0.5em;
   line-height: 1.3;
   margin-top: 0.15em;
+  color: #4b5563;
+}
+body.body--dark .review__ruby-fallback-reading {
+  color: #9ca3af;
 }
 
 /* Quasar outline buttons derive label and border color from one text-* class,

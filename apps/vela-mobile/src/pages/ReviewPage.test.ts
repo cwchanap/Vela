@@ -5,10 +5,6 @@ import { defineComponent, reactive } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { describe, expect, it, vi } from 'vitest';
 import type { MobileAuthCoordinator, MobileAuthState } from '../auth/mobile-auth-contract';
-import {
-  REVIEW_RUBY_MAX_BASE_CHARS,
-  REVIEW_RUBY_MAX_READING_CHARS,
-} from '../features/review/ruby-layout';
 import { MobileApiError } from '../services/mobile-api-client';
 import { MOBILE_AUTH_KEY } from '../services/mobile-auth';
 import type { MobileSrsService } from '../services/mobile-srs';
@@ -217,42 +213,123 @@ describe('ReviewPage', () => {
     expect(referenceRuby.find('rt').text()).toBe('よみ-vocab-01');
   });
 
-  it('falls back to a reading line for text too long for inline ruby', async () => {
-    const longCard: SrsReviewCard = {
-      id: 'vocab-long',
-      japanese_word: 'あ'.repeat(REVIEW_RUBY_MAX_BASE_CHARS + 1),
-      english_translation: 'a very long word',
-      hiragana: 'い'.repeat(REVIEW_RUBY_MAX_READING_CHARS + 1),
-    };
-    const { wrapper } = await mountPage({ deck: [longCard] });
-    await flushPromises();
-
-    // No ruby anywhere; the word stays as wrappable plain text and the
-    // reading sits on its own line directly under it.
-    expect(wrapper.find('.review__word ruby').exists()).toBe(false);
-    expect(wrapper.find('.review__word .review__ruby-fallback-reading').text()).toBe(
-      longCard.hiragana,
-    );
-    expect(wrapper.text()).toContain(longCard.japanese_word);
-
+  it('falls back to a reading line when ruby overflows its region', async () => {
+    const { wrapper, auth } = await mountPage({ deck: deck(1) });
     await wrapper.get('[data-testid="review-reveal"]').trigger('click');
     await flushPromises();
 
+    // jsdom has no layout engine; stub the shape an unbreakable rt produces
+    // in WebKit — content wider than the region — on both ruby regions.
+    for (const region of wrapper.findAll('.review__word, .review__reference')) {
+      Object.defineProperty(region.element, 'scrollWidth', {
+        value: 500,
+        configurable: true,
+      });
+      Object.defineProperty(region.element, 'clientWidth', {
+        value: 224,
+        configurable: true,
+      });
+    }
+
+    // A session-state change re-renders the page, which re-measures the ruby.
+    Object.assign(auth, { operation: 'refreshing', sessionUsable: false });
+    await flushPromises();
+
+    expect(wrapper.find('.review__word ruby').exists()).toBe(false);
     expect(wrapper.find('.review__reference ruby').exists()).toBe(false);
     expect(wrapper.findAll('.review__ruby-fallback-reading')).toHaveLength(2);
+    expect(wrapper.find('.review__word .review__ruby-fallback-reading').text()).toBe(
+      'よみ-vocab-01',
+    );
+  });
+
+  it('keeps ruby in regions whose own layout is sound', async () => {
+    const { wrapper, auth } = await mountPage({ deck: deck(1) });
+    await wrapper.get('[data-testid="review-reveal"]').trigger('click');
+    await flushPromises();
+
+    // Stub the WebKit defect shape only on the prompt: several base fragments
+    // but a single rt box. The reference region must be measured independently.
+    const rect = {
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 100,
+      bottom: 40,
+      width: 100,
+      height: 40,
+      toJSON: () => ({}),
+    } as DOMRect;
+    const ruby = wrapper.get('.review__word ruby').element;
+    const rt = wrapper.get('.review__word rt').element;
+    Object.defineProperty(ruby, 'getClientRects', { value: () => [rect, rect] });
+    Object.defineProperty(rt, 'getClientRects', { value: () => [rect] });
+
+    Object.assign(auth, { operation: 'refreshing', sessionUsable: false });
+    await flushPromises();
+
+    expect(wrapper.find('.review__word ruby').exists()).toBe(false);
+    expect(wrapper.find('.review__reference ruby.review__ruby').exists()).toBe(true);
+    expect(wrapper.findAll('.review__ruby-fallback-reading')).toHaveLength(1);
+  });
+
+  it('falls back when the reading stacks into multiple rt lines', async () => {
+    const { wrapper, auth } = await mountPage({ deck: deck(1) });
+
+    // jsdom's Range lacks getClientRects; stub it to report two rt line boxes
+    // plus a single-fragment ruby, the WebKit long-reading stack shape.
+    const rect = {
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 100,
+      bottom: 20,
+      width: 100,
+      height: 20,
+      toJSON: () => ({}),
+    } as DOMRect;
+    const ruby = wrapper.get('.review__word ruby').element;
+    Object.defineProperty(ruby, 'getClientRects', { value: () => [rect] });
+    const rangeProto = Range.prototype as unknown as Record<string, unknown>;
+    const original = rangeProto.getClientRects;
+    Object.defineProperty(rangeProto, 'getClientRects', {
+      value: () => [rect, rect],
+      configurable: true,
+    });
+    try {
+      Object.assign(auth, { operation: 'refreshing', sessionUsable: false });
+      await flushPromises();
+
+      expect(wrapper.find('.review__word ruby').exists()).toBe(false);
+      expect(wrapper.find('.review__word .review__ruby-fallback-reading').exists()).toBe(true);
+    } finally {
+      if (original === undefined) {
+        delete rangeProto.getClientRects;
+      } else {
+        Object.defineProperty(rangeProto, 'getClientRects', { value: original });
+      }
+    }
   });
 
   it('restores ruby on the next card after a fallback', async () => {
-    const longCard: SrsReviewCard = {
-      id: 'vocab-long',
-      japanese_word: 'あ'.repeat(REVIEW_RUBY_MAX_BASE_CHARS + 1),
-      english_translation: 'a very long word',
-      hiragana: 'い'.repeat(REVIEW_RUBY_MAX_READING_CHARS + 1),
-    };
-    const { wrapper } = await mountPage({ deck: [longCard, card('vocab-02')] });
+    const { wrapper, auth } = await mountPage({ deck: deck(2) });
+
+    // Overflow stub on the first card's prompt region only.
+    const wordEl = wrapper.get('.review__word').element;
+    Object.defineProperty(wordEl, 'scrollWidth', { value: 500, configurable: true });
+    Object.defineProperty(wordEl, 'clientWidth', { value: 224, configurable: true });
+    Object.assign(auth, { operation: 'refreshing', sessionUsable: false });
     await flushPromises();
     expect(wrapper.find('.review__word ruby').exists()).toBe(false);
 
+    // The region element is patched, not replaced, across cards — remove the
+    // stub so the next card measures clean jsdom layout (all zeros → ruby).
+    Reflect.deleteProperty(wordEl, 'scrollWidth');
+    Reflect.deleteProperty(wordEl, 'clientWidth');
+    Object.assign(auth, { operation: 'idle', sessionUsable: true });
+    await flushPromises();
     await wrapper.get('[data-testid="review-reveal"]').trigger('click');
     await wrapper.get('[data-testid="review-rate-good"]').trigger('click');
     await flushPromises();
