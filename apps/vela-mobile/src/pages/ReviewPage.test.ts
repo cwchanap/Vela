@@ -5,6 +5,10 @@ import { defineComponent, reactive } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { describe, expect, it, vi } from 'vitest';
 import type { MobileAuthCoordinator, MobileAuthState } from '../auth/mobile-auth-contract';
+import {
+  REVIEW_RUBY_MAX_BASE_CHARS,
+  REVIEW_RUBY_MAX_READING_CHARS,
+} from '../features/review/ruby-layout';
 import { MobileApiError } from '../services/mobile-api-client';
 import { MOBILE_AUTH_KEY } from '../services/mobile-auth';
 import type { MobileSrsService } from '../services/mobile-srs';
@@ -211,6 +215,89 @@ describe('ReviewPage', () => {
     const referenceRuby = wrapper.get('.review__reference ruby.review__ruby');
     expect(referenceRuby.find('.review__ruby-base').text()).toBe('ことば-vocab-01');
     expect(referenceRuby.find('rt').text()).toBe('よみ-vocab-01');
+  });
+
+  it('falls back to a reading line for text too long for inline ruby', async () => {
+    const longCard: SrsReviewCard = {
+      id: 'vocab-long',
+      japanese_word: 'あ'.repeat(REVIEW_RUBY_MAX_BASE_CHARS + 1),
+      english_translation: 'a very long word',
+      hiragana: 'い'.repeat(REVIEW_RUBY_MAX_READING_CHARS + 1),
+    };
+    const { wrapper } = await mountPage({ deck: [longCard] });
+    await flushPromises();
+
+    // No ruby anywhere; the word stays as wrappable plain text and the
+    // reading sits on its own line directly under it.
+    expect(wrapper.find('.review__word ruby').exists()).toBe(false);
+    expect(wrapper.find('.review__word .review__ruby-fallback-reading').text()).toBe(
+      longCard.hiragana,
+    );
+    expect(wrapper.text()).toContain(longCard.japanese_word);
+
+    await wrapper.get('[data-testid="review-reveal"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('.review__reference ruby').exists()).toBe(false);
+    expect(wrapper.findAll('.review__ruby-fallback-reading')).toHaveLength(2);
+  });
+
+  it('restores ruby on the next card after a fallback', async () => {
+    const longCard: SrsReviewCard = {
+      id: 'vocab-long',
+      japanese_word: 'あ'.repeat(REVIEW_RUBY_MAX_BASE_CHARS + 1),
+      english_translation: 'a very long word',
+      hiragana: 'い'.repeat(REVIEW_RUBY_MAX_READING_CHARS + 1),
+    };
+    const { wrapper } = await mountPage({ deck: [longCard, card('vocab-02')] });
+    await flushPromises();
+    expect(wrapper.find('.review__word ruby').exists()).toBe(false);
+
+    await wrapper.get('[data-testid="review-reveal"]').trigger('click');
+    await wrapper.get('[data-testid="review-rate-good"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('ことば-vocab-02');
+    expect(wrapper.find('.review__word ruby.review__ruby').exists()).toBe(true);
+    expect(wrapper.find('.review__ruby-fallback-reading').exists()).toBe(false);
+  });
+
+  it('falls back when the rendered ruby cannot keep rt aligned', async () => {
+    const { wrapper, auth } = await mountPage({ deck: deck(1) });
+    await wrapper.get('[data-testid="review-reveal"]').trigger('click');
+    await flushPromises();
+
+    // jsdom has no layout engine; stub the fragment shape WebKit produces for
+    // a wrapped ruby — several base fragments but a single rt box — on both
+    // the prompt and reference regions.
+    const rect = {
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 100,
+      bottom: 40,
+      width: 100,
+      height: 40,
+      toJSON: () => ({}),
+    } as DOMRect;
+    for (const ruby of wrapper.findAll('.review__word ruby, .review__reference ruby')) {
+      Object.defineProperty(ruby.element, 'getClientRects', { value: () => [rect, rect] });
+    }
+    for (const rt of wrapper.findAll('.review__word rt, .review__reference rt')) {
+      Object.defineProperty(rt.element, 'getClientRects', { value: () => [rect] });
+    }
+
+    // A session-state change re-renders the page, which re-measures the ruby.
+    Object.assign(auth, { operation: 'refreshing', sessionUsable: false });
+    await flushPromises();
+
+    expect(wrapper.find('.review__word ruby').exists()).toBe(false);
+    expect(wrapper.find('.review__reference ruby').exists()).toBe(false);
+    expect(wrapper.findAll('.review__ruby-fallback-reading')).toHaveLength(2);
+    expect(wrapper.find('.review__word .review__ruby-fallback-reading').text()).toBe(
+      'よみ-vocab-01',
+    );
   });
 
   it('marks each rating button for per-theme accessible label colors', async () => {
