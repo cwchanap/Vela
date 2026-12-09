@@ -230,6 +230,125 @@ describe('useOnlineSrsReview', () => {
     expect(run.confirmed).toEqual([RATING.GOOD]);
   });
 
+  it.each([true, false])(
+    'preserves the run and in-flight write through a coordinator-ordered retryable refresh failure (sessionUsable: %s)',
+    async (sessionUsable) => {
+      const write = deferred<void>();
+      const { auth, srs, controller } = await loadDeck({ deck: deck(2) });
+      srs.recordReview.mockImplementation(() => write.promise);
+
+      controller.reveal();
+      controller.beginRating(RATING.GOOD);
+      expect(requireRun(controller).phase).toBe('saving');
+      const runBefore = controller.run.value;
+
+      // Publish exactly as mobile-auth.ts does: enterRetryOperation('refresh')
+      // then enterSessionFailure(...) — applyState assigns fields in
+      // phase → operation → sessionUsable → errorCode → retryAction → notice
+      // → user order, so the sync watcher observes each intermediate tuple,
+      // including {authenticated, idle, errorCode:set, retryAction:null}.
+      const user = { userId: 'user-1', email: null };
+      Object.assign(auth, {
+        phase: 'authenticated',
+        operation: 'refreshing',
+        sessionUsable,
+        errorCode: null,
+        retryAction: null,
+        notice: null,
+        user,
+      });
+      expect(controller.sessionStatus.value.kind).toBe('recovering');
+
+      Object.assign(auth, {
+        phase: 'authenticated',
+        operation: 'idle',
+        sessionUsable,
+        errorCode: 'session_refresh_failed',
+        retryAction: 'refresh',
+        notice: null,
+        user,
+      });
+
+      expect(controller.sessionStatus.value.kind).toBe('recovering');
+      expect(controller.run.value).toBe(runBefore);
+      expect(requireRun(controller).phase).toBe('saving');
+      expect(srs.recordReview).toHaveBeenCalledTimes(1);
+      expect(srs.recordReview.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+
+      // The in-flight write still confirms while recovery is pending.
+      write.resolve();
+      await flushPromises();
+
+      const run = requireRun(controller);
+      expect(run.phase).toBe('question');
+      expect(run.index).toBe(1);
+      expect(run.confirmed).toEqual([RATING.GOOD]);
+
+      // Recovery publishes enterAuthenticated field order; same user → the
+      // retained run is kept and no fresh GET is issued.
+      Object.assign(auth, {
+        phase: 'authenticated',
+        operation: 'idle',
+        sessionUsable: true,
+        errorCode: null,
+        retryAction: null,
+        notice: null,
+        user,
+      });
+      await flushPromises();
+
+      expect(srs.getDueCards).toHaveBeenCalledTimes(1);
+      expect(requireRun(controller).index).toBe(1);
+    },
+  );
+
+  it('retires the run promptly on terminal sign-out after a retryable failure state', async () => {
+    const write = deferred<void>();
+    const { auth, srs, controller } = await loadDeck({ deck: deck(2) });
+    srs.recordReview.mockImplementation(() => write.promise);
+
+    controller.reveal();
+    controller.beginRating(RATING.GOOD);
+    expect(requireRun(controller).phase).toBe('saving');
+
+    const user = { userId: 'user-1', email: null };
+    // Settled retryable-failure state, published in coordinator field order.
+    Object.assign(auth, {
+      phase: 'authenticated',
+      operation: 'idle',
+      sessionUsable: false,
+      errorCode: 'session_refresh_failed',
+      retryAction: 'refresh',
+      notice: null,
+      user,
+    });
+    expect(controller.sessionStatus.value.kind).toBe('recovering');
+    expect(requireRun(controller).phase).toBe('saving');
+
+    // enterSignedOut assigns phase first — retirement must not wait for the
+    // remaining fields or be held by the transient-blip guard.
+    Object.assign(auth, {
+      phase: 'signedOut',
+      operation: 'idle',
+      sessionUsable: false,
+      errorCode: null,
+      retryAction: null,
+      notice: null,
+      user: null,
+    });
+
+    expect(controller.sessionStatus.value.kind).toBe('unavailable');
+    expect(controller.run.value).toBeNull();
+    expect(controller.deckStatus.value).toBe('loading');
+    expect(srs.recordReview.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+
+    write.resolve();
+    await flushPromises();
+
+    expect(controller.run.value).toBeNull();
+    expect(controller.deckStatus.value).toBe('loading');
+  });
+
   it('ignores ratings before the answer is revealed', async () => {
     const { srs, controller } = await loadDeck({ deck: deck(2) });
 

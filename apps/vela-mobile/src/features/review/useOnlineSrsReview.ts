@@ -79,20 +79,23 @@ export function useOnlineSrsReview(
   }
 
   // The coordinator publishes auth state field-by-field (Object.assign inside
-  // applyState), so this sync watcher can observe the transient
-  // {authenticated, idle, sessionUsable:false, clean} tuple in the middle of
-  // enterAuthenticated — after `operation` flips to idle but before
-  // `sessionUsable` flips true. That tuple is never a settled state (the
-  // gate's idle-tuple validation rejects it), and real sign-out runs through
-  // non-idle signingOut/cleaningUp operations, so it is safe to treat like
-  // same-user recovery: retain the run and let the next transition
-  // re-evaluate.
+  // applyState, always in phase → operation → sessionUsable → errorCode →
+  // retryAction → notice → user order), so this sync watcher can observe
+  // transient tuples mid-publish that the selector reports as 'unavailable':
+  //   - {authenticated, idle, clean} while operation flips to idle before
+  //     sessionUsable flips (enterAuthenticated), and
+  //   - {authenticated, idle, errorCode:set, retryAction:null} after
+  //     enterSessionFailure assigns errorCode but before retryAction lands.
+  // Neither is a settled state: every authenticated-phase errorCode producer
+  // pairs retryAction non-null in the same applyState, and real sign-out runs
+  // through non-idle signingOut/cleaningUp operations or a non-authenticated
+  // phase. Treat them like same-user recovery: retain the run and let the
+  // next transition re-evaluate.
   function isTransientUsabilityBlip(): boolean {
     const state = options.authState;
     return (
       state.phase === 'authenticated' &&
       state.operation === 'idle' &&
-      state.errorCode === null &&
       state.retryAction === null &&
       state.notice === null &&
       state.user !== null &&
