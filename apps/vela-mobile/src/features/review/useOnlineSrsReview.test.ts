@@ -103,12 +103,12 @@ describe('useOnlineSrsReview', () => {
     const cards = deck(3);
     const { srs, controller } = setup({ deck: cards });
 
-    expect(srs.getDueCards).toHaveBeenCalledTimes(1);
-    expect(srs.getDueCards).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
     expect(controller.deckStatus.value).toBe('loading');
 
     await flushPromises();
 
+    expect(srs.getDueCards).toHaveBeenCalledTimes(1);
+    expect(srs.getDueCards).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
     expect(controller.deckStatus.value).toBe('ready');
     expect(requireRun(controller).phase).toBe('question');
     expect(selectReviewCard(requireRun(controller))).toBe(cards[0]);
@@ -122,9 +122,9 @@ describe('useOnlineSrsReview', () => {
     expect(controller.deckStatus.value).toBe('loading');
 
     Object.assign(auth, { operation: 'idle', sessionUsable: true });
+    await flushPromises();
 
     expect(srs.getDueCards).toHaveBeenCalledTimes(1);
-    await flushPromises();
     expect(controller.deckStatus.value).toBe('ready');
   });
 
@@ -193,6 +193,7 @@ describe('useOnlineSrsReview', () => {
   it('keeps an in-flight deck load through same-user recovery', async () => {
     const load = deferred<SrsReviewCard[]>();
     const { auth, srs, controller } = setup({ getDueCards: () => load.promise });
+    await flushPromises();
     expect(srs.getDueCards).toHaveBeenCalledTimes(1);
 
     Object.assign(auth, { operation: 'refreshing', sessionUsable: false });
@@ -301,6 +302,69 @@ describe('useOnlineSrsReview', () => {
       expect(requireRun(controller).index).toBe(1);
     },
   );
+
+  it('defers the first due-card GET past the mid-publish usable blip of a retryable refresh failure', async () => {
+    const user = { userId: 'user-1', email: null };
+    // Review mounts while a refresh is in flight and the old token is still
+    // usable: the coordinator reports `recovering`, so no GET has run yet.
+    let sessionRecovered = false;
+    const getDueCards = vi
+      .fn<MobileSrsService['getDueCards']>()
+      .mockImplementation(() =>
+        sessionRecovered ? Promise.resolve(deck(2)) : Promise.reject(new MobileApiError('network')),
+      );
+    const { auth, srs, controller } = setup({
+      state: {
+        phase: 'authenticated',
+        operation: 'refreshing',
+        sessionUsable: true,
+        errorCode: null,
+        retryAction: null,
+        notice: null,
+        user,
+      },
+      getDueCards,
+    });
+    await flushPromises();
+
+    expect(srs.getDueCards).not.toHaveBeenCalled();
+    expect(controller.deckStatus.value).toBe('loading');
+
+    // enterSessionFailure publishes operation:'idle' before errorCode and
+    // retryAction land, so the sync watcher briefly observes a clean usable
+    // tuple. The first GET must wait for the settled state instead of
+    // dispatching against the still-recovering session.
+    Object.assign(auth, {
+      phase: 'authenticated',
+      operation: 'idle',
+      sessionUsable: true,
+      errorCode: 'session_refresh_failed',
+      retryAction: 'refresh',
+      notice: null,
+      user,
+    });
+    await flushPromises();
+
+    expect(srs.getDueCards).not.toHaveBeenCalled();
+    expect(controller.deckStatus.value).toBe('loading');
+
+    // Once recovery settles usable for the same user, exactly one GET runs.
+    sessionRecovered = true;
+    Object.assign(auth, {
+      phase: 'authenticated',
+      operation: 'idle',
+      sessionUsable: true,
+      errorCode: null,
+      retryAction: null,
+      notice: null,
+      user,
+    });
+    await flushPromises();
+
+    expect(srs.getDueCards).toHaveBeenCalledTimes(1);
+    expect(controller.deckStatus.value).toBe('ready');
+    expect(requireRun(controller).phase).toBe('question');
+  });
 
   it('retires the run promptly on terminal sign-out after a retryable failure state', async () => {
     const write = deferred<void>();
@@ -442,6 +506,7 @@ describe('useOnlineSrsReview', () => {
   it('clears the deck and aborts the in-flight load on sign-out', async () => {
     const load = deferred<SrsReviewCard[]>();
     const { auth, srs, controller } = setup({ getDueCards: () => load.promise });
+    await flushPromises();
     const signal = srs.getDueCards.mock.calls[0]?.[0]?.signal;
 
     Object.assign(auth, signedOutAuthState());
@@ -504,9 +569,14 @@ describe('useOnlineSrsReview', () => {
       .mockImplementationOnce(() => loadA.promise)
       .mockImplementationOnce(() => loadB.promise);
     const { auth, srs, controller } = setup({ getDueCards });
+    // Let user-A's deferred first GET dispatch so it stays in flight (loadA)
+    // when the session switches to user-B.
+    await flushPromises();
+    expect(srs.getDueCards).toHaveBeenCalledTimes(1);
 
     // User-A load is still in flight when the session switches to user-B.
     Object.assign(auth, usableAuthState('user-2'));
+    await flushPromises();
     expect(srs.getDueCards).toHaveBeenCalledTimes(2);
     expect(controller.run.value).toBeNull();
 
@@ -548,6 +618,7 @@ describe('useOnlineSrsReview', () => {
   it('retires generation and aborts on dispose so late results cannot apply', async () => {
     const load = deferred<SrsReviewCard[]>();
     const { srs, controller } = setup({ getDueCards: () => load.promise });
+    await flushPromises();
     const signal = srs.getDueCards.mock.calls[0]?.[0]?.signal;
 
     controller.dispose();
