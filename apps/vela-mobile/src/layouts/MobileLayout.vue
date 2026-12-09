@@ -90,4 +90,13 @@ function onTabClick(event: Event, target: RouteLocationRaw): void {
 body:not(.q-ios-padding) .nav-tabs {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
+
+/* Five tabs at Quasar's default 16px side padding need ~369px and overflow
+ * into horizontal scroll below that width (More tab clipped at 320px). Halving
+ * the side padding brings the strip to ~289px so all tabs fit without swipe;
+ * each tab stays well above the 44px touch-target width. */
+.nav-tabs :deep(.q-tab) {
+  padding-left: 8px;
+  padding-right: 8px;
+}
 </style>
