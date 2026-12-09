@@ -50,11 +50,14 @@ export type UseOnlineSrsReviewController = {
  * ReviewRun, one generation token plus AbortController for in-flight work,
  * and the feature-session watch (`flush: 'sync'`, as in Mystery Messenger).
  * A fresh GET runs on mount/first usable session and on explicit Retry /
- * Review again — never on session refresh. Same-user transient recovery
- * retains the run and any in-flight request while new actions stay gated on
- * `usable`; terminal identity transitions and unmount retire the generation
- * and abort observation (aborting is not rollback — a pending write may
- * still commit server-side).
+ * Review again — never on session refresh. Retirement stays synchronous, but
+ * the first GET is deferred one microtask so a mid-publish `usable` tuple
+ * (the coordinator flips `operation` to 'idle' before the retryable error
+ * fields land) is rechecked against the settled session before dispatch.
+ * Same-user transient recovery retains the run and any in-flight request
+ * while new actions stay gated on `usable`; terminal identity transitions
+ * and unmount retire the generation and abort observation (aborting is not
+ * rollback — a pending write may still commit server-side).
  */
 export function useOnlineSrsReview(
   options: UseOnlineSrsReviewOptions,
@@ -153,6 +156,23 @@ export function useOnlineSrsReview(
     })();
   }
 
+  // The sync watcher fires mid-publish, so a `usable` status can be a
+  // transient tuple rather than a settled session. Defer the first GET one
+  // microtask — after applyState's field-by-field Object.assign completes —
+  // and recheck readiness (still usable, same user) plus ownership (the deck
+  // slot is still unclaimed and the composable is not disposed) before
+  // dispatching. A skipped schedule is safe: the next settled `usable`
+  // transition re-enters this path.
+  function scheduleDeckLoad(userId: string): void {
+    queueMicrotask(() => {
+      if (disposed || activeUserId !== null) return;
+      const status = sessionStatus.value;
+      if (status.kind !== 'usable' || status.userId !== userId) return;
+      activeUserId = userId;
+      startLoad(userId);
+    });
+  }
+
   const stopSessionWatch = watch(
     sessionStatus,
     (status) => {
@@ -161,8 +181,8 @@ export function useOnlineSrsReview(
           retireActiveRequest();
           run.value = null;
           deckStatus.value = 'loading';
-          activeUserId = status.userId;
-          startLoad(status.userId);
+          activeUserId = null;
+          scheduleDeckLoad(status.userId);
         }
         return;
       }
