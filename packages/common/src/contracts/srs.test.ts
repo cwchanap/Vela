@@ -139,6 +139,67 @@ describe('parseSrsDueCards', () => {
     expect(card?.hiragana).toBe('ねこ');
   });
 
+  it('accepts the legacy japanese field when canonical is absent', () => {
+    const [card] = parseSrsDueCards({
+      items: [dueItem(dueVocabulary({ japanese_word: undefined, japanese: '猫' }))],
+      total: 1,
+    });
+
+    expect(card).toEqual({
+      id: 'vocab-1',
+      japanese_word: '猫',
+      english_translation: 'cat',
+      hiragana: 'ねこ',
+    });
+  });
+
+  it('prefers canonical japanese_word when both fields are present', () => {
+    const [card] = parseSrsDueCards({
+      items: [dueItem(dueVocabulary({ japanese_word: '漢字', japanese: 'かんじ' }))],
+      total: 1,
+    });
+
+    expect(card?.japanese_word).toBe('漢字');
+  });
+
+  it('falls back to legacy japanese when canonical is blank', () => {
+    const [card] = parseSrsDueCards({
+      items: [dueItem(dueVocabulary({ japanese_word: '   ', japanese: '猫' }))],
+      total: 1,
+    });
+
+    expect(card?.japanese_word).toBe('猫');
+  });
+
+  it('trims the legacy japanese fallback', () => {
+    const [card] = parseSrsDueCards({
+      items: [dueItem(dueVocabulary({ japanese_word: undefined, japanese: '  犬  ' }))],
+      total: 1,
+    });
+
+    expect(card?.japanese_word).toBe('犬');
+  });
+
+  it('ignores a malformed legacy field when canonical wins', () => {
+    const [card] = parseSrsDueCards({
+      items: [dueItem(dueVocabulary({ japanese: 42 }))],
+      total: 1,
+    });
+
+    expect(card?.japanese_word).toBe('猫');
+  });
+
+  it.each([
+    ['non-string canonical', { japanese_word: 42, japanese: '猫' }],
+    ['non-string legacy fallback', { japanese_word: '  ', japanese: 42 }],
+    ['both fields blank', { japanese_word: ' ', japanese: '   ' }],
+    ['neither field usable', { japanese_word: undefined, japanese: null }],
+  ])('rejects japanese resolution: %s', (_label, overrides) => {
+    expect(() =>
+      parseSrsDueCards({ items: [dueItem(dueVocabulary(overrides))], total: 1 }),
+    ).toThrow('invalid_srs_due_cards');
+  });
+
   it('trims padded required fields', () => {
     const [card] = parseSrsDueCards({
       items: [

@@ -119,9 +119,10 @@ describe('SRS Routes', () => {
       const progress = makeProgress({ vocabulary_id: 'vocab-1' });
       mockUserVocabularyProgress.getDueItems.mockResolvedValue([progress]);
       mockVocabulary.getByIds.mockResolvedValue({
+        // Live catalog rows carry the word in the legacy `japanese` field.
         'vocab-1': {
           id: 'vocab-1',
-          japanese_word: '猫',
+          japanese: '猫',
           hiragana: 'ねこ',
           english_translation: 'cat',
           jlpt_level: 5,
@@ -135,7 +136,7 @@ describe('SRS Routes', () => {
       const data = await res.json();
       expect(data.items).toHaveLength(1);
       expect(data.items[0].progress.vocabulary_id).toBe('vocab-1');
-      expect(data.items[0].vocabulary.japanese_word).toBe('猫');
+      expect(data.items[0].vocabulary.japanese).toBe('猫');
       expect(data.total).toBe(1);
       expect(parseSrsDueCards(data)).toEqual([
         { id: 'vocab-1', japanese_word: '猫', english_translation: 'cat', hiragana: 'ねこ' },
@@ -198,6 +199,13 @@ describe('SRS Routes', () => {
           jlpt_level: 5,
         };
       }
+      // Mixed deck: one legacy-shaped row among canonical ones.
+      vocabMap['vocab-2'] = {
+        id: 'vocab-2',
+        japanese: 'word2',
+        english_translation: 'english2',
+        jlpt_level: 5,
+      };
       mockVocabulary.getByIds.mockResolvedValue(vocabMap);
 
       const app = createTestApp();
@@ -207,7 +215,9 @@ describe('SRS Routes', () => {
       const data = await res.json();
       expect(data.items).toHaveLength(3);
       expect(data.total).toBe(10);
-      expect(parseSrsDueCards(data)).toHaveLength(3);
+      const deck = parseSrsDueCards(data);
+      expect(deck).toHaveLength(3);
+      expect(deck[1]?.japanese_word).toBe('word2');
     });
 
     test('filters items by JLPT level when jlpt query parameter is provided', async () => {
