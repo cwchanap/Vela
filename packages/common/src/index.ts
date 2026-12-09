@@ -28,7 +28,14 @@ export {
 export { DEFAULT_DAILY_LESSON_GOAL, DEFAULT_LESSON_DURATION_MINUTES } from './constants';
 
 // Export shared domain contracts
-export { parseSrsStats, type SRSStats } from './contracts/srs';
+export {
+  parseSrsDueCards,
+  parseSrsStats,
+  SRS_QUALITY_RATINGS,
+  type SRSStats,
+  type SrsQualityRating,
+  type SrsReviewCard,
+} from './contracts/srs';
 
 // Export shared LLM provider contract
 export {

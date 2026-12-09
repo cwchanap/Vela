@@ -1,18 +1,14 @@
 import { defineStore } from 'pinia';
+import { SRS_QUALITY_RATINGS, type SrsQualityRating } from '@vela/common';
 import type { Vocabulary, JLPTLevel } from '@/types/database';
 
 /**
  * Quality ratings for SRS review (custom 4-point scale)
  * Note: These values (1, 3, 4, 5) are mapped to SM-2 quality ratings (0-5) by the backend
  */
-export const QUALITY_RATINGS = {
-  AGAIN: 1, // Forgot completely - backend maps to SM-2 rating 0-1
-  HARD: 3, // Correct but with difficulty - backend maps to SM-2 rating 3
-  GOOD: 4, // Correct with some hesitation - backend maps to SM-2 rating 4
-  EASY: 5, // Perfect recall - backend maps to SM-2 rating 5
-} as const;
+export const QUALITY_RATINGS = SRS_QUALITY_RATINGS;
 
-export type QualityRating = (typeof QUALITY_RATINGS)[keyof typeof QUALITY_RATINGS];
+export type QualityRating = SrsQualityRating;
 
 /**
  * Card direction for study
