@@ -120,10 +120,11 @@ export function parseSrsDueCards(value: unknown): SrsReviewCard[] {
     const record = srsDueCardReaders.requireRecord(vocabulary, field);
     // Live rows may carry the word in legacy `japanese`; canonical
     // `japanese_word` wins and a blank canonical falls back, matching web
-    // normalizeVocabulary precedence. Only the consulted field is validated.
-    const japaneseWord =
-      optionalCardString(record.japanese_word, `${field}.japanese_word`) ??
-      optionalCardString(record.japanese, `${field}.japanese`);
+    // normalizeVocabulary precedence. Both candidates are validated before
+    // selection so a malformed non-string rejects even when it would lose.
+    const canonicalWord = optionalCardString(record.japanese_word, `${field}.japanese_word`);
+    const legacyWord = optionalCardString(record.japanese, `${field}.japanese`);
+    const japaneseWord = canonicalWord ?? legacyWord;
     if (japaneseWord === undefined) {
       throw new TypeError(`invalid_srs_due_cards_${field}.japanese_word`);
     }
