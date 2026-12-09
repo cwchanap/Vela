@@ -3,7 +3,6 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { Quasar, QLayout, QPageContainer } from 'quasar';
 import { defineComponent, type Component } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
-import ReviewPage from './ReviewPage.vue';
 import WordsPage from './WordsPage.vue';
 import MorePage from './MorePage.vue';
 import {
@@ -55,7 +54,6 @@ const mountPage = (Page: Component) => {
 };
 
 describe.each([
-  ['ReviewPage', ReviewPage, 'Review'],
   ['WordsPage', WordsPage, 'Words'],
   ['MorePage', MorePage, 'More'],
 ] as const)('%s', (_name, Page, label) => {

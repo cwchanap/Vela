@@ -1,11 +1,303 @@
 <template>
-  <q-page class="flex flex-center">
-    <div class="text-center q-pa-xl">
-      <q-icon name="repeat" size="48px" color="primary" />
-      <h2 class="text-h5 text-weight-medium q-mt-md">Review</h2>
-      <p class="text-body2 text-grey-6">Coming soon</p>
-    </div>
+  <q-page class="q-pa-lg review-page">
+    <section class="review" aria-labelledby="review-heading">
+      <h1 id="review-heading" class="text-h5 text-weight-bold q-my-none">Review</h1>
+
+      <p v-if="sessionNotice" class="review__session q-my-md" role="status">
+        {{ sessionNotice }}
+      </p>
+
+      <div
+        v-if="deckStatus === 'loading'"
+        role="status"
+        aria-live="polite"
+        class="review__loading text-center q-py-xl"
+      >
+        <q-spinner size="40px" color="primary" />
+        <p class="q-mt-md">Loading your review…</p>
+      </div>
+
+      <div v-else-if="deckStatus === 'empty'" class="review__empty">
+        <p class="q-my-md">No words available for review right now</p>
+        <q-btn
+          class="mobile-touch-target"
+          color="primary"
+          label="Back to Home"
+          data-testid="review-back-home"
+          @click="goHome"
+        />
+      </div>
+
+      <div v-else-if="deckStatus === 'readError'" role="alert" class="review__read-error">
+        <p class="q-my-md">Vela couldn't load your review. Check your connection and try again.</p>
+        <q-btn
+          class="mobile-touch-target"
+          color="primary"
+          label="Retry"
+          :disable="actionsDisabled"
+          data-testid="review-retry"
+          @click="retryRead"
+        />
+      </div>
+
+      <template v-else-if="run !== null">
+        <template v-if="run.phase === 'summary'">
+          <template v-if="summary !== null">
+            <h2 class="text-h6 text-weight-medium q-my-none">Review complete</h2>
+            <p class="q-my-md">Confirmed ratings: {{ summary.confirmed }}</p>
+            <ul class="review__summary-counts">
+              <li>Again: {{ summary.again }}</li>
+              <li>Hard: {{ summary.hard }}</li>
+              <li>Good: {{ summary.good }}</li>
+              <li>Easy: {{ summary.easy }}</li>
+            </ul>
+          </template>
+          <div class="review__actions">
+            <q-btn
+              class="mobile-touch-target"
+              color="primary"
+              label="Review again"
+              :disable="actionsDisabled"
+              data-testid="review-again"
+              @click="reviewAgain"
+            />
+            <q-btn
+              class="mobile-touch-target"
+              outline
+              label="Back to Home"
+              data-testid="review-back-home"
+              @click="goHome"
+            />
+          </div>
+        </template>
+
+        <template v-else-if="run.phase === 'stopped'">
+          <div role="alert" class="review__stopped">
+            <p class="q-my-md">
+              We couldn't confirm whether your last rating was saved. Start a new review when you're
+              connected. Saved ratings remain.
+            </p>
+          </div>
+          <p class="q-my-md">Confirmed ratings: {{ run.confirmed.length }}</p>
+          <div class="review__actions">
+            <q-btn
+              class="mobile-touch-target"
+              color="primary"
+              label="Review again"
+              :disable="actionsDisabled"
+              data-testid="review-again"
+              @click="reviewAgain"
+            />
+            <q-btn
+              class="mobile-touch-target"
+              outline
+              label="Back to Home"
+              data-testid="review-back-home"
+              @click="goHome"
+            />
+          </div>
+        </template>
+
+        <template v-else>
+          <p class="review__progress" aria-live="polite">
+            {{ run.index + 1 }} / {{ run.cards.length }}
+          </p>
+
+          <q-toggle
+            v-model="showFurigana"
+            label="Furigana"
+            color="primary"
+            dense
+            class="review__furigana-toggle"
+            data-testid="review-furigana-toggle"
+          />
+
+          <q-card v-if="card !== null" class="review__card q-my-md">
+            <q-card-section class="review__card-section text-center q-pa-lg">
+              <div class="review__word text-h4" lang="ja">
+                <ruby v-if="showRuby"
+                  >{{ card.japanese_word }}<rt>{{ reading }}</rt></ruby
+                >
+                <span v-else>{{ card.japanese_word }}</span>
+              </div>
+
+              <div
+                v-if="run.phase !== 'question'"
+                class="review__answer q-mt-lg"
+                data-testid="review-answer"
+              >
+                <p class="review__answer-label text-caption text-grey-7 q-my-none">Answer</p>
+                <p class="review__translation text-h6 q-my-sm">{{ card.english_translation }}</p>
+                <div class="review__reference text-body2 text-grey-7 q-mt-sm" lang="ja">
+                  <ruby v-if="showRuby"
+                    >{{ card.japanese_word }}<rt>{{ reading }}</rt></ruby
+                  >
+                  <span v-else>{{ card.japanese_word }}</span>
+                </div>
+              </div>
+
+              <q-btn
+                v-if="run.phase === 'question'"
+                class="mobile-touch-target q-mt-lg"
+                color="primary"
+                label="Reveal answer"
+                :disable="actionsDisabled"
+                data-testid="review-reveal"
+                @click="reveal"
+              />
+
+              <p v-if="run.phase === 'saving'" class="review__saving q-mt-md" role="status">
+                Saving…
+              </p>
+
+              <div
+                v-if="run.phase !== 'question'"
+                class="review__ratings q-mt-lg"
+                role="group"
+                aria-label="Rate your recall"
+              >
+                <q-btn
+                  class="mobile-touch-target review__rating"
+                  outline
+                  color="negative"
+                  label="Again"
+                  :disable="ratingActionsDisabled"
+                  data-testid="review-rate-again"
+                  @click="beginRating(RATING.AGAIN)"
+                />
+                <q-btn
+                  class="mobile-touch-target review__rating"
+                  outline
+                  color="warning"
+                  label="Hard"
+                  :disable="ratingActionsDisabled"
+                  data-testid="review-rate-hard"
+                  @click="beginRating(RATING.HARD)"
+                />
+                <q-btn
+                  class="mobile-touch-target review__rating"
+                  outline
+                  color="primary"
+                  label="Good"
+                  :disable="ratingActionsDisabled"
+                  data-testid="review-rate-good"
+                  @click="beginRating(RATING.GOOD)"
+                />
+                <q-btn
+                  class="mobile-touch-target review__rating"
+                  outline
+                  color="positive"
+                  label="Easy"
+                  :disable="ratingActionsDisabled"
+                  data-testid="review-rate-easy"
+                  @click="beginRating(RATING.EASY)"
+                />
+              </div>
+            </q-card-section>
+          </q-card>
+
+          <q-btn
+            class="mobile-touch-target q-mt-md"
+            flat
+            label="End session"
+            data-testid="review-end-session"
+            @click="goHome"
+          />
+        </template>
+      </template>
+    </section>
   </q-page>
 </template>
 
-<script setup lang="ts"></script>
+<script setup lang="ts">
+import { computed, inject } from 'vue';
+import { useRouter } from 'vue-router';
+import { SRS_QUALITY_RATINGS } from '@vela/common';
+import { selectReviewCard, selectReviewSummary } from '@/features/review/model';
+import { useOnlineSrsReview } from '@/features/review/useOnlineSrsReview';
+import { pushMobileRoute } from '@/router/mobile-navigation';
+import { MOBILE_AUTH_KEY } from '@/services/mobile-auth';
+import { MOBILE_SRS_SERVICE_KEY } from '@/services/mobile-services';
+
+const coordinator = inject(MOBILE_AUTH_KEY);
+const srsService = inject(MOBILE_SRS_SERVICE_KEY);
+if (!coordinator || !srsService) {
+  throw new Error('online_srs_review_dependencies_unavailable');
+}
+
+const router = useRouter();
+const {
+  sessionStatus,
+  deckStatus,
+  run,
+  showFurigana,
+  reveal,
+  beginRating,
+  retryRead,
+  reviewAgain,
+} = useOnlineSrsReview({ authState: coordinator.state, srsService });
+
+const RATING = SRS_QUALITY_RATINGS;
+
+const card = computed(() => (run.value === null ? null : selectReviewCard(run.value)));
+const summary = computed(() => (run.value === null ? null : selectReviewSummary(run.value)));
+const reading = computed(() => card.value?.hiragana ?? '');
+const showRuby = computed(() => showFurigana.value && reading.value !== '');
+const actionsDisabled = computed(() => sessionStatus.value.kind !== 'usable');
+const ratingActionsDisabled = computed(
+  () => actionsDisabled.value || run.value?.phase === 'saving',
+);
+
+const sessionNotice = computed(() => {
+  const status = sessionStatus.value;
+  if (status.kind === 'recovering') {
+    return 'Your session is recovering. Review actions are temporarily disabled.';
+  }
+  if (status.kind === 'unavailable') {
+    return 'Your session is unavailable. Sign in again to continue.';
+  }
+  return '';
+});
+
+function goHome(): void {
+  void pushMobileRoute(router, '/').catch((error: unknown) => {
+    console.error('Review navigation failed', error);
+  });
+}
+</script>
+
+<style scoped lang="scss">
+.review {
+  max-width: 680px;
+  margin: 0 auto;
+}
+
+.review__word,
+.review__translation,
+.review__reference {
+  overflow-wrap: break-word;
+}
+
+.review__summary-counts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.review__ratings {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.review__rating {
+  width: 100%;
+}
+
+.review__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+</style>
