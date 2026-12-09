@@ -28,6 +28,14 @@
                 : `${view.count} words are due for review.`
           }}
         </p>
+        <q-btn
+          v-if="view.kind === 'positive'"
+          class="mobile-touch-target"
+          color="primary"
+          label="Start Review"
+          data-testid="start-review"
+          @click="startReview"
+        />
         <p v-if="view.refreshing" role="status" aria-live="polite">Refreshing review count…</p>
       </template>
 
@@ -52,9 +60,12 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
+import { useRouter } from 'vue-router';
 import { selectDueReviewView } from '@/components/home/due-review-view';
 import { useDueReviewCount } from '@/composables/useDueReviewCount';
+import { pushMobileRoute } from '@/router/mobile-navigation';
 
+const router = useRouter();
 const dueReview = useDueReviewCount();
 const view = computed(() =>
   selectDueReviewView({
@@ -67,4 +78,10 @@ const view = computed(() =>
   }),
 );
 const retry = () => dueReview.retry();
+
+function startReview(): void {
+  void pushMobileRoute(router, '/review').catch((error: unknown) => {
+    console.error('Start Review navigation failed', error);
+  });
+}
 </script>
