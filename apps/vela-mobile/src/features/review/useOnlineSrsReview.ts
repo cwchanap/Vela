@@ -54,7 +54,9 @@ export type UseOnlineSrsReviewController = {
  * the first GET is deferred one microtask so a mid-publish `usable` tuple
  * (the coordinator flips `operation` to 'idle' before the retryable error
  * fields land) is rechecked against the settled session before dispatch.
- * Same-user transient recovery retains the run and any in-flight request
+ * Mid-publish `unavailable` tuples get the same settled-state recheck and
+ * are retired if unavailability is real. Same-user transient recovery retains
+ * the run and any in-flight request
  * while new actions stay gated on `usable`; terminal identity transitions
  * and unmount retire the generation and abort observation (aborting is not
  * rollback — a pending write may still commit server-side).
@@ -89,11 +91,12 @@ export function useOnlineSrsReview(
   //     sessionUsable flips (enterAuthenticated), and
   //   - {authenticated, idle, errorCode:set, retryAction:null} after
   //     enterSessionFailure assigns errorCode but before retryAction lands.
-  // Neither is a settled state: every authenticated-phase errorCode producer
-  // pairs retryAction non-null in the same applyState, and real sign-out runs
-  // through non-idle signingOut/cleaningUp operations or a non-authenticated
-  // phase. Treat them like same-user recovery: retain the run and let the
-  // next transition re-evaluate.
+  // Current authenticated-phase errorCode producers pair retryAction non-null
+  // in the same applyState, and real sign-out runs through non-idle
+  // signingOut/cleaningUp operations or a non-authenticated phase — but those
+  // are mobile-auth invariants this controller should not depend on. Treat
+  // these tuples as possibly transient: retain the run synchronously, recheck
+  // in a microtask, and retire if the settled selector still reports unavailable.
   function isTransientUsabilityBlip(): boolean {
     const state = options.authState;
     return (
@@ -116,6 +119,13 @@ export function useOnlineSrsReview(
     operationGeneration += 1;
     requestController?.abort();
     requestController = null;
+  }
+
+  function retireActiveSession(): void {
+    retireActiveRequest();
+    run.value = null;
+    deckStatus.value = 'loading';
+    activeUserId = null;
   }
 
   function applyOwnedTransition(
@@ -192,12 +202,15 @@ export function useOnlineSrsReview(
         return;
       }
       if (status.kind === 'unavailable' && isTransientUsabilityBlip()) {
+        const generation = operationGeneration;
+        queueMicrotask(() => {
+          if (!isCurrent(generation)) return;
+          if (sessionStatus.value.kind !== 'unavailable') return;
+          retireActiveSession();
+        });
         return;
       }
-      retireActiveRequest();
-      run.value = null;
-      deckStatus.value = 'loading';
-      activeUserId = null;
+      retireActiveSession();
     },
     { immediate: true, flush: 'sync' },
   );

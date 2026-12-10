@@ -8,7 +8,7 @@
       </p>
 
       <div
-        v-if="deckStatus === 'loading'"
+        v-if="deckStatus === 'loading' && sessionStatus.kind !== 'unavailable'"
         role="status"
         aria-live="polite"
         class="review__loading text-center q-py-xl"
