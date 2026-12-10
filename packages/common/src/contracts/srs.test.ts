@@ -118,6 +118,28 @@ describe('parseSrsDueCards', () => {
     expect(parseSrsDueCards({ items: [dueItem(null), dueItem(null)], total: 2 })).toEqual([]);
   });
 
+  it('skips a malformed vocabulary row and keeps usable siblings', () => {
+    const cards = parseSrsDueCards({
+      items: [
+        dueItem(dueVocabulary()),
+        dueItem(
+          dueVocabulary({
+            id: 'vocab-malformed',
+            japanese_word: undefined,
+            japanese: '',
+          }),
+        ),
+        dueItem(dueVocabulary({ id: 'vocab-2', japanese_word: '犬', english_translation: 'dog' })),
+      ],
+      total: 3,
+    });
+
+    expect(cards).toEqual([
+      { id: 'vocab-1', japanese_word: '猫', english_translation: 'cat', hiragana: 'ねこ' },
+      { id: 'vocab-2', japanese_word: '犬', english_translation: 'dog', hiragana: 'ねこ' },
+    ]);
+  });
+
   it.each([
     ['absent', { hiragana: undefined }],
     ['null', { hiragana: null }],
@@ -189,13 +211,13 @@ describe('parseSrsDueCards', () => {
     expect(card?.japanese_word).toBe('猫');
   });
 
-  it('rejects a malformed legacy field even when canonical wins', () => {
-    expect(() =>
+  it('skips a malformed legacy field even when canonical wins', () => {
+    expect(
       parseSrsDueCards({
         items: [dueItem(dueVocabulary({ japanese: 42 }))],
         total: 1,
       }),
-    ).toThrow('invalid_srs_due_cards');
+    ).toEqual([]);
   });
 
   it.each([
@@ -203,10 +225,8 @@ describe('parseSrsDueCards', () => {
     ['non-string legacy fallback', { japanese_word: '  ', japanese: 42 }],
     ['both fields blank', { japanese_word: ' ', japanese: '   ' }],
     ['neither field usable', { japanese_word: undefined, japanese: null }],
-  ])('rejects japanese resolution: %s', (_label, overrides) => {
-    expect(() =>
-      parseSrsDueCards({ items: [dueItem(dueVocabulary(overrides))], total: 1 }),
-    ).toThrow('invalid_srs_due_cards');
+  ])('skips japanese resolution: %s', (_label, overrides) => {
+    expect(parseSrsDueCards({ items: [dueItem(dueVocabulary(overrides))], total: 1 })).toEqual([]);
   });
 
   it('trims padded required fields', () => {
@@ -235,10 +255,10 @@ describe('parseSrsDueCards', () => {
     ['number', 42],
     ['object', { reading: 'ねこ' }],
     ['boolean', true],
-  ])('rejects %s hiragana', (_label, hiragana) => {
-    expect(() =>
-      parseSrsDueCards({ items: [dueItem(dueVocabulary({ hiragana }))], total: 1 }),
-    ).toThrow('invalid_srs_due_cards');
+  ])('skips %s hiragana', (_label, hiragana) => {
+    expect(parseSrsDueCards({ items: [dueItem(dueVocabulary({ hiragana }))], total: 1 })).toEqual(
+      [],
+    );
   });
 
   it.each([
@@ -246,10 +266,8 @@ describe('parseSrsDueCards', () => {
     ['empty japanese_word', { japanese_word: '' }],
     ['non-string english_translation', { english_translation: 7 }],
     ['missing id', { id: undefined }],
-  ])('rejects %s', (_label, overrides) => {
-    expect(() =>
-      parseSrsDueCards({ items: [dueItem(dueVocabulary(overrides))], total: 1 }),
-    ).toThrow('invalid_srs_due_cards');
+  ])('skips %s', (_label, overrides) => {
+    expect(parseSrsDueCards({ items: [dueItem(dueVocabulary(overrides))], total: 1 })).toEqual([]);
   });
 
   it.each([
@@ -267,15 +285,13 @@ describe('parseSrsDueCards', () => {
     ['number', 5],
     ['array', []],
     ['boolean', false],
-  ])('rejects malformed nonnull vocabulary: %s', (_label, vocabulary) => {
-    expect(() => parseSrsDueCards({ items: [dueItem(vocabulary)], total: 1 })).toThrow(
-      'invalid_srs_due_cards',
-    );
+  ])('skips malformed nonnull vocabulary: %s', (_label, vocabulary) => {
+    expect(parseSrsDueCards({ items: [dueItem(vocabulary)], total: 1 })).toEqual([]);
   });
 
-  it('rejects items without a vocabulary record', () => {
-    expect(() => parseSrsDueCards({ items: [{}], total: 1 })).toThrow('invalid_srs_due_cards');
-    expect(() => parseSrsDueCards({ items: [null], total: 1 })).toThrow('invalid_srs_due_cards');
+  it('skips items without a vocabulary record', () => {
+    expect(parseSrsDueCards({ items: [{}], total: 1 })).toEqual([]);
+    expect(parseSrsDueCards({ items: [null], total: 1 })).toEqual([]);
   });
 
   it('returns every usable card without deduplication or a cap', () => {
