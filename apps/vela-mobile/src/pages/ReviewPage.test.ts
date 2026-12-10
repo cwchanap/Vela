@@ -142,6 +142,8 @@ describe('ReviewPage', () => {
 
     expect(getDueCards).not.toHaveBeenCalled();
     expect(wrapper.text()).toContain('session is unavailable');
+    expect(wrapper.text()).not.toContain('Loading your review');
+    expect(wrapper.find('.review__loading').exists()).toBe(false);
 
     Object.assign(auth, usableAuthState());
     await flushPromises();

@@ -366,6 +366,41 @@ describe('useOnlineSrsReview', () => {
     expect(requireRun(controller).phase).toBe('question');
   });
 
+  it('retires the run after a same-user authenticated state settles unavailable', async () => {
+    const write = deferred<void>();
+    const { auth, srs, controller } = await loadDeck({ deck: deck(2) });
+    srs.recordReview.mockImplementation(() => write.promise);
+
+    controller.reveal();
+    controller.beginRating(RATING.GOOD);
+    expect(requireRun(controller).phase).toBe('saving');
+    const signal = srs.recordReview.mock.calls[0]?.[1]?.signal;
+
+    Object.assign(auth, {
+      phase: 'authenticated',
+      operation: 'idle',
+      sessionUsable: false,
+      errorCode: null,
+      retryAction: null,
+      notice: null,
+      user: { userId: 'user-1', email: null },
+    });
+
+    // The sync watcher may be observing a mid-publish blip, so retirement is
+    // rechecked and applied after the state settles.
+    expect(controller.run.value).not.toBeNull();
+    await flushPromises();
+
+    expect(controller.sessionStatus.value.kind).toBe('unavailable');
+    expect(controller.run.value).toBeNull();
+    expect(controller.deckStatus.value).toBe('loading');
+    expect(signal?.aborted).toBe(true);
+
+    write.resolve();
+    await flushPromises();
+    expect(controller.run.value).toBeNull();
+  });
+
   it('retires the run promptly on terminal sign-out after a retryable failure state', async () => {
     const write = deferred<void>();
     const { auth, srs, controller } = await loadDeck({ deck: deck(2) });

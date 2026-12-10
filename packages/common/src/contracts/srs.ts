@@ -100,9 +100,12 @@ function optionalCardString(value: unknown, field: string): string | undefined {
  * Parse the GET srs/due response into the usable review deck.
  *
  * Only the items array and each item's vocabulary object are consumed:
- * progress and total are ignored, null or malformed item rows are skipped,
- * and there is no ownership check, deduplication, or cap — the backend already
- * scopes and limits the rows.
+ * progress and total are ignored, explicit null vocabulary is skipped, and
+ * malformed fields in one vocabulary row skip only that row when usable
+ * siblings remain. Malformed item envelopes always throw; if no usable
+ * vocabulary row remains, the first row error throws instead of masquerading
+ * as an empty deck. There is no ownership check, deduplication, or cap — the
+ * backend already scopes and limits the rows.
  */
 export function parseSrsDueCards(value: unknown): SrsReviewCard[] {
   const root = srsDueCardReaders.requireRecord(value, 'root');
@@ -111,14 +114,15 @@ export function parseSrsDueCards(value: unknown): SrsReviewCard[] {
   }
 
   const cards: SrsReviewCard[] = [];
+  let firstRowError: TypeError | null = null;
   for (const [index, item] of root.items.entries()) {
-    try {
-      const itemRecord = srsDueCardReaders.requireRecord(item, `items[${index}]`);
-      const vocabulary = itemRecord.vocabulary;
-      if (vocabulary === null) continue;
+    const itemRecord = srsDueCardReaders.requireRecord(item, `items[${index}]`);
+    const vocabulary = itemRecord.vocabulary;
+    if (vocabulary === null) continue;
 
-      const field = `items[${index}].vocabulary`;
-      const record = srsDueCardReaders.requireRecord(vocabulary, field);
+    const field = `items[${index}].vocabulary`;
+    const record = srsDueCardReaders.requireRecord(vocabulary, field);
+    try {
       // Live rows may carry the word in legacy `japanese`; canonical
       // `japanese_word` wins and a blank canonical falls back, matching web
       // normalizeVocabulary precedence. Both candidates are validated before
@@ -146,7 +150,11 @@ export function parseSrsDueCards(value: unknown): SrsReviewCard[] {
       if (!(error instanceof TypeError) || !error.message.startsWith('invalid_srs_due_cards')) {
         throw error;
       }
+      firstRowError ??= error;
     }
+  }
+  if (cards.length === 0 && firstRowError !== null) {
+    throw firstRowError;
   }
   return cards;
 }

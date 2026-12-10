@@ -140,6 +140,19 @@ describe('parseSrsDueCards', () => {
     ]);
   });
 
+  it('rethrows the first row error when no vocabulary row is usable', () => {
+    expect(() =>
+      parseSrsDueCards({
+        items: [
+          dueItem(dueVocabulary({ id: '   ' })),
+          dueItem(null),
+          dueItem(dueVocabulary({ english_translation: 7 })),
+        ],
+        total: 3,
+      }),
+    ).toThrow('invalid_srs_due_cards_items[0].vocabulary.id');
+  });
+
   it.each([
     ['absent', { hiragana: undefined }],
     ['null', { hiragana: null }],
@@ -211,13 +224,13 @@ describe('parseSrsDueCards', () => {
     expect(card?.japanese_word).toBe('猫');
   });
 
-  it('skips a malformed legacy field even when canonical wins', () => {
-    expect(
+  it('rejects a malformed legacy field when no usable sibling exists', () => {
+    expect(() =>
       parseSrsDueCards({
         items: [dueItem(dueVocabulary({ japanese: 42 }))],
         total: 1,
       }),
-    ).toEqual([]);
+    ).toThrow('invalid_srs_due_cards_items[0].vocabulary.japanese');
   });
 
   it.each([
@@ -225,8 +238,10 @@ describe('parseSrsDueCards', () => {
     ['non-string legacy fallback', { japanese_word: '  ', japanese: 42 }],
     ['both fields blank', { japanese_word: ' ', japanese: '   ' }],
     ['neither field usable', { japanese_word: undefined, japanese: null }],
-  ])('skips japanese resolution: %s', (_label, overrides) => {
-    expect(parseSrsDueCards({ items: [dueItem(dueVocabulary(overrides))], total: 1 })).toEqual([]);
+  ])('rejects japanese resolution when no usable sibling exists: %s', (_label, overrides) => {
+    expect(() =>
+      parseSrsDueCards({ items: [dueItem(dueVocabulary(overrides))], total: 1 }),
+    ).toThrow('invalid_srs_due_cards');
   });
 
   it('trims padded required fields', () => {
@@ -255,10 +270,10 @@ describe('parseSrsDueCards', () => {
     ['number', 42],
     ['object', { reading: 'ねこ' }],
     ['boolean', true],
-  ])('skips %s hiragana', (_label, hiragana) => {
-    expect(parseSrsDueCards({ items: [dueItem(dueVocabulary({ hiragana }))], total: 1 })).toEqual(
-      [],
-    );
+  ])('rejects %s hiragana when no usable sibling exists', (_label, hiragana) => {
+    expect(() =>
+      parseSrsDueCards({ items: [dueItem(dueVocabulary({ hiragana }))], total: 1 }),
+    ).toThrow('invalid_srs_due_cards_items[0].vocabulary.hiragana');
   });
 
   it.each([
@@ -266,8 +281,10 @@ describe('parseSrsDueCards', () => {
     ['empty japanese_word', { japanese_word: '' }],
     ['non-string english_translation', { english_translation: 7 }],
     ['missing id', { id: undefined }],
-  ])('skips %s', (_label, overrides) => {
-    expect(parseSrsDueCards({ items: [dueItem(dueVocabulary(overrides))], total: 1 })).toEqual([]);
+  ])('rejects %s when no usable sibling exists', (_label, overrides) => {
+    expect(() =>
+      parseSrsDueCards({ items: [dueItem(dueVocabulary(overrides))], total: 1 }),
+    ).toThrow('invalid_srs_due_cards');
   });
 
   it.each([
@@ -285,13 +302,19 @@ describe('parseSrsDueCards', () => {
     ['number', 5],
     ['array', []],
     ['boolean', false],
-  ])('skips malformed nonnull vocabulary: %s', (_label, vocabulary) => {
-    expect(parseSrsDueCards({ items: [dueItem(vocabulary)], total: 1 })).toEqual([]);
+  ])('rejects malformed nonnull vocabulary: %s', (_label, vocabulary) => {
+    expect(() => parseSrsDueCards({ items: [dueItem(vocabulary)], total: 1 })).toThrow(
+      'invalid_srs_due_cards_items[0].vocabulary',
+    );
   });
 
-  it('skips items without a vocabulary record', () => {
-    expect(parseSrsDueCards({ items: [{}], total: 1 })).toEqual([]);
-    expect(parseSrsDueCards({ items: [null], total: 1 })).toEqual([]);
+  it('rejects malformed item wrappers', () => {
+    expect(() => parseSrsDueCards({ items: [{}], total: 1 })).toThrow(
+      'invalid_srs_due_cards_items[0].vocabulary',
+    );
+    expect(() => parseSrsDueCards({ items: [null], total: 1 })).toThrow(
+      'invalid_srs_due_cards_items[0]',
+    );
   });
 
   it('returns every usable card without deduplication or a cap', () => {
