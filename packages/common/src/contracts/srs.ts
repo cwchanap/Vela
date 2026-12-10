@@ -100,8 +100,8 @@ function optionalCardString(value: unknown, field: string): string | undefined {
  * Parse the GET srs/due response into the usable review deck.
  *
  * Only the items array and each item's vocabulary object are consumed:
- * progress and total are ignored, explicit null vocabulary is skipped, and
- * there is no ownership check, deduplication, or cap — the backend already
+ * progress and total are ignored, null or malformed item rows are skipped,
+ * and there is no ownership check, deduplication, or cap — the backend already
  * scopes and limits the rows.
  */
 export function parseSrsDueCards(value: unknown): SrsReviewCard[] {
@@ -112,35 +112,41 @@ export function parseSrsDueCards(value: unknown): SrsReviewCard[] {
 
   const cards: SrsReviewCard[] = [];
   for (const [index, item] of root.items.entries()) {
-    const itemRecord = srsDueCardReaders.requireRecord(item, `items[${index}]`);
-    const vocabulary = itemRecord.vocabulary;
-    if (vocabulary === null) continue;
+    try {
+      const itemRecord = srsDueCardReaders.requireRecord(item, `items[${index}]`);
+      const vocabulary = itemRecord.vocabulary;
+      if (vocabulary === null) continue;
 
-    const field = `items[${index}].vocabulary`;
-    const record = srsDueCardReaders.requireRecord(vocabulary, field);
-    // Live rows may carry the word in legacy `japanese`; canonical
-    // `japanese_word` wins and a blank canonical falls back, matching web
-    // normalizeVocabulary precedence. Both candidates are validated before
-    // selection so a malformed non-string rejects even when it would lose.
-    const canonicalWord = optionalCardString(record.japanese_word, `${field}.japanese_word`);
-    const legacyWord = optionalCardString(record.japanese, `${field}.japanese`);
-    const japaneseWord = canonicalWord ?? legacyWord;
-    if (japaneseWord === undefined) {
-      throw new TypeError(`invalid_srs_due_cards_${field}.japanese_word`);
+      const field = `items[${index}].vocabulary`;
+      const record = srsDueCardReaders.requireRecord(vocabulary, field);
+      // Live rows may carry the word in legacy `japanese`; canonical
+      // `japanese_word` wins and a blank canonical falls back, matching web
+      // normalizeVocabulary precedence. Both candidates are validated before
+      // selection so a malformed non-string invalidates the row even when it would lose.
+      const canonicalWord = optionalCardString(record.japanese_word, `${field}.japanese_word`);
+      const legacyWord = optionalCardString(record.japanese, `${field}.japanese`);
+      const japaneseWord = canonicalWord ?? legacyWord;
+      if (japaneseWord === undefined) {
+        throw new TypeError(`invalid_srs_due_cards_${field}.japanese_word`);
+      }
+      const card: SrsReviewCard = {
+        id: requiredCardString(record.id, `${field}.id`),
+        japanese_word: japaneseWord,
+        english_translation: requiredCardString(
+          record.english_translation,
+          `${field}.english_translation`,
+        ),
+      };
+      const hiragana = optionalCardString(record.hiragana, `${field}.hiragana`);
+      if (hiragana !== undefined) {
+        card.hiragana = hiragana;
+      }
+      cards.push(card);
+    } catch (error) {
+      if (!(error instanceof TypeError) || !error.message.startsWith('invalid_srs_due_cards')) {
+        throw error;
+      }
     }
-    const card: SrsReviewCard = {
-      id: requiredCardString(record.id, `${field}.id`),
-      japanese_word: japaneseWord,
-      english_translation: requiredCardString(
-        record.english_translation,
-        `${field}.english_translation`,
-      ),
-    };
-    const hiragana = optionalCardString(record.hiragana, `${field}.hiragana`);
-    if (hiragana !== undefined) {
-      card.hiragana = hiragana;
-    }
-    cards.push(card);
   }
   return cards;
 }
