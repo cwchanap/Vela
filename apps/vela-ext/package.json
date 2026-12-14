@@ -22,7 +22,7 @@
     "postinstall": "wxt prepare"
   },
   "dependencies": {
-    "@tanstack/vue-query": "^5.108.5",
+    "@tanstack/vue-query": "^5.108.7",
     "@vela/common": "workspace:*",
     "vue": "^3.5.47"
   },
@@ -36,7 +36,7 @@
     "prettier": "^3.10.2",
     "typescript": "^5.9.2",
     "vitest": "^5.1.2",
-    "vue-tsc": "^3.4.0",
+    "vue-tsc": "^3.4.1",
     "wxt": "^0.21.5"
   }
 }
