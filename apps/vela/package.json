@@ -36,7 +36,7 @@
     "dompurify": "^3.5.1",
     "marked": "^18.4.0",
     "path-browserify": "^1.0.1",
-    "pinia": "^2.1.7",
+    "pinia": "^4.1.0",
     "quasar": "^2.36.0",
     "vue": "^3.5.47",
     "vue-router": "^5.6.1",
