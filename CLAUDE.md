@@ -148,7 +148,7 @@ In development, `quasar.config.ts` proxies all `/api/*` requests from port 9000 
 
 ### Database
 
-- **DynamoDB**: 8 tables for all current application data (profiles, vocabulary, sentences, game sessions, daily progress, chat history, saved sentences, TTS settings)
+- **DynamoDB**: 11 tables for all current application data (profiles, vocabulary, sentences, game sessions, daily progress, chat history, chat threads, saved sentences, TTS settings, LLM credentials, user vocabulary progress), defined in `packages/cdk/lib/database-stack.ts`
 - **Aurora DSQL**: PostgreSQL-compatible serverless cluster in private VPC subnet — the target relational DB for future SQL workloads (migration in progress)
 
 ### Infrastructure stacks (packages/cdk/)
