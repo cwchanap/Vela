@@ -28,25 +28,25 @@
     "clean": "rm -rf dist .quasar"
   },
   "dependencies": {
-    "@tanstack/vue-query": "^5.108.5",
+    "@tanstack/vue-query": "^5.108.8",
     "@quasar/extras": "^2.1.0",
     "@vela/common": "workspace:*",
     "quasar": "^2.36.0",
-    "vue": "^3.5.47",
-    "vue-router": "^5.6.1"
+    "vue": "^3.5.48",
+    "vue-router": "^5.7.5"
   },
   "devDependencies": {
     "@quasar/app-vite": "^3.10.4",
     "@quasar/vite-plugin": "^2.0.2",
-    "@types/node": "^26.6.11",
-    "@vitejs/plugin-vue": "^6.1.1",
+    "@types/node": "^26.6.12",
+    "@vitejs/plugin-vue": "^6.1.2",
     "@vitest/coverage-v8": "^5.1.2",
     "@vue/test-utils": "^2.6.0",
     "ci-info": "^4.4.0",
-    "jsdom": "^31.0.1",
+    "jsdom": "^31.3.0",
     "typescript": "~5.6.3",
     "vitest": "^5.1.2",
-    "vue-tsc": "^3.4.0"
+    "vue-tsc": "^3.4.3"
   },
   "engines": {
     "node": "^30 || ^28 || ^26 || ^24 || ^22.22.0",
