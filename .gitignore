@@ -73,11 +73,22 @@ apps/vela-mobile/docs/evidence/hpa-210/
 # Keep raw output under verification-output/, .artifacts/, or a ticket's local-raw/ directory.
 /verification-output/
 /apps/vela-mobile/docs/evidence/hpa-*/local-raw/
-# Also cover legacy safe-area captures across mobile verification tickets.
-/apps/vela-mobile/docs/evidence/hpa-*/**/safe-area-*.png
-/apps/vela-mobile/docs/evidence/hpa-*/**/safe-area-*.jpg
-/apps/vela-mobile/docs/evidence/hpa-*/**/safe-area-*.jpeg
-/apps/vela-mobile/docs/evidence/hpa-*/**/safe-area-*.webp
-!/apps/vela-mobile/docs/evidence/hpa-*/retained/**
-!/apps/vela-mobile/docs/evidence/hpa-209/safe-area-always-headerless-portrait.png
-!/apps/vela-mobile/docs/evidence/hpa-209/safe-area-never-headerless-portrait.png
+# Verification images stay local across all evidence tickets and formats.
+/apps/vela-mobile/docs/evidence/**/*.png
+/apps/vela-mobile/docs/evidence/**/*.jpg
+/apps/vela-mobile/docs/evidence/**/*.jpeg
+/apps/vela-mobile/docs/evidence/**/*.webp
+/apps/vela-mobile/docs/evidence/**/*.gif
+/apps/vela-mobile/docs/evidence/**/*.bmp
+/apps/vela-mobile/docs/evidence/**/*.avif
+/apps/vela-mobile/docs/evidence/**/*.tif
+/apps/vela-mobile/docs/evidence/**/*.tiff
+/apps/vela-mobile/docs/evidence/**/*.PNG
+/apps/vela-mobile/docs/evidence/**/*.JPG
+/apps/vela-mobile/docs/evidence/**/*.JPEG
+/apps/vela-mobile/docs/evidence/**/*.WEBP
+/apps/vela-mobile/docs/evidence/**/*.GIF
+/apps/vela-mobile/docs/evidence/**/*.BMP
+/apps/vela-mobile/docs/evidence/**/*.AVIF
+/apps/vela-mobile/docs/evidence/**/*.TIF
+/apps/vela-mobile/docs/evidence/**/*.TIFF
