@@ -79,7 +79,7 @@
         "@hono/zod-validator": "^0.9.1",
         "@vela/common": "workspace:*",
         "aws-jwt-verify": "^5.2.1",
-        "hono": "^4.13.23",
+        "hono": "^5.0.1",
         "openai": "7.71.0",
         "pg": "8.23.1",
         "ws": "^8.23.1",
@@ -146,7 +146,7 @@
         "@aws-sdk/client-dynamodb": "^3.1185.0",
         "@aws-sdk/lib-dynamodb": "^3.1185.0",
         "@hono/zod-validator": "^0.9.1",
-        "hono": "^4.13.23",
+        "hono": "^5.0.1",
         "zod": "^4.6.7",
       },
       "devDependencies": {
@@ -1138,7 +1138,7 @@
 
     "hasown": ["hasown@2.0.2", "", { "dependencies": { "function-bind": "^1.1.2" } }, "sha512-0hJU9SCPvmMzIBdZFqNPXWa6dqh7WdH0cII9y+CyS8rG3nL48Bclra9HmKhVVUHyPWNH5Y7xDwAB7bfgSjkUMQ=="],
 
-    "hono": ["hono@4.13.23", "", {}, "sha512-OS90dj7dcsftEEWCOef8jRbnHE5lbrOq0hNRqjSyPsOnaGZvvfof1KS05hQNb4kUOCfDq1mG3PmHoX37DMnHQg=="],
+    "hono": ["hono@5.0.1", "", {}, "sha512-siurwv4W+0FS3eK2HSrvq01HB3HPC4dQCKtjiKVArZfCFgZldKjAqjrSJwjGTFY3oDjOrholT29hcV/VzMiiWw=="],
 
     "hookable": ["hookable@6.1.2", "", {}, "sha512-+abwxtiEA52GCVIsQqut3S/uKTbUwYIp4Pe/vv+6py5XiXBCqMZHg6pA6Y5qhgLSEys0/cYuPbO0z1QFj5ZCmg=="],
 
