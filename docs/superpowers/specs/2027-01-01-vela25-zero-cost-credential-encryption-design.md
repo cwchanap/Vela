@@ -1,7 +1,7 @@
 # VELA-25 — Zero-cost credential encryption design
 
 Date: 2027-01-01
-Status: proposed; nothing implemented yet
+Status: proposed, revised after [design review](https://github.com/cwchanap/Vela/pull/135#pullrequestreview-6585897634); nothing implemented yet
 Plane: VELA-25, "Cut AWS bill to ~$0: replace KMS key and drop unused Secrets Manager secret" (formerly [HPA-1156](https://linear.app/cwchanap/issue/HPA-1156))
 Companion: [implementation plan](../plans/2027-01-01-vela25-zero-cost-credential-encryption.md)
 
@@ -44,10 +44,11 @@ GitHub secret CREDENTIALS_MASTER_KEY
 
 `credentials.ts` keeps its three exported functions and their signatures, so the LLM, dictionary and TTS routes keep the same calls. Only the internals change.
 
-- **Cipher:** AES-256-GCM from `node:crypto`. No new dependency.
+- **Cipher:** AES-256-GCM from `node:crypto`, with the tag length fixed at 16 bytes for both encryption and decryption. No new dependency.
 - **Stored value:** random 12-byte nonce, then the 16-byte tag, then the ciphertext, in the existing binary field. There is no version byte, because there is only one format.
-- **Binding:** app, user, purpose and provider are authenticated as associated data, in a fixed unambiguous order. This replaces the KMS encryption context. A value copied to another user, purpose or provider fails to decrypt.
-- **Master key format:** 64 hexadecimal characters (32 bytes), generated with `openssl rand -hex 32`. Hex avoids the `=` padding of base64 inside CDK's `Name=Value` parameter syntax.
+- **Minimum length:** decryption rejects stored values shorter than 29 bytes (nonce, tag and at least one byte of ciphertext) and fails closed with 503.
+- **Binding:** the associated data is the UTF-8 bytes of `JSON.stringify(['vela', userId, purpose, provider])`. This replaces the KMS encryption context, and a value copied to another user, purpose or provider fails to decrypt. The encoding is fixed here because changing it later would make every stored key unreadable. JSON also avoids the ambiguity of joining the parts with a delimiter.
+- **Master key format:** 64 hexadecimal characters (32 bytes), generated with `openssl rand -hex 32`. The trimmed value must match `/^[0-9a-fA-F]{64}$/` before it is decoded, because Node silently truncates invalid hex. Hex also avoids the `=` padding of base64 inside CDK's `Name=Value` parameter syntax.
 - **Failure:** the key is read and validated when it is used. A missing or malformed key makes credential operations return the existing 503, and the rest of the API keeps working. There is no plaintext fallback.
 
 The master key stays out of the Hono `Env` object. Routes never need it, and the current KMS entry there is unused.
@@ -55,7 +56,7 @@ The master key stays out of the Hono `Env` object. Routes never need it, and the
 ### 3.2 Infrastructure
 
 - **AuthStack:** remove the secret and `GOOGLE_OAUTH_CLIENT_SECRET_NAME`. Keep the deploy parameter and the Cognito provider as they are.
-- **ApiStack:** add the NoEcho parameter, pass it to the Lambda, and remove the KMS grant and ARN. Local synth reuses `ALLOW_LOCAL_OAUTH_PLACEHOLDERS`. Its placeholder is deliberately not a valid key, so a mistaken deploy fails closed.
+- **ApiStack:** add the NoEcho parameter, pass it to the Lambda, and remove the KMS grant and ARN. The parameter carries `allowedPattern: '^[0-9a-fA-F]{64}$'` and a clear constraint message, so CloudFormation also rejects a bad key in a manual deploy. Local synth with `ALLOW_LOCAL_OAUTH_PLACEHOLDERS=true` drops the pattern and uses a placeholder that is deliberately not a valid key, so a mistaken deploy still fails closed.
 - **DatabaseStack:** remove the `CredentialsKmsKeyArn` output and the public key property. Keep the key itself and its cross-stack export for this deploy.
 - **Deploy workflow:** extend the existing validation step to reject a missing or malformed master key before any stack changes.
 
@@ -69,12 +70,12 @@ Checked on 2027-01-01 against the repository's CDK version: `exportValue` synthe
 
 One implementation PR, continued on this planning PR. The owner approved one exception on 2026-12-18: a small cleanup PR after the deploy, which removes the leftover KMS key and export from the stack.
 
-Both paid resources use `RETAIN`, so a deploy only detaches or keeps them. Billing stops after two irreversible account actions, which need the owner's explicit approval at that time:
+Both paid resources use `RETAIN`, so CloudFormation only detaches them. Each one is detached from its stack first and deleted from the account second:
 
-1. Force-delete the Secrets Manager secret.
-2. Schedule the KMS key for deletion with the 7-day minimum window.
+1. This PR's deploy detaches the Secrets Manager secret. Then force-delete it.
+2. The cleanup PR's deploy detaches the KMS key and its export. Then schedule the key for deletion with the 7-day minimum window.
 
-Deploy the cleanup PR before that 7-day window ends. This avoids a later DatabaseStack update trying to read the ARN of a key that no longer exists.
+Both deletions are irreversible and need the owner's explicit approval at that time. Detaching the key first costs about $0.03 for each day of waiting, and no stack ever refers to a deleted key.
 
 ## 5. Trade-offs and risks
 
