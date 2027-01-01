@@ -23,7 +23,7 @@ env:
 
 jobs:
   mocked-settings:
-    if: ${{ github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base != null }}
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.draft == false && (github.event.action != 'edited' || github.event.changes.base != null)) }}
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
