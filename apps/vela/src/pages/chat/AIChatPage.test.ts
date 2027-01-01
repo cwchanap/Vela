@@ -1681,7 +1681,7 @@ describe('AIChatPage', () => {
       // Captured (not rethrown inside finally) so a drain timeout can be
       // reported alongside the test failure instead of masking it.
       let failure: { readonly error: unknown } | undefined;
-      let drainTimedOut = false;
+      let drainTimedOut: boolean;
       try {
         await openThreadMenu();
         await wrapper.find('[data-testid="llm-chat-delete-thread"]').trigger('click');

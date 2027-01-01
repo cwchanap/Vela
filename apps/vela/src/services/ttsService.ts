@@ -160,7 +160,7 @@ export async function generatePronunciation(
 
     if (!response.ok) {
       const statusMessage = `Failed to generate pronunciation (status: ${response.status})`;
-      let errorMessage = statusMessage;
+      let errorMessage: string;
       try {
         const responseText = await response.text();
         if (responseText) {
