@@ -1,7 +1,7 @@
 # VELA-25 — Zero-cost credential encryption design
 
 Date: 2027-01-01
-Status: proposed, revised after [design review](https://github.com/cwchanap/Vela/pull/135#pullrequestreview-6585897634); nothing implemented yet
+Status: proposed, revised after [design review](https://github.com/cwchanap/Vela/pull/135#pullrequestreview-6585897634) and [follow-up review](https://github.com/cwchanap/Vela/pull/135#pullrequestreview-6586051072); nothing implemented yet
 Plane: VELA-25, "Cut AWS bill to ~$0: replace KMS key and drop unused Secrets Manager secret" (formerly [HPA-1156](https://linear.app/cwchanap/issue/HPA-1156))
 Companion: [implementation plan](../plans/2027-01-01-vela25-zero-cost-credential-encryption.md)
 
@@ -51,6 +51,18 @@ GitHub secret CREDENTIALS_MASTER_KEY
 - **Master key format:** 64 hexadecimal characters (32 bytes), generated with `openssl rand -hex 32`. The trimmed value must match `/^[0-9a-fA-F]{64}$/` before it is decoded, because Node silently truncates invalid hex. Hex also avoids the `=` padding of base64 inside CDK's `Name=Value` parameter syntax.
 - **Failure:** the key is read and validated when it is used. A missing or malformed key makes credential operations return the existing 503, and the rest of the API keeps working. There is no plaintext fallback.
 
+**Fixed test value.** This example was produced with a separate implementation (Python `cryptography`) and decrypts correctly with Node. It catches a change to the layout or associated data that a round-trip test would miss.
+
+| Input | Value |
+| --- | --- |
+| Master key (hex) | `000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f` |
+| Nonce (hex) | `000102030405060708090a0b` |
+| Context | user `user-a`, purpose `llm`, provider `openai` |
+| API key | `synthetic-key-é` |
+| Stored value (hex) | `000102030405060708090a0bb8a4e6d6ac626804dabbdc866b43398a347bb86fad80b672ee6cfceec8c4bbc4` |
+
+The fixed nonce is for this example only. Production always uses a random one.
+
 The master key stays out of the Hono `Env` object. Routes never need it, and the current KMS entry there is unused.
 
 ### 3.2 Infrastructure
@@ -86,6 +98,7 @@ Both deletions are irreversible and need the owner's explicit approval at that t
 | The CloudTrail record of each decrypt is lost | Accepted. |
 | A key is saved before the release | It becomes unreadable. Recount stored keys just before merge and report any that need re-entry. |
 | The release is reverted after deploy | Recreating the secret would collide with the retained one of the same name, and newly saved keys would not decrypt with KMS. Fix forward instead. |
+| A local API with its own master key writes to the deployed tables, whose names are the defaults | The Lambda could not read those rows. The local setup docs pair a generated key with DynamoDB Local or separate tables. |
 | [PR #134](https://github.com/cwchanap/Vela/pull/134) also edits `apps/vela-api/package.json` and `bun.lock` | Merge it first, or regenerate the lockfile after syncing with main. |
 
 ## 6. Alternatives rejected
