@@ -43,7 +43,9 @@ function loadOutputs(outputsPath: string, raw: string): Record<string, string> {
     data = JSON.parse(raw) as OutputEntry[];
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Unable to parse cdk-outputs.json at ${outputsPath}: ${message}`);
+    throw new Error(`Unable to parse cdk-outputs.json at ${outputsPath}: ${message}`, {
+      cause: error,
+    });
   }
 
   if (!Array.isArray(data)) {
@@ -137,8 +139,10 @@ export async function verifyDeployedConfig(options: VerifyOptions): Promise<Depl
     let raw: string;
     try {
       raw = await readFile(options.cdkOutputsPath, 'utf8');
-    } catch {
-      throw new Error(`Unable to read cdk-outputs.json at ${options.cdkOutputsPath}`);
+    } catch (error) {
+      throw new Error(`Unable to read cdk-outputs.json at ${options.cdkOutputsPath}`, {
+        cause: error,
+      });
     }
     outputs = loadOutputs(options.cdkOutputsPath, raw);
   }
@@ -147,7 +151,7 @@ export async function verifyDeployedConfig(options: VerifyOptions): Promise<Depl
     for (const [field, cdkKey] of Object.entries(CDK_OUTPUT_KEYS)) {
       const expected = outputs[cdkKey];
       const actualValue = (actual as Record<string, unknown>)[field];
-      let matches = false;
+      let matches: boolean;
       if (field === 'mobileApiUrl') {
         const expectedUrl = normalizeMobileApiUrl(expected);
         matches =

@@ -91,7 +91,7 @@ export async function refreshAccessToken(): Promise<string> {
     // Refresh failed, clear auth data
     console.error('Token refresh error:', error);
     await clearAuthData();
-    throw new Error('Session expired. Please log in again.');
+    throw new Error('Session expired. Please log in again.', { cause: error });
   }
 }
 
@@ -139,7 +139,7 @@ export async function refreshIdToken(): Promise<string> {
     // Only clear auth data for network/API errors, not for missing ID token
     console.error('Token refresh error:', error);
     await clearAuthData();
-    throw new Error('Session expired. Please log in again.');
+    throw new Error('Session expired. Please log in again.', { cause: error });
   }
 
   // Check for ID token outside the try-catch to avoid clearing auth data on missing token
