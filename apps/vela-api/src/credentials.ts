@@ -1,4 +1,4 @@
-import { KMSClient, EncryptCommand, DecryptCommand } from '@aws-sdk/client-kms';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import type { LlmProvider } from '@vela/common/contracts/llm';
 import type { TtsProvider } from '@vela/common/contracts/tts';
 import { llmCredentials } from './dynamodb';
@@ -17,45 +17,30 @@ export class CredentialValidationError extends Error {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const MAX_API_KEY_BYTES = 4096;
+const NONCE_BYTES = 12;
+const TAG_BYTES = 16;
+const MIN_STORED_BYTES = NONCE_BYTES + TAG_BYTES + 1;
+const MASTER_KEY_HEX_PATTERN = /^[0-9a-fA-F]{64}$/;
 
-let kmsClient: KMSClient | null = null;
-
-function kmsRegionFromArn(keyArn: string): string | undefined {
-  const match = /^arn:[^:]+:kms:([^:]+):/.exec(keyArn);
-  return match?.[1];
-}
-
-function getKmsClient(): KMSClient {
-  // Constructing the client lazily keeps module import side-effect free and
-  // allows tests/Lambda to supply AWS configuration before first use.
-  if (!kmsClient) {
-    // The key ARN is authoritative for the local .env that sets DDB_REGION but
-    // leaves AWS_REGION unset; a mismatched default region would fail every
-    // credential save.
-    const region = kmsRegionFromArn(getKmsKeyArn()) ?? process.env.AWS_REGION ?? 'us-east-1';
-    kmsClient = new KMSClient({ region });
-  }
-  return kmsClient;
-}
-
-function getKmsKeyArn(): string {
+function getMasterKey(): Buffer {
   // Read at call time: local development loads .env after static imports, and
-  // Lambda supplies the value in the execution environment. Never fall back to
-  // plaintext when the key identity is absent.
-  const keyArn = process.env.CREDENTIALS_KMS_KEY_ARN?.trim();
-  if (!keyArn) {
-    throw new Error('Credential KMS key is not configured');
+  // Lambda supplies the value in the execution environment. Validate strictly
+  // before decoding because Node silently truncates invalid hex.
+  const raw = process.env.CREDENTIALS_MASTER_KEY?.trim();
+  if (!raw) {
+    throw new Error('Credential master key is not configured');
   }
-  return keyArn;
+  if (!MASTER_KEY_HEX_PATTERN.test(raw)) {
+    throw new Error('Credential master key must be 64 hexadecimal characters');
+  }
+  return Buffer.from(raw, 'hex');
 }
 
-function encryptionContext(context: CredentialContext): Record<string, string> {
-  return {
-    app: 'vela',
-    userId: context.userId,
-    purpose: context.purpose,
-    provider: context.provider,
-  };
+function associatedData(context: CredentialContext): Buffer {
+  return Buffer.from(
+    JSON.stringify(['vela', context.userId, context.purpose, context.provider]),
+    'utf8',
+  );
 }
 
 function validateAndEncodeApiKey(apiKey: string): Uint8Array {
@@ -72,36 +57,35 @@ export async function encryptApiKey(
   apiKey: string,
 ): Promise<Uint8Array> {
   const plaintext = validateAndEncodeApiKey(apiKey);
-  const keyArn = getKmsKeyArn();
-  const response = await getKmsClient().send(
-    new EncryptCommand({
-      KeyId: keyArn,
-      Plaintext: plaintext,
-      EncryptionContext: encryptionContext(context),
-    }),
-  );
-  if (!response.CiphertextBlob || response.CiphertextBlob.byteLength === 0) {
-    throw new Error('KMS encryption did not return ciphertext');
-  }
-  return response.CiphertextBlob;
+  const key = getMasterKey();
+  const nonce = randomBytes(NONCE_BYTES);
+  const cipher = createCipheriv('aes-256-gcm', key, nonce, { authTagLength: TAG_BYTES });
+  cipher.setAAD(associatedData(context));
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const stored = new Uint8Array(NONCE_BYTES + TAG_BYTES + ciphertext.byteLength);
+  stored.set(nonce, 0);
+  stored.set(tag, NONCE_BYTES);
+  stored.set(ciphertext, NONCE_BYTES + TAG_BYTES);
+  return stored;
 }
 
 export async function decryptApiKey(
   context: CredentialContext,
-  ciphertext: Uint8Array,
+  stored: Uint8Array,
 ): Promise<string> {
-  const keyArn = getKmsKeyArn();
-  const response = await getKmsClient().send(
-    new DecryptCommand({
-      KeyId: keyArn,
-      CiphertextBlob: ciphertext,
-      EncryptionContext: encryptionContext(context),
-    }),
-  );
-  if (!response.Plaintext || response.Plaintext.byteLength === 0) {
-    throw new Error('KMS decryption did not return plaintext');
+  const key = getMasterKey();
+  if (stored.byteLength < MIN_STORED_BYTES) {
+    throw new Error('Stored credential ciphertext is too short');
   }
-  return decoder.decode(response.Plaintext);
+  const nonce = stored.subarray(0, NONCE_BYTES);
+  const tag = stored.subarray(NONCE_BYTES, NONCE_BYTES + TAG_BYTES);
+  const ciphertext = stored.subarray(NONCE_BYTES + TAG_BYTES);
+  const decipher = createDecipheriv('aes-256-gcm', key, nonce, { authTagLength: TAG_BYTES });
+  decipher.setAAD(associatedData(context));
+  decipher.setAuthTag(tag);
+  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return decoder.decode(plaintext);
 }
 
 function isBinaryCiphertext(value: unknown): value is Uint8Array {
@@ -110,7 +94,7 @@ function isBinaryCiphertext(value: unknown): value is Uint8Array {
 
 /**
  * Resolve a stored LLM credential to plaintext, re-checking the revocation
- * fence after KMS decrypt. A confirmed removal that lands between the record
+ * fence after decrypt. A confirmed removal that lands between the record
  * read and decrypt must not hand out the superseded plaintext.
  */
 export async function resolveLlmApiKey(

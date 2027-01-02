@@ -286,7 +286,7 @@ const createTTSRoute = (env: Env) => {
       }
 
       // The fence value captured with the settings snapshot; a corrupt value
-      // fails closed before any KMS call.
+      // fails closed before any decrypt call.
       let snapshotGeneration: RevocationGeneration;
       try {
         snapshotGeneration = storedRevocationGeneration(settings);
@@ -305,12 +305,12 @@ const createTTSRoute = (env: Env) => {
           settings.encrypted_api_key,
         );
       } catch (error) {
-        console.error('TTS credential decrypt failed', sanitizeError(error, 'credential_kms'));
+        console.error('TTS credential decrypt failed', sanitizeError(error, 'credential_crypto'));
         return c.json(CREDENTIAL_SERVICE_ERROR, 503);
       }
 
       // Re-check the revocation fence after decrypt: a confirmed removal that
-      // landed while KMS ran must not hand the superseded plaintext to a
+      // landed while decrypt ran must not hand the superseded plaintext to a
       // provider. Rotation keeps the generation, so only removal trips this.
       let currentGeneration: RevocationGeneration;
       try {
@@ -551,7 +551,7 @@ const createTTSRoute = (env: Env) => {
               400,
             );
           }
-          console.error('TTS credential encrypt failed', sanitizeError(error, 'credential_kms'));
+          console.error('TTS credential encrypt failed', sanitizeError(error, 'credential_crypto'));
           return c.json({ ...CREDENTIAL_SERVICE_ERROR, mutationOutcome: 'not_started' }, 503);
         }
 
@@ -596,7 +596,7 @@ const createTTSRoute = (env: Env) => {
         // rejection as a missing-key error. A corrupt fence matches no
         // representable generation, and the conditional write below could not
         // commit against it anyway.
-        let fenceCurrent = false;
+        let fenceCurrent: boolean;
         try {
           fenceCurrent = storedRevocationGeneration(existing) === expectedGeneration;
         } catch (error) {

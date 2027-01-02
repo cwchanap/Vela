@@ -67,17 +67,15 @@ describe('buildEnv', () => {
     expect(env.COGNITO_MOBILE_CLIENT_ID).toBe('mobile-client-id');
   });
 
-  test('passes credential table and KMS key configuration through', () => {
+  test('passes credential table through without exposing encryption keys on Env', () => {
     process.env.LLM_CREDENTIALS_TABLE_NAME = 'vela-llm-credentials';
-    process.env.CREDENTIALS_KMS_KEY_ARN =
-      'arn:aws:kms:us-east-1:123456789012:key/test-credentials-key';
+    process.env.CREDENTIALS_MASTER_KEY = '00'.repeat(32);
 
     const env = buildEnv();
 
     expect(env.LLM_CREDENTIALS_TABLE_NAME).toBe('vela-llm-credentials');
-    expect(env.CREDENTIALS_KMS_KEY_ARN).toBe(
-      'arn:aws:kms:us-east-1:123456789012:key/test-credentials-key',
-    );
+    expect(env).not.toHaveProperty('CREDENTIALS_KMS_KEY_ARN');
+    expect(env).not.toHaveProperty('CREDENTIALS_MASTER_KEY');
   });
 
   test('passes web and optional mobile client IDs separately to auth initialization', async () => {
