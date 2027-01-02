@@ -17,24 +17,14 @@ if (process.env.NODE_ENV === 'development') {
   try {
     const apiEnvPath = resolve(process.cwd(), 'apps/vela-api/.env');
     const rootEnvPath = resolve(process.cwd(), '.env');
-    const usingApiEnv = existsSync(apiEnvPath);
-    const envPath = usingApiEnv ? apiEnvPath : rootEnvPath;
+    const envPath = existsSync(apiEnvPath) ? apiEnvPath : rootEnvPath;
     const fileEnv = readEnvFile(envPath);
-    // Bun auto-loads <cwd>/.env before JS executes. When running from the repo
-    // root with apps/vela-api/.env present, allow app-specific values to
-    // override keys that still match the root .env default so a local master
-    // key is not paired with a root-file table name or endpoint. Explicit shell
-    // overrides that differ from the root file (or are absent from it) are
-    // preserved; a shell value identical to the root .env value cannot be
-    // distinguished from auto-loading after Bun has merged it.
-    const rootEnv =
-      usingApiEnv && apiEnvPath !== rootEnvPath && existsSync(rootEnvPath)
-        ? readEnvFile(rootEnvPath)
-        : {};
 
+    // Root bunfig.toml sets env = false so Bun does not auto-load root .env,
+    // .env.development, or .env.local before this module runs. Preserve any key
+    // already present in process.env (explicit shell or test overrides).
     for (const [key, value] of Object.entries(fileEnv)) {
-      const fromRootDefault = Object.hasOwn(rootEnv, key) && process.env[key] === rootEnv[key];
-      if (!Object.hasOwn(process.env, key) || fromRootDefault) {
+      if (!Object.hasOwn(process.env, key)) {
         process.env[key] = value;
       }
     }
