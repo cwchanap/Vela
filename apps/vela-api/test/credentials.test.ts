@@ -12,7 +12,8 @@ vi.mock('../src/dynamodb', () => ({
   llmCredentials: mockLlmCredentials,
 }));
 
-const { encryptApiKey, decryptApiKey, resolveLlmApiKey } = await import('../src/credentials');
+const { CredentialConfigError, encryptApiKey, decryptApiKey, resolveLlmApiKey } =
+  await import('../src/credentials');
 const { sanitizeError, extractErrorName } = await import('../src/utils/sanitize-error');
 
 const MASTER_KEY_HEX = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
@@ -114,7 +115,15 @@ describe('credential encryption helpers', () => {
     const ciphertext = await encryptApiKey(llmContext(), 'rotated-secret');
     process.env.CREDENTIALS_MASTER_KEY = 'ff'.repeat(32);
 
-    await expect(decryptApiKey(llmContext(), ciphertext)).rejects.toThrow();
+    let caught: unknown;
+    try {
+      await decryptApiKey(llmContext(), ciphertext);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(CredentialConfigError);
+    expect(sanitizeError(caught, 'credential_crypto').errorName).toBe('Error');
   });
 
   test('decrypts a Uint8Array view with a non-zero byteOffset', async () => {
@@ -173,12 +182,21 @@ describe('credential encryption helpers', () => {
         process.env.CREDENTIALS_MASTER_KEY = candidate;
       }
 
-      await expect(encryptApiKey(llmContext(), 'secret-api-key')).rejects.toThrow(
-        'Credential master key',
+      await expect(encryptApiKey(llmContext(), 'secret-api-key')).rejects.toBeInstanceOf(
+        CredentialConfigError,
       );
-      await expect(decryptApiKey(llmContext(), validCiphertext)).rejects.toThrow(
-        'Credential master key',
+      await expect(decryptApiKey(llmContext(), validCiphertext)).rejects.toBeInstanceOf(
+        CredentialConfigError,
       );
+      try {
+        await encryptApiKey(llmContext(), 'secret-api-key');
+      } catch (error) {
+        expect(sanitizeError(error, 'credential_crypto')).toEqual({
+          operation: 'credential_crypto',
+          errorName: 'CredentialConfigError',
+          category: 'credential_crypto',
+        });
+      }
     }
   });
 
@@ -338,6 +356,21 @@ describe('shared error sanitization', () => {
       category: 'credential_crypto',
     });
     expect(JSON.stringify(sanitized)).not.toContain(SECRET_MARKER);
+  });
+
+  test('allows CredentialConfigError without exposing its message', () => {
+    const SECRET_MARKER = 'sk-config-message-secret-XYZ';
+    const error = new CredentialConfigError(`bad key ${SECRET_MARKER}`);
+
+    const sanitized = sanitizeError(error, 'credential_crypto');
+
+    expect(sanitized).toEqual({
+      operation: 'credential_crypto',
+      errorName: 'CredentialConfigError',
+      category: 'credential_crypto',
+    });
+    expect(JSON.stringify(sanitized)).not.toContain(SECRET_MARKER);
+    expect(sanitized).not.toHaveProperty('errorMessage');
   });
 
   test('redacts removed KMS-only error names', () => {

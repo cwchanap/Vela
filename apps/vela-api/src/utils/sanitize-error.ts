@@ -13,6 +13,7 @@ const SAFE_ERROR_NAMES = new Set([
   'TypeError',
   'AbortError',
   'TimeoutError',
+  'CredentialConfigError',
   'NotFound',
   'NoSuchKey',
   // AWS SDK storage error names — stable, non-secret strings emitted by S3.
