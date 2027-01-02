@@ -66,7 +66,7 @@ Returns the caller's provider configuration state with `Cache-Control: private, 
 
 **PUT /api/credentials/llm/:provider**
 
-Save or replace the caller's key for one provider (`google`, `openai`, `anthropic`, or `openrouter`). The key is encrypted with KMS before storage. `expectedGeneration` must be the generation returned by the status read (`null` for an unfenced or absent slot); a stale generation returns 409 instead of overwriting a newer credential state.
+Save or replace the caller's key for one provider (`google`, `openai`, `anthropic`, or `openrouter`). The key is encrypted with AES-256-GCM before storage. `expectedGeneration` must be the generation returned by the status read (`null` for an unfenced or absent slot); a stale generation returns 409 instead of overwriting a newer credential state.
 
 ```json
 {
@@ -95,7 +95,7 @@ Returns only `provider`, `model`, `voiceId`, and `hasApiKey`. This fence-indepen
 
 **POST /api/tts/settings**
 
-Save TTS provider settings. A nonempty `apiKey` is KMS-encrypted and replaces the stored TTS credential; a blank or omitted key retains the existing ciphertext only when it belongs to the same provider. `expectedGeneration` is required and stale generations return 409.
+Save TTS provider settings. A nonempty `apiKey` is AES-256-GCM-encrypted and replaces the stored TTS credential; a blank or omitted key retains the existing ciphertext only when it belongs to the same provider. `expectedGeneration` is required and stale generations return 409.
 
 ```json
 {
@@ -185,7 +185,7 @@ The following environment variables are required:
 LLM provider keys are user-supplied through the authenticated Settings credential endpoints and stored encrypted. The API does not use shared server-side `GOOGLE_API_KEY` or `OPENROUTER_API_KEY` fallbacks.
 
 - `LLM_CREDENTIALS_TABLE_NAME`: optional DynamoDB table override for per-user/per-provider LLM credential ciphertext; the table resolver defaults to `vela-llm-credentials`, while deployed CDK injects the concrete table name
-- `CREDENTIALS_KMS_KEY_ARN`: required KMS key used to encrypt and decrypt credential submissions; credential operations fail closed when absent
+- `CREDENTIALS_MASTER_KEY`: required 64-character hexadecimal AES-256-GCM key used to encrypt and decrypt credential submissions; credential operations fail closed with 503 when absent or malformed. Generate one with `openssl rand -hex 32`. Changing or losing this key makes previously saved LLM and TTS credentials unreadable (users must re-enter them). For local development, pair a locally generated key with DynamoDB Local (`DDB_ENDPOINT=http://127.0.0.1:8000`) or separate `LLM_CREDENTIALS_TABLE_NAME` / `TTS_SETTINGS_TABLE_NAME` overrides. Against deployed tables (the defaults), leave `CREDENTIALS_MASTER_KEY` unset unless it matches the deployment's key.
 - `APP_NAME`: Application name for OpenRouter headers
 
 ### AWS Configuration
