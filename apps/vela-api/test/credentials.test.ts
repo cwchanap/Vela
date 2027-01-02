@@ -110,6 +110,24 @@ describe('credential encryption helpers', () => {
     await expect(decryptApiKey(llmContext(), new Uint8Array(28))).rejects.toThrow();
   });
 
+  test('rejects decryption under a different valid 64-hex master key', async () => {
+    const ciphertext = await encryptApiKey(llmContext(), 'rotated-secret');
+    process.env.CREDENTIALS_MASTER_KEY = 'ff'.repeat(32);
+
+    await expect(decryptApiKey(llmContext(), ciphertext)).rejects.toThrow();
+  });
+
+  test('decrypts a Uint8Array view with a non-zero byteOffset', async () => {
+    const ciphertext = await encryptApiKey(llmContext(), 'slice-secret');
+    const padded = new Uint8Array(ciphertext.byteLength + 10);
+    padded.fill(0xaa);
+    padded.set(ciphertext, 5);
+    const view = padded.subarray(5, 5 + ciphertext.byteLength);
+
+    expect(view.byteOffset).toBe(5);
+    await expect(decryptApiKey(llmContext(), view)).resolves.toBe('slice-secret');
+  });
+
   test('accepts the inclusive 1 and 4,096 UTF-8 byte boundaries', async () => {
     const minCipher = await encryptApiKey(llmContext(), 'x');
     const maxAsciiCipher = await encryptApiKey(llmContext(), 'a'.repeat(4096));

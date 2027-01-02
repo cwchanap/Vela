@@ -145,14 +145,21 @@ const { credentials } = await import('../../src/routes/credentials');
 const { llmChat } = await import('../../src/routes/llm-chat');
 const { default: createTTSRoute } = await import('../../src/routes/tts');
 
+const SYNTHETIC_MASTER_KEY = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
+const originalMasterKey = process.env.CREDENTIALS_MASTER_KEY;
+
 afterAll(() => {
   llmSpy.mockRestore();
   ttsSpy.mockRestore();
+  if (originalMasterKey === undefined) {
+    delete process.env.CREDENTIALS_MASTER_KEY;
+  } else {
+    process.env.CREDENTIALS_MASTER_KEY = originalMasterKey;
+  }
 });
 
 test('same-provider LLM and TTS keys remain independent across two subjects and removals', async () => {
-  process.env.CREDENTIALS_MASTER_KEY =
-    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
+  process.env.CREDENTIALS_MASTER_KEY = SYNTHETIC_MASTER_KEY;
   const env: Env = { TTS_AUDIO_BUCKET_NAME: 'synthetic-bucket', AWS_REGION: 'us-east-1' };
   const app = new Hono<{ Bindings: Env }>();
   app.use('*', async (c, next) => {
@@ -281,9 +288,20 @@ test('same-provider LLM and TTS keys remain independent across two subjects and 
     });
     expect((await audio('user-a')).status).toBe(503);
     expect(ttsGenerate.mock.calls.length).toBe(ttsCallsBefore);
+
+    expect(errorSpy).toHaveBeenCalledTimes(3);
+    const serializedLogs = JSON.stringify(errorSpy.mock.calls);
+    for (const secret of [
+      'a-llm-synthetic',
+      'b-llm-synthetic',
+      'a-tts-synthetic',
+      'a-google-new',
+      SYNTHETIC_MASTER_KEY,
+    ]) {
+      expect(serializedLogs).not.toContain(secret);
+    }
   } finally {
     errorSpy.mockRestore();
-    delete process.env.CREDENTIALS_MASTER_KEY;
   }
 });
 

@@ -106,6 +106,7 @@ jobs:
 
       - name: Validate deployment configuration
         env:
+          LC_ALL: C
           GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
           CREDENTIALS_MASTER_KEY: ${{ secrets.CREDENTIALS_MASTER_KEY }}
         run: |
