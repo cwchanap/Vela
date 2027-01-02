@@ -219,6 +219,7 @@ test('same-provider LLM and TTS keys remain independent across two subjects and 
   expect((await audio('user-b')).status).toBe(200);
   expect((await saveTts('user-a', 'a-tts-synthetic')).status).toBe(200);
 
+  const aOpenAiCipher = llmRows.get('user-a:openai')?.encrypted_api_key;
   expect((await request('user-a', '/credentials/llm/openai', 'DELETE')).status).toBe(200);
   expect((await chat('user-a')).status).toBe(400);
   expect((await chat('user-b')).status).toBe(200);
@@ -242,12 +243,15 @@ test('same-provider LLM and TTS keys remain independent across two subjects and 
   const aGoogleCipher = llmRows.get('user-a:google')?.encrypted_api_key;
   const bOpenAiCipher = llmRows.get('user-b:openai')?.encrypted_api_key;
   const aTtsCipher = ttsRows.get('user-a')?.encrypted_api_key as Uint8Array | undefined;
+  expect(aOpenAiCipher).toBeInstanceOf(Uint8Array);
   expect(aGoogleCipher).toBeInstanceOf(Uint8Array);
   expect(bOpenAiCipher).toBeInstanceOf(Uint8Array);
   expect(aTtsCipher).toBeInstanceOf(Uint8Array);
+  expect(aOpenAiCipher!.byteLength).toBeGreaterThanOrEqual(29);
   expect(aGoogleCipher!.byteLength).toBeGreaterThanOrEqual(29);
   expect(bOpenAiCipher!.byteLength).toBeGreaterThanOrEqual(29);
   expect(aTtsCipher!.byteLength).toBeGreaterThanOrEqual(29);
+  expect(containsBytes(aOpenAiCipher!, encoder.encode('a-llm-synthetic'))).toBe(false);
   expect(containsBytes(aGoogleCipher!, encoder.encode('a-google-new'))).toBe(false);
   expect(containsBytes(bOpenAiCipher!, encoder.encode('b-llm-synthetic'))).toBe(false);
   expect(containsBytes(aTtsCipher!, encoder.encode('a-tts-synthetic'))).toBe(false);
@@ -257,12 +261,12 @@ test('same-provider LLM and TTS keys remain independent across two subjects and 
     const llmCallsBefore = llmStream.mock.calls.length;
     const ttsCallsBefore = ttsGenerate.mock.calls.length;
 
-    // Cross-user copy: user-a's LLM ciphertext into user-b's LLM slot.
-    llmRows.set('user-b:openai', { encrypted_api_key: aGoogleCipher });
+    // Cross-user copy: only userId differs (both llm/openai).
+    llmRows.set('user-b:openai', { encrypted_api_key: aOpenAiCipher });
     expect((await chat('user-b')).status).toBe(503);
     expect(llmStream.mock.calls.length).toBe(llmCallsBefore);
 
-    // Cross-purpose copy: user-a's TTS ciphertext into user-a's LLM slot.
+    // Cross-purpose copy (tts -> llm): only purpose differs (both user-a/openai).
     llmRows.set('user-a:openai', {
       ...llmRows.get('user-a:openai'),
       encrypted_api_key: aTtsCipher,
@@ -270,10 +274,10 @@ test('same-provider LLM and TTS keys remain independent across two subjects and 
     expect((await chat('user-a')).status).toBe(503);
     expect(llmStream.mock.calls.length).toBe(llmCallsBefore);
 
-    // Cross-purpose copy: user-a's LLM ciphertext into user-a's TTS slot.
+    // Cross-purpose copy (llm -> tts): only purpose differs (both user-a/openai).
     ttsRows.set('user-a', {
       ...ttsRows.get('user-a'),
-      encrypted_api_key: aGoogleCipher,
+      encrypted_api_key: aOpenAiCipher,
     });
     expect((await audio('user-a')).status).toBe(503);
     expect(ttsGenerate.mock.calls.length).toBe(ttsCallsBefore);
