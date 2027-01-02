@@ -256,7 +256,7 @@ async function loadEntries() {
         idToken = await refreshIdToken();
 
         if (!idToken) {
-          throw new Error('Session expired. Please log in again.');
+          throw new Error('Session expired. Please log in again.', { cause: apiError });
         }
 
         const data = await getMyDictionaries(idToken);

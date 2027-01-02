@@ -50,7 +50,9 @@ export async function findDiagnosticTokens(root, tokens) {
       entries = await readdir(directory, { withFileTypes: true });
     } catch (error) {
       if (directory === absoluteRoot && error?.code === 'ENOENT') {
-        throw new Error(`Production artifact root does not exist: ${absoluteRoot}`);
+        throw new Error(`Production artifact root does not exist: ${absoluteRoot}`, {
+          cause: error,
+        });
       }
       throw error;
     }

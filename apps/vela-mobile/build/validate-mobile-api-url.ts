@@ -179,6 +179,7 @@ export function validateMobileApiUrl(
     }
     throw new Error(
       `VITE_MOBILE_API_URL must be a valid absolute http(s) URL with a hostname, got: ${url}`,
+      { cause: err },
     );
   }
 }

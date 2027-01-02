@@ -20,7 +20,9 @@ function loadOutputs(outputsPath: string): OutputMap | null {
     data = JSON.parse(raw);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Failed to parse CloudFormation outputs JSON at ${outputsPath}: ${message}`);
+    throw new Error(`Failed to parse CloudFormation outputs JSON at ${outputsPath}: ${message}`, {
+      cause: error,
+    });
   }
 
   if (!Array.isArray(data)) {
@@ -153,7 +155,9 @@ function main(): void {
     console.log(`Wrote environment variables to ${envFilePath}`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Failed to write environment variables to ${envFilePath}: ${message}`);
+    throw new Error(`Failed to write environment variables to ${envFilePath}: ${message}`, {
+      cause: error,
+    });
   }
 
   // Native builds cannot use the relative '/api/' path the web app relies on
@@ -174,7 +178,9 @@ function main(): void {
     console.log(`Wrote environment variables to ${mobileEnvFilePath}`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Failed to write environment variables to ${mobileEnvFilePath}: ${message}`);
+    throw new Error(`Failed to write environment variables to ${mobileEnvFilePath}: ${message}`, {
+      cause: error,
+    });
   }
 }
 

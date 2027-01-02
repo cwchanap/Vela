@@ -241,7 +241,7 @@ async function handleStart(config: {
     flashcardStore.setShowFurigana(config.showFurigana);
 
     const jlptFilter = config.jlptLevels.length > 0 ? config.jlptLevels : undefined;
-    let vocabulary: Vocabulary[] = [];
+    let vocabulary: Vocabulary[];
 
     if (config.studyMode === 'srs') {
       // Fetch due items from SRS
@@ -444,7 +444,7 @@ async function handleRestart() {
   flashcardStore.setShowFurigana(savedShowFurigana);
 
   const jlptFilter = savedJlptLevels.length > 0 ? savedJlptLevels : undefined;
-  let vocabulary: Vocabulary[] = [];
+  let vocabulary: Vocabulary[];
 
   isLoading.value = true;
 
