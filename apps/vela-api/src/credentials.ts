@@ -30,9 +30,9 @@ const MIN_STORED_BYTES = NONCE_BYTES + TAG_BYTES + 1;
 const MASTER_KEY_HEX_PATTERN = /^[0-9a-fA-F]{64}$/;
 
 function getMasterKey(): Buffer {
-  // Read at call time: local development loads .env after static imports, and
-  // Lambda supplies the value in the execution environment. Validate strictly
-  // before decoding because Node silently truncates invalid hex.
+  // Read at call time so tests and direct module imports can override env vars
+  // after import, and Lambda supplies the value in the execution environment.
+  // Validate strictly before decoding because Node silently truncates invalid hex.
   const raw = process.env.CREDENTIALS_MASTER_KEY?.trim();
   if (!raw) {
     throw new CredentialConfigError('Credential master key is not configured');
