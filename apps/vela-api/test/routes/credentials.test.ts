@@ -583,9 +583,9 @@ describe('LLM credential routes', () => {
       updated_at: 1,
     });
     const SECRET_MARKER = 'sk-encrypt-failure-secret-XYZ';
-    const kmsError = new Error(`KMS rejected plaintext ${SECRET_MARKER}`);
-    kmsError.name = `HostileKmsError:${SECRET_MARKER}`;
-    mockEncryptApiKey.mockRejectedValueOnce(kmsError);
+    const cryptoError = new Error(`Cipher rejected plaintext ${SECRET_MARKER}`);
+    cryptoError.name = `HostileCryptoError:${SECRET_MARKER}`;
+    mockEncryptApiKey.mockRejectedValueOnce(cryptoError);
 
     const res = await putCredential('/api/credentials/llm/openai', { apiKey: 'new-secret' });
 
