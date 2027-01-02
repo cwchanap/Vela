@@ -1,7 +1,7 @@
 # VELA-25 — Zero-cost credential encryption design
 
 Date: 2027-01-01
-Status: proposed, revised after [design review](https://github.com/cwchanap/Vela/pull/135#pullrequestreview-6585897634) and [follow-up review](https://github.com/cwchanap/Vela/pull/135#pullrequestreview-6586051072); nothing implemented yet
+Status: tasks 1–4 implemented on PR #135 (revised after [design review](https://github.com/cwchanap/Vela/pull/135#pullrequestreview-6585897634) and [follow-up review](https://github.com/cwchanap/Vela/pull/135#pullrequestreview-6586051072)); Tasks 5 (AWS/post-deploy acceptance) and 6 (deletions/cleanup) pending
 Plane: VELA-25, "Cut AWS bill to ~$0: replace KMS key and drop unused Secrets Manager secret" (formerly [HPA-1156](https://linear.app/cwchanap/issue/HPA-1156))
 Companion: [implementation plan](../plans/2027-01-01-vela25-zero-cost-credential-encryption.md)
 

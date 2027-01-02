@@ -20,21 +20,6 @@ if (process.env.RUN_CREDENTIALS_LOCAL === '1') {
   runLocalFixture();
 }
 
-function containsBytes(haystack: Uint8Array, needle: Uint8Array): boolean {
-  if (needle.byteLength === 0 || needle.byteLength > haystack.byteLength) return false;
-  for (let i = 0; i <= haystack.byteLength - needle.byteLength; i++) {
-    let matched = true;
-    for (let j = 0; j < needle.byteLength; j++) {
-      if (haystack[i + j] !== needle[j]) {
-        matched = false;
-        break;
-      }
-    }
-    if (matched) return true;
-  }
-  return false;
-}
-
 function runLocalFixture() {
   const DDB_ENDPOINT = process.env.DDB_ENDPOINT;
   if (!DDB_ENDPOINT) {
@@ -54,7 +39,6 @@ function runLocalFixture() {
   const MASTER_KEY_HEX = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
   const LLM_SECRET = 'synthetic-local-llm-key-value';
   const TTS_SECRET = 'synthetic-local-tts-key-value';
-  const encoder = new TextEncoder();
 
   const sutEnvBefore = {
     LLM_CREDENTIALS_TABLE_NAME: process.env.LLM_CREDENTIALS_TABLE_NAME,
@@ -177,15 +161,26 @@ function runLocalFixture() {
 
     afterAll(async () => {
       try {
+        const deletions: Promise<unknown>[] = [];
         if (llmTableCreated) {
-          await rawClient.send(new DeleteTableCommand({ TableName: LLM_TABLE_NAME }));
+          deletions.push(rawClient.send(new DeleteTableCommand({ TableName: LLM_TABLE_NAME })));
         }
         if (ttsTableCreated) {
-          await rawClient.send(new DeleteTableCommand({ TableName: TTS_TABLE_NAME }));
+          deletions.push(rawClient.send(new DeleteTableCommand({ TableName: TTS_TABLE_NAME })));
+        }
+        const results = await Promise.allSettled(deletions);
+        const failures = results.filter(
+          (result): result is PromiseRejectedResult => result.status === 'rejected',
+        );
+        if (failures.length > 0) {
+          throw new AggregateError(
+            failures.map((failure) => failure.reason),
+            'Failed to delete one or more disposable local DynamoDB tables',
+          );
         }
       } finally {
         rawClient.destroy();
-        for (const [key, value] of originalEnv) {
+        for (const [key, value] of [...originalEnv].reverse()) {
           if (value === undefined) delete process.env[key];
           else process.env[key] = value;
         }
@@ -222,8 +217,16 @@ function runLocalFixture() {
       expect(ttsBinary).toBeInstanceOf(Uint8Array);
       expect(llmBinary!.byteLength).toBeGreaterThanOrEqual(29);
       expect(ttsBinary!.byteLength).toBeGreaterThanOrEqual(29);
-      expect(containsBytes(llmBinary!, encoder.encode(LLM_SECRET))).toBe(false);
-      expect(containsBytes(ttsBinary!, encoder.encode(TTS_SECRET))).toBe(false);
+      expect(
+        Buffer.from(llmBinary!.buffer, llmBinary!.byteOffset, llmBinary!.byteLength).includes(
+          LLM_SECRET,
+        ),
+      ).toBe(false);
+      expect(
+        Buffer.from(ttsBinary!.buffer, ttsBinary!.byteOffset, ttsBinary!.byteLength).includes(
+          TTS_SECRET,
+        ),
+      ).toBe(false);
       expect(llmRow).not.toHaveProperty('api_key');
       expect(ttsRow).not.toHaveProperty('api_key');
 
