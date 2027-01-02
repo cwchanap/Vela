@@ -924,8 +924,8 @@ describe('My Dictionaries Route', () => {
       });
       expect(mockOpenAiCreate).toHaveBeenCalledTimes(2);
     });
-    test('returns 503 with no upstream call when credential storage or KMS fails', async () => {
-      mockResolveLlmApiKey.mockRejectedValueOnce(new Error('KMS failed'));
+    test('returns 503 with no upstream call when credential storage or encryption fails', async () => {
+      mockResolveLlmApiKey.mockRejectedValueOnce(new Error('Encryption failed'));
       const app = createTestApp();
       const res = await app.request(analyzeRequest({ sentence: '日本語', provider: 'google' }));
       const body = (await res.json()) as { error: string };

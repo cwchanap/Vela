@@ -19,7 +19,7 @@ const completeSyntheticEnv = {
   E2E_TTS_OPENAI_KEY: 'synthetic-tts-key',
   AWS_REGION: 'us-east-1',
   LLM_CREDENTIALS_TABLE_NAME: 'synthetic-credentials',
-  CREDENTIALS_KMS_KEY_ARN: 'arn:aws:kms:us-east-1:123456789012:key/synthetic',
+  CREDENTIALS_MASTER_KEY: '00'.repeat(32),
   PROFILES_TABLE_NAME: 'synthetic-profiles',
   TTS_SETTINGS_TABLE_NAME: 'synthetic-tts',
   TTS_AUDIO_BUCKET_NAME: 'synthetic-audio',

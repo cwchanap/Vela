@@ -86,8 +86,7 @@ const CHILD_ENV: Record<string, string> = {
   TTS_SETTINGS_TABLE_NAME: 'vela-tts-settings',
   USER_VOCABULARY_PROGRESS_TABLE_NAME: 'vela-user-vocabulary-progress',
   LLM_CREDENTIALS_TABLE_NAME: 'vela-llm-credentials',
-  CREDENTIALS_KMS_KEY_ARN:
-    'arn:aws:kms:us-east-1:123456789012:key/00000000-0000-0000-0000-000000000000',
+  CREDENTIALS_MASTER_KEY: '00'.repeat(32),
   TTS_AUDIO_BUCKET_NAME: 'vela-tts-audio-test',
   AURORA_DB_CLUSTER_ARN: 'arn:aws:dsql:us-east-1:123456789012:cluster/vela-test',
   AURORA_DB_ENDPOINT: 'cluster-test.dsql.us-east-1.on.aws',

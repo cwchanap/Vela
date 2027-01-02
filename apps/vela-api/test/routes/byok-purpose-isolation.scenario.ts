@@ -12,9 +12,22 @@ const llmRows = new Map<
   { encrypted_api_key?: Uint8Array; revocation_generation?: number }
 >();
 const ttsRows = new Map<string, Record<string, unknown>>();
-const ciphertexts = new Map<string, { context: string; plaintext: Uint8Array }>();
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+
+function containsBytes(haystack: Uint8Array, needle: Uint8Array): boolean {
+  if (needle.byteLength === 0 || needle.byteLength > haystack.byteLength) return false;
+  for (let i = 0; i <= haystack.byteLength - needle.byteLength; i++) {
+    let matched = true;
+    for (let j = 0; j < needle.byteLength; j++) {
+      if (haystack[i + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
 
 // Mirrors storedRevocationGeneration for the plain-object rows these tests
 // seed; the DynamoDB-wrapped-number branch is covered by dynamodb.test.ts.
@@ -93,36 +106,6 @@ vi.mock('../../src/middleware/auth', () => ({
   },
 }));
 
-vi.mock('@aws-sdk/client-kms', () => ({
-  KMSClient: class {
-    async send(command: { type: string; input: any }) {
-      const context = JSON.stringify(command.input.EncryptionContext);
-      if (command.type === 'encrypt') {
-        const id = `cipher-${ciphertexts.size + 1}`;
-        ciphertexts.set(id, { context, plaintext: command.input.Plaintext });
-        return { CiphertextBlob: encoder.encode(id) };
-      }
-      const entry = ciphertexts.get(decoder.decode(command.input.CiphertextBlob));
-      if (!entry || entry.context !== context) throw new Error('wrong synthetic context');
-      return { Plaintext: entry.plaintext };
-    }
-  },
-  EncryptCommand: class {
-    type = 'encrypt';
-    input: unknown;
-    constructor(input: unknown) {
-      this.input = input;
-    }
-  },
-  DecryptCommand: class {
-    type = 'decrypt';
-    input: unknown;
-    constructor(input: unknown) {
-      this.input = input;
-    }
-  },
-}));
-
 vi.mock('@aws-sdk/client-s3', () => ({
   S3Client: class {
     async send(command: { type: string }) {
@@ -168,7 +151,8 @@ afterAll(() => {
 });
 
 test('same-provider LLM and TTS keys remain independent across two subjects and removals', async () => {
-  process.env.CREDENTIALS_KMS_KEY_ARN = 'arn:aws:kms:us-east-1:123456789012:key/synthetic';
+  process.env.CREDENTIALS_MASTER_KEY =
+    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
   const env: Env = { TTS_AUDIO_BUCKET_NAME: 'synthetic-bucket', AWS_REGION: 'us-east-1' };
   const app = new Hono<{ Bindings: Env }>();
   app.use('*', async (c, next) => {
@@ -254,31 +238,49 @@ test('same-provider LLM and TTS keys remain independent across two subjects and 
   expect((await audio('user-b')).status).toBe(400);
   expect((await audio('user-a')).status).toBe(200);
   expect(ttsGenerate.mock.calls.at(-1)?.[0]).toMatchObject({ apiKey: 'a-tts-synthetic' });
-  const contexts = [...ciphertexts.values()].map(({ context }) => JSON.parse(context));
-  expect(contexts).toContainEqual({
-    app: 'vela',
-    userId: 'user-a',
-    purpose: 'llm',
-    provider: 'openai',
-  });
-  expect(contexts).toContainEqual({
-    app: 'vela',
-    userId: 'user-a',
-    purpose: 'llm',
-    provider: 'google',
-  });
-  expect(contexts).toContainEqual({
-    app: 'vela',
-    userId: 'user-a',
-    purpose: 'tts',
-    provider: 'openai',
-  });
-  expect(contexts).toContainEqual({
-    app: 'vela',
-    userId: 'user-b',
-    purpose: 'tts',
-    provider: 'openai',
-  });
+
+  const aGoogleCipher = llmRows.get('user-a:google')?.encrypted_api_key;
+  const bOpenAiCipher = llmRows.get('user-b:openai')?.encrypted_api_key;
+  const aTtsCipher = ttsRows.get('user-a')?.encrypted_api_key as Uint8Array | undefined;
+  expect(aGoogleCipher).toBeInstanceOf(Uint8Array);
+  expect(bOpenAiCipher).toBeInstanceOf(Uint8Array);
+  expect(aTtsCipher).toBeInstanceOf(Uint8Array);
+  expect(aGoogleCipher!.byteLength).toBeGreaterThanOrEqual(29);
+  expect(bOpenAiCipher!.byteLength).toBeGreaterThanOrEqual(29);
+  expect(aTtsCipher!.byteLength).toBeGreaterThanOrEqual(29);
+  expect(containsBytes(aGoogleCipher!, encoder.encode('a-google-new'))).toBe(false);
+  expect(containsBytes(bOpenAiCipher!, encoder.encode('b-llm-synthetic'))).toBe(false);
+  expect(containsBytes(aTtsCipher!, encoder.encode('a-tts-synthetic'))).toBe(false);
+
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const llmCallsBefore = llmStream.mock.calls.length;
+    const ttsCallsBefore = ttsGenerate.mock.calls.length;
+
+    // Cross-user copy: user-a's LLM ciphertext into user-b's LLM slot.
+    llmRows.set('user-b:openai', { encrypted_api_key: aGoogleCipher });
+    expect((await chat('user-b')).status).toBe(503);
+    expect(llmStream.mock.calls.length).toBe(llmCallsBefore);
+
+    // Cross-purpose copy: user-a's TTS ciphertext into user-a's LLM slot.
+    llmRows.set('user-a:openai', {
+      ...llmRows.get('user-a:openai'),
+      encrypted_api_key: aTtsCipher,
+    });
+    expect((await chat('user-a')).status).toBe(503);
+    expect(llmStream.mock.calls.length).toBe(llmCallsBefore);
+
+    // Cross-purpose copy: user-a's LLM ciphertext into user-a's TTS slot.
+    ttsRows.set('user-a', {
+      ...ttsRows.get('user-a'),
+      encrypted_api_key: aGoogleCipher,
+    });
+    expect((await audio('user-a')).status).toBe(503);
+    expect(ttsGenerate.mock.calls.length).toBe(ttsCallsBefore);
+  } finally {
+    errorSpy.mockRestore();
+    delete process.env.CREDENTIALS_MASTER_KEY;
+  }
 });
 
 test('pins the same synthetic identity for STS and each production scan', async () => {

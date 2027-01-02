@@ -1724,7 +1724,7 @@ describe('TTS Route', () => {
       );
     });
 
-    test('rejects an oversized replacement key with a fixed safe error before KMS or storage', async () => {
+    test('rejects an oversized replacement key with a fixed safe error before encryption or storage', async () => {
       const SECRET_MARKER = 'sk-oversized-key-secret-XYZ';
       const oversizedKey = `${'a'.repeat(4080)}${SECRET_MARKER}${'b'.repeat(100)}`;
 
@@ -1747,12 +1747,12 @@ describe('TTS Route', () => {
       expect(mockTtsSettingsDB.put).not.toHaveBeenCalled();
     });
 
-    test('KMS failure during replacement leaves the old row intact and returns a sanitized 503', async () => {
+    test('encryption failure during replacement leaves the old row intact and returns a sanitized 503', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const SECRET_MARKER = 'sk-kms-replacement-secret-XYZ';
-      const kmsError = new Error(`KMS failure ${SECRET_MARKER}`);
-      kmsError.name = `HostileKmsError:${SECRET_MARKER}`;
-      mockEncryptApiKey.mockRejectedValueOnce(kmsError);
+      const SECRET_MARKER = 'sk-crypto-replacement-secret-XYZ';
+      const cryptoError = new Error(`Encryption failure ${SECRET_MARKER}`);
+      cryptoError.name = `HostileCryptoError:${SECRET_MARKER}`;
+      mockEncryptApiKey.mockRejectedValueOnce(cryptoError);
 
       const app = createTestApp();
       const res = await app.request('/settings', {
@@ -1982,7 +1982,7 @@ describe('TTS Route', () => {
         status: 503,
         code: 'tts_credential_service_unavailable',
       },
-    ])('stops before KMS on a cache miss when $scenario', async ({ fresh, status, code }) => {
+    ])('stops before decrypt on a cache miss when $scenario', async ({ fresh, status, code }) => {
       mockTtsSettingsDB.get.mockResolvedValueOnce({
         provider: 'elevenlabs',
         encrypted_api_key: ciphertextFor('synthetic-key'),
@@ -2085,7 +2085,7 @@ describe('TTS Route', () => {
 
     test('discards decrypted audio key material when removal advances the fence mid-request', async () => {
       // The settings snapshot carries generation 1; a confirmed removal lands
-      // while KMS decrypts, so the fence re-check reads 2 and the plaintext
+      // while decrypt runs, so the fence re-check reads 2 and the plaintext
       // must not reach the provider.
       mockTtsSettingsDB.get.mockResolvedValue({
         user_id: 'test-user-id',
@@ -2154,7 +2154,7 @@ describe('TTS Route', () => {
       expect(mockTTSProvider.generate).not.toHaveBeenCalled();
       expect(mockDecryptApiKey).not.toHaveBeenCalled();
       // A cache hit serves from S3 alone: the fresh credential re-read is
-      // miss-only, so the row is fetched exactly once and KMS is never touched.
+      // miss-only, so the row is fetched exactly once and decrypt is never called.
       expect(mockTtsSettingsDB.getSettings).toHaveBeenCalledTimes(1);
     });
 
@@ -2263,7 +2263,7 @@ describe('TTS Route', () => {
     test('a cache miss decrypts the fresh snapshot, not the cache-key read', async () => {
       // A same-provider key rotation lands between the cache-key read and the
       // credential read: the fence does not advance, so only the fresh
-      // snapshot's ciphertext may reach KMS and the provider.
+      // snapshot's ciphertext may be decrypted and reach the provider.
       mockTtsSettingsDB.get
         .mockResolvedValueOnce({
           user_id: 'test-user-id',
@@ -2347,7 +2347,7 @@ describe('TTS Route', () => {
 
     test('a cache miss rejects when the fresh snapshot lost its key', async () => {
       // A confirmed removal between the two reads leaves settings but no
-      // ciphertext; the fresh row must fail closed before KMS or provider work.
+      // ciphertext; the fresh row must fail closed before decrypt or provider work.
       mockTtsSettingsDB.get
         .mockResolvedValueOnce({
           user_id: 'test-user-id',
@@ -2718,7 +2718,7 @@ describe('TTS Route', () => {
       expect(mockS3Client.send).toHaveBeenCalledTimes(1);
     });
 
-    test('KMS decrypt failure returns credential-service 503 and makes no upstream request', async () => {
+    test('decrypt failure returns credential-service 503 and makes no upstream request', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const SECRET_MARKER = 'sk-decrypt-failure-secret-XYZ';
       mockTtsSettingsDB.get.mockResolvedValue({
@@ -2731,9 +2731,9 @@ describe('TTS Route', () => {
       const notFoundError = new Error('Not found');
       (notFoundError as any).name = 'NotFound';
       mockS3Client.send.mockRejectedValueOnce(notFoundError);
-      const kmsError = new Error(`KMS plaintext was ${SECRET_MARKER}`);
-      kmsError.name = `HostileKmsError:${SECRET_MARKER}`;
-      mockDecryptApiKey.mockRejectedValueOnce(kmsError);
+      const cryptoError = new Error(`Decrypt plaintext was ${SECRET_MARKER}`);
+      cryptoError.name = `HostileCryptoError:${SECRET_MARKER}`;
+      mockDecryptApiKey.mockRejectedValueOnce(cryptoError);
 
       const app = createTestApp();
       const res = await app.request('/generate', {

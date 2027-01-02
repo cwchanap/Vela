@@ -315,8 +315,8 @@ describe('LLM Chat Route', () => {
       );
     });
 
-    test('returns 503 with no upstream call when credential storage or KMS fails', async () => {
-      mockResolveLlmApiKey.mockRejectedValueOnce(new Error('KMS failed'));
+    test('returns 503 with no upstream call when credential storage or encryption fails', async () => {
+      mockResolveLlmApiKey.mockRejectedValueOnce(new Error('Encryption failed'));
       const app = createTestApp();
       const res = await app.request(chatRequest({ provider: 'google', prompt: 'Hello' }));
       const json = await res.json();
@@ -605,7 +605,6 @@ describe('LLM Chat Route', () => {
       expect(JSON.stringify(json2)).not.toContain('ATTACKERSECRET');
     });
   });
-
 
   describe('CORS handling (unchanged, centralized)', () => {
     test('handles OPTIONS request without Origin by not setting Access-Control-Allow-Origin', async () => {
