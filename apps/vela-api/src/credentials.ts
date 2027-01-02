@@ -14,6 +14,13 @@ export class CredentialValidationError extends Error {
   }
 }
 
+export class CredentialConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CredentialConfigError';
+  }
+}
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const MAX_API_KEY_BYTES = 4096;
@@ -28,10 +35,10 @@ function getMasterKey(): Buffer {
   // before decoding because Node silently truncates invalid hex.
   const raw = process.env.CREDENTIALS_MASTER_KEY?.trim();
   if (!raw) {
-    throw new Error('Credential master key is not configured');
+    throw new CredentialConfigError('Credential master key is not configured');
   }
   if (!MASTER_KEY_HEX_PATTERN.test(raw)) {
-    throw new Error('Credential master key must be 64 hexadecimal characters');
+    throw new CredentialConfigError('Credential master key must be 64 hexadecimal characters');
   }
   return Buffer.from(raw, 'hex');
 }
