@@ -65,6 +65,8 @@ Before merge:
 
 - [ ] AWS MCP recounts the stored LLM and TTS keys. Report any that will need re-entry.
 
+**Controlled cutover window:** API Gateway invokes the unqualified `vela-api` Lambda, and CloudFormation updates Lambda config, code, and IAM policy sequentially. Between the final key recount and completion of the post-deploy checks below, avoid saving or decrypting credentials (the old handler can briefly return 503 without its KMS env var or grant, and any newly saved key during that window risks being unreadable or failing). If continuous availability is required, stage removal of `CREDENTIALS_KMS_KEY_ARN` and the KMS grant into the cleanup PR instead.
+
 After deploy:
 
 - [ ] GitHub MCP shows the Deploy run succeeded for the merged commit.

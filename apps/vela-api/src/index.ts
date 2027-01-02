@@ -1,3 +1,4 @@
+import './load-dev-env';
 import { Hono } from 'hono';
 import { handle } from 'hono/aws-lambda';
 import { llmChat } from './routes/llm-chat';
@@ -15,8 +16,6 @@ import { credentials } from './routes/credentials';
 import { dsqlHealth } from './routes/dsql-health';
 import type { Env } from './types';
 import { buildEnv } from './env';
-import { readFileSync, existsSync } from 'fs';
-import { resolve } from 'path';
 import { Context, Next } from 'hono';
 import { initializeAuthFromEnv } from './auth-initialization';
 import { isLambdaContentTypeBinary } from './lambda-adapter';
@@ -24,35 +23,6 @@ import { corsMiddleware } from './middleware/cors';
 
 const app = new Hono<{ Bindings: Env }>();
 const bunRuntime = (globalThis as typeof globalThis & { Bun?: any }).Bun ?? null;
-
-if (process.env.NODE_ENV === 'development') {
-  // Load .env file manually (prefer app-specific .env, then root .env)
-  try {
-    const apiEnvPath = resolve(process.cwd(), 'apps/vela-api/.env');
-    const rootEnvPath = resolve(process.cwd(), '.env');
-    const envPath = existsSync(apiEnvPath) ? apiEnvPath : rootEnvPath;
-    const envContent = readFileSync(envPath, 'utf-8');
-    const envLines = envContent.split('\n');
-
-    for (const line of envLines) {
-      const [key, ...valueParts] = line.split('=');
-      if (key && valueParts.length > 0) {
-        const trimmedKey = key.trim();
-        // Preserve values already set in the environment (e.g. by Playwright's
-        // webServer env) so that test overrides are not clobbered by .env.
-        if (!(trimmedKey in process.env)) {
-          process.env[trimmedKey] = valueParts.join('=').trim();
-        }
-      }
-    }
-    console.log(`✅ Loaded .env file from: ${envPath}`);
-  } catch (error) {
-    console.log(
-      '⚠️ Could not load .env file:',
-      error instanceof Error ? error.message : String(error),
-    );
-  }
-}
 
 // Build env once and reuse
 const appEnv = buildEnv();

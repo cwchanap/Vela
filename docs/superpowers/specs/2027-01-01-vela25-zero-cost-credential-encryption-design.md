@@ -97,6 +97,7 @@ Both deletions are irreversible and need the owner's explicit approval at that t
 | The master key is lost or changed | Saved keys become unreadable and users enter them again. |
 | The CloudTrail record of each decrypt is lost | Accepted. |
 | A key is saved before the release | It becomes unreadable. Recount stored keys just before merge and report any that need re-entry. |
+| API Gateway invokes the unqualified Lambda while CloudFormation updates config, code, and IAM sequentially | The old KMS handler can run without `CREDENTIALS_KMS_KEY_ARN` or its KMS grant and return 503 during deploy. Hold credential saves and decrypts in a controlled cutover window from the final recount through post-deploy verification; if continuous availability is required instead, stage removal of `CREDENTIALS_KMS_KEY_ARN` and the KMS grant into the cleanup PR. |
 | The release is reverted after deploy | Recreating the secret would collide with the retained one of the same name, and newly saved keys would not decrypt with KMS. Fix forward instead. |
 | A local API with its own master key writes to the deployed tables, whose names are the defaults | The Lambda could not read those rows. The local setup docs pair a generated key with DynamoDB Local or separate tables. |
 | [PR #134](https://github.com/cwchanap/Vela/pull/134) also edits `apps/vela-api/package.json` and `bun.lock` | Merge it first, or regenerate the lockfile after syncing with main. |
