@@ -25,7 +25,6 @@ export interface Env {
 
   // Server-side credential storage
   LLM_CREDENTIALS_TABLE_NAME?: string;
-  CREDENTIALS_KMS_KEY_ARN?: string;
 
   // CORS configuration
   CORS_ALLOWED_ORIGINS?: string;

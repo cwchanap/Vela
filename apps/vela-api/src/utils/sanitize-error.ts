@@ -20,20 +20,9 @@ const SAFE_ERROR_NAMES = new Set([
   'AccessDenied',
   'ThrottlingException',
   'SlowDown',
-  // Stable KMS error names. Messages remain excluded because service responses
-  // can echo caller-provided material or implementation details.
-  'AccessDeniedException',
-  'DependencyTimeoutException',
-  'DisabledException',
-  'InvalidArnException',
-  'InvalidCiphertextException',
-  'InvalidKeyUsageException',
-  'KeyUnavailableException',
-  'KMSInternalException',
-  'KMSInvalidStateException',
-  'LimitExceededException',
-  'NotFoundException',
   // Stable DynamoDB error names. Messages remain excluded.
+  'AccessDeniedException',
+  'LimitExceededException',
   'ResourceNotFoundException',
   'ValidationException',
   'ProvisionedThroughputExceededException',

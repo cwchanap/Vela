@@ -254,7 +254,7 @@ async function removeCredential(
 
 /**
  * Fresh consistent read of only the revocation fence. Credential consumers
- * re-check this after KMS decrypt so a removal that landed mid-decrypt cannot
+ * re-check this after decrypt so a removal that landed mid-decrypt cannot
  * hand plaintext acquired under a superseded generation to a provider.
  */
 async function readRevocationGeneration(
@@ -827,12 +827,14 @@ export const vocabulary = {
           if (!hasVocabularyItemId(existing)) {
             throw new Error(
               `Vocabulary item '${vocabularyItem.id}' failed conditional check because the existing item is missing a string id`,
+              { cause: error },
             );
           }
           return { item: existing, created: false };
         }
         throw new Error(
           `Vocabulary item '${vocabularyItem.id}' failed conditional check but could not be retrieved`,
+          { cause: error },
         );
       }
       handleDynamoError(error);
@@ -1116,7 +1118,7 @@ export const savedSentences = {
   create: myDictionaries.create,
 };
 
-// LLM credential operations. These records contain only KMS ciphertext and
+// LLM credential operations. These records contain only encrypted ciphertext and
 // timestamps; plaintext keys never enter this repository.
 export interface LlmCredentialRecord {
   user_id: string;

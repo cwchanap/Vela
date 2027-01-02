@@ -87,7 +87,7 @@ credentials.put('/llm/:provider', async (c) => {
     if (error instanceof CredentialValidationError) {
       return c.json({ error: 'Invalid API key' }, 400);
     }
-    logCredentialError('Encrypt LLM credential failed', error, 'credential_kms');
+    logCredentialError('Encrypt LLM credential failed', error, 'credential_crypto');
     return c.json({ error: 'Credential service unavailable', mutationOutcome: 'not_started' }, 503);
   }
 
