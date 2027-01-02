@@ -16,7 +16,6 @@ describe('ApiStack', () => {
     process.env.ALLOW_LOCAL_OAUTH_PLACEHOLDERS = 'true';
     process.env.COGNITO_DOMAIN_PREFIX = 'vela-test-auth';
     process.env.GOOGLE_OAUTH_CLIENT_ID = 'test-google-client-id.apps.googleusercontent.com';
-    process.env.GOOGLE_OAUTH_CLIENT_SECRET_NAME = 'vela/test-google-oauth-client-secret';
     delete process.env.CORS_ALLOWED_ORIGINS;
     delete process.env.CORS_ALLOWED_EXTENSION_IDS;
   });
@@ -184,25 +183,56 @@ describe('ApiStack', () => {
     expect(mobileClientId).not.toEqual(webClientId);
   });
 
-  test('passes LLM credential storage configuration to the Lambda', () => {
+  test('passes LLM credential storage configuration and master key parameter to the Lambda', () => {
     const template = synthesizeTemplate();
+    const lambda = Object.values(template.findResources('AWS::Lambda::Function')).find(
+      (resource) => resource.Properties?.FunctionName === 'vela-api',
+    );
+    const variables = lambda?.Properties?.Environment?.Variables ?? {};
 
-    template.hasResourceProperties('AWS::Lambda::Function', {
-      FunctionName: 'vela-api',
-      Environment: {
-        Variables: Match.objectLike({
-          LLM_CREDENTIALS_TABLE_NAME: Match.objectLike({
-            'Fn::ImportValue': Match.stringLikeRegexp('VelaLlmCredentialsTable'),
-          }),
-          CREDENTIALS_KMS_KEY_ARN: Match.objectLike({
-            'Fn::ImportValue': Match.stringLikeRegexp('VelaCredentialsKmsKey'),
-          }),
-        }),
-      },
+    expect(variables.LLM_CREDENTIALS_TABLE_NAME).toEqual({
+      'Fn::ImportValue': expect.stringMatching(/VelaLlmCredentialsTable/),
     });
+    expect(variables.CREDENTIALS_MASTER_KEY).toEqual({ Ref: 'CredentialsMasterKey' });
+    expect(variables).not.toHaveProperty('CREDENTIALS_KMS_KEY_ARN');
+    expect(JSON.stringify(template.toJSON())).not.toContain('VelaCredentialsKmsKey');
   });
 
-  test('attaches scoped LLM, TTS, and KMS credential statements to the Lambda role', () => {
+  test('configures CredentialsMasterKey without AllowedPattern in local placeholder mode', () => {
+    const template = synthesizeTemplate();
+    const param = template.toJSON().Parameters?.CredentialsMasterKey;
+
+    expect(param).toBeDefined();
+    expect(param.Type).toBe('String');
+    expect(param.NoEcho).toBe(true);
+    expect(param.Default).toBe('local-synth-only');
+    expect(param).not.toHaveProperty('AllowedPattern');
+  });
+
+  test('requires a 64-hex CredentialsMasterKey with no default outside local placeholder mode', () => {
+    delete process.env.ALLOW_LOCAL_OAUTH_PLACEHOLDERS;
+    process.env.GOOGLE_OAUTH_CLIENT_ID = 'deployed-client-id.apps.googleusercontent.com';
+
+    const template = synthesizeTemplate();
+    const param = template.toJSON().Parameters?.CredentialsMasterKey;
+
+    expect(param).toBeDefined();
+    expect(param.Type).toBe('String');
+    expect(param.NoEcho).toBe(true);
+    expect(param).not.toHaveProperty('Default');
+    expect(param.AllowedPattern).toBe('^[0-9a-fA-F]{64}$');
+    expect(param.ConstraintDescription).toBeTruthy();
+  });
+
+  test('does not synthesize CREDENTIALS_MASTER_KEY env value into the template', () => {
+    process.env.CREDENTIALS_MASTER_KEY = 'ab'.repeat(32);
+
+    const template = synthesizeTemplate();
+
+    expect(JSON.stringify(template.toJSON())).not.toContain('ab'.repeat(32));
+  });
+
+  test('attaches scoped LLM and TTS credential statements to the Lambda role with no KMS permissions', () => {
     const template = synthesizeTemplate();
     const lambda = Object.values(template.findResources('AWS::Lambda::Function')).find(
       (resource) => resource.Properties?.FunctionName === 'vela-api',
@@ -233,7 +263,7 @@ describe('ApiStack', () => {
       JSON.stringify(statement.Resource).includes('VelaLlmCredentialsTable'),
     );
     const kmsStatements = normalizedStatements.filter((statement) =>
-      JSON.stringify(statement.Resource).includes('VelaCredentialsKmsKey'),
+      statement.Action.some((action) => typeof action === 'string' && action.startsWith('kms:')),
     );
     const ttsStatements = normalizedStatements.filter((statement) =>
       JSON.stringify(statement.Resource).includes('VelaTTSSettingsTable'),
@@ -290,17 +320,7 @@ describe('ApiStack', () => {
       },
     );
     expect(broadDynamoWrites).toEqual([]);
-    expect(kmsStatements).toEqual([
-      {
-        Action: ['kms:Decrypt', 'kms:Encrypt'],
-        Effect: 'Allow',
-        Resource: [
-          {
-            'Fn::ImportValue': expect.stringMatching(/VelaCredentialsKmsKey/),
-          },
-        ],
-      },
-    ]);
+    expect(kmsStatements).toEqual([]);
   });
 
   test('pins the vela-api Lambda runtime to the esbuild target and repo Node pin', () => {

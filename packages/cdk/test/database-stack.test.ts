@@ -207,17 +207,22 @@ describe('DatabaseStack', () => {
     expect(key.Properties.EnableKeyRotation).toBe(true);
   });
 
-  test('exposes explicit non-secret credential resource outputs', () => {
+  test('pins the KMS key export while removing the named CredentialsKmsKeyArn output', () => {
     const { template } = synthesizeTemplate();
+    const outputs = template.toJSON().Outputs ?? {};
 
-    template.hasOutput('CredentialsKmsKeyArn', {
-      Value: {
-        'Fn::GetAtt': [Match.stringLikeRegexp('^VelaCredentialsKmsKey'), 'Arn'],
-      },
-    });
+    expect(outputs).not.toHaveProperty('CredentialsKmsKeyArn');
     template.hasOutput('DynamoDBLlmCredentialsTableName', {
       Value: {
         Ref: Match.stringLikeRegexp('^VelaLlmCredentialsTable'),
+      },
+    });
+    expect(outputs.ExportsOutputFnGetAttVelaCredentialsKmsKeyB9339F73ArnB79AE508).toEqual({
+      Value: {
+        'Fn::GetAtt': ['VelaCredentialsKmsKeyB9339F73', 'Arn'],
+      },
+      Export: {
+        Name: 'TestDatabaseStack:ExportsOutputFnGetAttVelaCredentialsKmsKeyB9339F73ArnB79AE508',
       },
     });
   });
@@ -323,7 +328,7 @@ describe('DatabaseStack', () => {
     expect(stack.ttsSettingsTable).toBeDefined();
     expect(stack.userVocabularyProgressTable).toBeDefined();
     expect(stack.llmCredentialsTable).toBeDefined();
-    expect(stack.credentialsKmsKey).toBeDefined();
+    expect(stack).not.toHaveProperty('credentialsKmsKey');
     expect(stack.dbClusterArn).toBeDefined();
     expect(stack.dbClusterEndpoint).toBeDefined();
   });

@@ -19,7 +19,6 @@ export class DatabaseStack extends Stack {
   public readonly ttsSettingsTable: Table;
   public readonly userVocabularyProgressTable: Table;
   public readonly llmCredentialsTable: Table;
-  public readonly credentialsKmsKey: Key;
 
   public readonly dbClusterArn: string;
   public readonly dbClusterEndpoint: string;
@@ -188,10 +187,9 @@ export class DatabaseStack extends Stack {
       removalPolicy: RemovalPolicy.RETAIN,
     });
 
-    new CfnOutput(this, 'CredentialsKmsKeyArn', {
-      value: credentialsKmsKey.keyArn,
-      description: 'KMS key ARN for encrypted user credentials',
-    });
+    // Keep the existing cross-stack export for one deploy so ApiStack can drop
+    // its import before the cleanup PR removes the key and export.
+    this.exportValue(credentialsKmsKey.keyArn);
 
     new CfnOutput(this, 'DynamoDBLlmCredentialsTableName', {
       value: llmCredentialsTable.tableName,
@@ -259,7 +257,6 @@ export class DatabaseStack extends Stack {
     this.ttsSettingsTable = ttsSettingsTable;
     this.userVocabularyProgressTable = userVocabularyProgressTable;
     this.llmCredentialsTable = llmCredentialsTable;
-    this.credentialsKmsKey = credentialsKmsKey;
 
     this.dbClusterArn = dbClusterArn;
     this.dbClusterEndpoint = dbClusterEndpoint;
