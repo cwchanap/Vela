@@ -32,32 +32,21 @@ export class ApiStack extends Stack {
 
     const allowLocalOAuthPlaceholders = process.env.ALLOW_LOCAL_OAUTH_PLACEHOLDERS === 'true';
 
-    const credentialsMasterKeyParameterProps: {
-      type: string;
-      noEcho: boolean;
-      description: string;
-      default?: string;
-      allowedPattern?: string;
-      constraintDescription?: string;
-    } = {
+    const credentialsMasterKeyParameter = new CfnParameter(this, 'CredentialsMasterKey', {
       type: 'String',
       noEcho: true,
       description:
         '64-hex AES-256 master key for credential encryption supplied by GitHub Actions at deploy time.',
-    };
-    if (allowLocalOAuthPlaceholders) {
-      // Deliberately not a valid 64-hex key so any accidental deploy fails closed.
-      credentialsMasterKeyParameterProps.default = 'local-synth-only';
-    } else {
-      credentialsMasterKeyParameterProps.allowedPattern = '^[0-9a-fA-F]{64}$';
-      credentialsMasterKeyParameterProps.constraintDescription =
-        'CREDENTIALS_MASTER_KEY must be 64 hexadecimal characters.';
-    }
-    const credentialsMasterKeyParameter = new CfnParameter(
-      this,
-      'CredentialsMasterKey',
-      credentialsMasterKeyParameterProps,
-    );
+      ...(allowLocalOAuthPlaceholders
+        ? {
+            // Deliberately not a valid 64-hex key so any accidental deploy fails closed.
+            default: 'local-synth-only',
+          }
+        : {
+            allowedPattern: '^[0-9a-fA-F]{64}$',
+            constraintDescription: 'CREDENTIALS_MASTER_KEY must be 64 hexadecimal characters.',
+          }),
+    });
 
     const ttsAudioBucketName = getTtsAudioBucketName(this);
 

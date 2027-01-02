@@ -12,22 +12,6 @@ const llmRows = new Map<
   { encrypted_api_key?: Uint8Array; revocation_generation?: number }
 >();
 const ttsRows = new Map<string, Record<string, unknown>>();
-const encoder = new TextEncoder();
-
-function containsBytes(haystack: Uint8Array, needle: Uint8Array): boolean {
-  if (needle.byteLength === 0 || needle.byteLength > haystack.byteLength) return false;
-  for (let i = 0; i <= haystack.byteLength - needle.byteLength; i++) {
-    let matched = true;
-    for (let j = 0; j < needle.byteLength; j++) {
-      if (haystack[i + j] !== needle[j]) {
-        matched = false;
-        break;
-      }
-    }
-    if (matched) return true;
-  }
-  return false;
-}
 
 // Mirrors storedRevocationGeneration for the plain-object rows these tests
 // seed; the DynamoDB-wrapped-number branch is covered by dynamodb.test.ts.
@@ -258,10 +242,32 @@ test('same-provider LLM and TTS keys remain independent across two subjects and 
   expect(aGoogleCipher!.byteLength).toBeGreaterThanOrEqual(29);
   expect(bOpenAiCipher!.byteLength).toBeGreaterThanOrEqual(29);
   expect(aTtsCipher!.byteLength).toBeGreaterThanOrEqual(29);
-  expect(containsBytes(aOpenAiCipher!, encoder.encode('a-llm-synthetic'))).toBe(false);
-  expect(containsBytes(aGoogleCipher!, encoder.encode('a-google-new'))).toBe(false);
-  expect(containsBytes(bOpenAiCipher!, encoder.encode('b-llm-synthetic'))).toBe(false);
-  expect(containsBytes(aTtsCipher!, encoder.encode('a-tts-synthetic'))).toBe(false);
+  expect(
+    Buffer.from(
+      aOpenAiCipher!.buffer,
+      aOpenAiCipher!.byteOffset,
+      aOpenAiCipher!.byteLength,
+    ).includes('a-llm-synthetic'),
+  ).toBe(false);
+  expect(
+    Buffer.from(
+      aGoogleCipher!.buffer,
+      aGoogleCipher!.byteOffset,
+      aGoogleCipher!.byteLength,
+    ).includes('a-google-new'),
+  ).toBe(false);
+  expect(
+    Buffer.from(
+      bOpenAiCipher!.buffer,
+      bOpenAiCipher!.byteOffset,
+      bOpenAiCipher!.byteLength,
+    ).includes('b-llm-synthetic'),
+  ).toBe(false);
+  expect(
+    Buffer.from(aTtsCipher!.buffer, aTtsCipher!.byteOffset, aTtsCipher!.byteLength).includes(
+      'a-tts-synthetic',
+    ),
+  ).toBe(false);
 
   const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
