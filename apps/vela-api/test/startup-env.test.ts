@@ -130,4 +130,82 @@ describe('API root startup env loading', () => {
       rmSync(fakeRoot, { recursive: true, force: true });
     }
   });
+
+  test('prefers apps/vela-api/.env over auto-loaded root .env while preserving shell overrides', () => {
+    const fakeRoot = mkdtempSync(join(tmpdir(), 'vela-api-two-env-'));
+    const appDir = join(fakeRoot, 'apps', 'vela-api');
+    mkdirSync(appDir, { recursive: true });
+    writeFileSync(
+      join(fakeRoot, '.env'),
+      [
+        'LLM_CREDENTIALS_TABLE_NAME="vela-llm-credentials"',
+        'BOTH_SHELL_OVERRIDE=root-default',
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      join(appDir, '.env'),
+      [
+        `CREDENTIALS_MASTER_KEY=${MASTER_KEY_HEX}`,
+        'LLM_CREDENTIALS_TABLE_NAME=local-llm-test',
+        'TTS_SETTINGS_TABLE_NAME=local-tts-test',
+        'BOTH_SHELL_OVERRIDE=app-override',
+        'APP_SHELL_OVERRIDE=app-override',
+      ].join('\n') + '\n',
+    );
+    const driverPath = join(fakeRoot, 'driver.ts');
+    writeFileSync(
+      driverPath,
+      DRIVER.replace(
+        'masterKeyLoaded: Boolean(process.env.CREDENTIALS_MASTER_KEY),',
+        [
+          'masterKeyLoaded: Boolean(process.env.CREDENTIALS_MASTER_KEY),',
+          'bothShellOverride: process.env.BOTH_SHELL_OVERRIDE ?? null,',
+          'appShellOverride: process.env.APP_SHELL_OVERRIDE ?? null,',
+        ].join('\n    '),
+      ),
+    );
+
+    try {
+      // Normal Bun startup (no --no-env-file): Bun auto-loads <cwd>/.env before JS runs.
+      const result = spawnSync(process.execPath, [driverPath], {
+        cwd: fakeRoot,
+        env: {
+          PATH: process.env.PATH ?? '',
+          HOME: '/nonexistent',
+          NODE_ENV: 'development',
+          PORT: '19096',
+          BOTH_SHELL_OVERRIDE: 'explicit-shell-value',
+          APP_SHELL_OVERRIDE: 'explicit-shell-value',
+          AWS_ACCESS_KEY_ID: 'local',
+          AWS_SECRET_ACCESS_KEY: 'local',
+          AWS_EC2_METADATA_DISABLED: 'true',
+          AWS_MAX_ATTEMPTS: '1',
+        },
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      const line = result.stdout.split('\n').find((entry) => entry.startsWith('CAPTURED:'));
+      expect(line).toBeTruthy();
+
+      const captured = JSON.parse(line!.slice('CAPTURED:'.length)) as {
+        seen: Array<{ command: string; tableName: string | null; endpoint: string }>;
+        masterKeyLoaded: boolean;
+        bothShellOverride: string | null;
+        appShellOverride: string | null;
+      };
+
+      expect(captured.masterKeyLoaded).toBe(true);
+      expect(captured.bothShellOverride).toBe('explicit-shell-value');
+      expect(captured.appShellOverride).toBe('explicit-shell-value');
+      expect(captured.seen).toEqual([
+        { command: 'UpdateCommand', tableName: 'local-llm-test', endpoint: 'aws-default' },
+        { command: 'UpdateCommand', tableName: 'local-tts-test', endpoint: 'aws-default' },
+      ]);
+    } finally {
+      rmSync(fakeRoot, { recursive: true, force: true });
+    }
+  });
 });
