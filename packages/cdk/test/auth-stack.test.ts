@@ -13,7 +13,6 @@ describe('AuthStack', () => {
     process.env.ALLOW_LOCAL_OAUTH_PLACEHOLDERS = 'true';
     process.env.COGNITO_DOMAIN_PREFIX = 'vela-test-auth';
     process.env.GOOGLE_OAUTH_CLIENT_ID = 'test-google-client-id.apps.googleusercontent.com';
-    process.env.GOOGLE_OAUTH_CLIENT_SECRET_NAME = 'vela/test-google-oauth-client-secret';
   });
 
   afterEach(() => {
@@ -57,7 +56,7 @@ describe('AuthStack', () => {
     });
   });
 
-  test('creates a managed Secrets Manager secret from a no-echo deploy parameter', () => {
+  test('uses a no-echo deploy parameter without creating a Secrets Manager secret', () => {
     const template = synthesizeTemplate();
 
     template.hasParameter('GoogleOAuthClientSecret', {
@@ -66,12 +65,7 @@ describe('AuthStack', () => {
       Default: 'local-synth-only',
     });
 
-    template.hasResourceProperties('AWS::SecretsManager::Secret', {
-      Name: 'vela/test-google-oauth-client-secret',
-      SecretString: {
-        Ref: 'GoogleOAuthClientSecret',
-      },
-    });
+    template.resourceCountIs('AWS::SecretsManager::Secret', 0);
   });
 
   test('configures the user pool app client for Google-only OAuth code flow', () => {
@@ -201,20 +195,18 @@ describe('AuthStack', () => {
     );
   });
 
-  test('defaults the managed Google OAuth client secret name outside local placeholder mode', () => {
+  test('requires GoogleOAuthClientSecret parameter without creating a Secrets Manager secret outside placeholder mode', () => {
     delete process.env.NODE_ENV;
     delete process.env.ALLOW_LOCAL_OAUTH_PLACEHOLDERS;
-    delete process.env.GOOGLE_OAUTH_CLIENT_SECRET_NAME;
 
     const template = synthesizeTemplate();
 
-    template.hasParameter('GoogleOAuthClientSecret', {
-      Type: 'String',
-      NoEcho: true,
-    });
-    template.hasResourceProperties('AWS::SecretsManager::Secret', {
-      Name: 'vela/google-oauth-client-secret',
-    });
+    const param = template.toJSON().Parameters?.GoogleOAuthClientSecret;
+    expect(param).toBeDefined();
+    expect(param.Type).toBe('String');
+    expect(param.NoEcho).toBe(true);
+    expect(param).not.toHaveProperty('Default');
+    template.resourceCountIs('AWS::SecretsManager::Secret', 0);
   });
 
   test('uses custom callback and logout URLs from env vars', () => {

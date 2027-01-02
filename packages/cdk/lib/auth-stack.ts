@@ -9,7 +9,6 @@ import {
   UserPoolDomain,
   UserPoolIdentityProviderGoogle,
 } from 'aws-cdk-lib/aws-cognito';
-import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
 import { DEFAULT_WEBSITE_DOMAIN } from './constants';
 
@@ -231,8 +230,6 @@ export class AuthStack extends Stack {
       );
     }
 
-    const googleClientSecretName =
-      process.env.GOOGLE_OAUTH_CLIENT_SECRET_NAME || 'vela/google-oauth-client-secret';
     const googleClientSecretParameterProps: {
       type: string;
       noEcho: boolean;
@@ -253,11 +250,6 @@ export class AuthStack extends Stack {
       googleClientSecretParameterProps,
     );
     const googleClientSecretValue = SecretValue.cfnParameter(googleClientSecretParameter);
-    const googleClientSecret = new secretsmanager.Secret(this, 'VelaGoogleOAuthClientSecret', {
-      secretName: googleClientSecretName,
-      secretStringValue: googleClientSecretValue,
-    });
-    googleClientSecret.applyRemovalPolicy(RemovalPolicy.RETAIN);
 
     const userPool = new UserPool(this, 'VelaUserPool', {
       userPoolName: `vela-user-pool-${Stack.of(this).account}`,

@@ -1,4 +1,4 @@
-import { Stack, StackProps, Duration } from 'aws-cdk-lib';
+import { Stack, StackProps, Duration, CfnParameter } from 'aws-cdk-lib';
 import { Function, Runtime, Code } from 'aws-cdk-lib/aws-lambda';
 import { RestApi, LambdaIntegration, Cors } from 'aws-cdk-lib/aws-apigateway';
 import { PolicyStatement, Effect } from 'aws-cdk-lib/aws-iam';
@@ -29,6 +29,35 @@ export class ApiStack extends Stack {
     super(scope, id, props);
 
     const { auth, database } = props;
+
+    const allowLocalOAuthPlaceholders = process.env.ALLOW_LOCAL_OAUTH_PLACEHOLDERS === 'true';
+
+    const credentialsMasterKeyParameterProps: {
+      type: string;
+      noEcho: boolean;
+      description: string;
+      default?: string;
+      allowedPattern?: string;
+      constraintDescription?: string;
+    } = {
+      type: 'String',
+      noEcho: true,
+      description:
+        '64-hex AES-256 master key for credential encryption supplied by GitHub Actions at deploy time.',
+    };
+    if (allowLocalOAuthPlaceholders) {
+      // Deliberately not a valid 64-hex key so any accidental deploy fails closed.
+      credentialsMasterKeyParameterProps.default = 'local-synth-only';
+    } else {
+      credentialsMasterKeyParameterProps.allowedPattern = '^[0-9a-fA-F]{64}$';
+      credentialsMasterKeyParameterProps.constraintDescription =
+        'CREDENTIALS_MASTER_KEY must be 64 hexadecimal characters.';
+    }
+    const credentialsMasterKeyParameter = new CfnParameter(
+      this,
+      'CredentialsMasterKey',
+      credentialsMasterKeyParameterProps,
+    );
 
     const ttsAudioBucketName = getTtsAudioBucketName(this);
 
@@ -78,7 +107,7 @@ export class ApiStack extends Stack {
         TTS_SETTINGS_TABLE_NAME: database.ttsSettingsTable.tableName,
         USER_VOCABULARY_PROGRESS_TABLE_NAME: database.userVocabularyProgressTable.tableName,
         LLM_CREDENTIALS_TABLE_NAME: database.llmCredentialsTable.tableName,
-        CREDENTIALS_KMS_KEY_ARN: database.credentialsKmsKey.keyArn,
+        CREDENTIALS_MASTER_KEY: credentialsMasterKeyParameter.valueAsString,
         TTS_AUDIO_BUCKET_NAME: ttsAudioBucketName,
         AURORA_DB_CLUSTER_ARN: database.dbClusterArn,
         AURORA_DB_ENDPOINT: database.dbClusterEndpoint,
@@ -121,13 +150,6 @@ export class ApiStack extends Stack {
         effect: Effect.ALLOW,
         actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'],
         resources: [database.ttsSettingsTable.tableArn],
-      }),
-    );
-    apiLambda.addToRolePolicy(
-      new PolicyStatement({
-        effect: Effect.ALLOW,
-        actions: ['kms:Encrypt', 'kms:Decrypt'],
-        resources: [database.credentialsKmsKey.keyArn],
       }),
     );
 

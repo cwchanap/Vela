@@ -104,9 +104,10 @@ jobs:
           name: lambda-function-${{ github.sha }}
           path: packages/cdk/dist/lambda/
 
-      - name: Validate Google OAuth deployment configuration
+      - name: Validate deployment configuration
         env:
           GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          CREDENTIALS_MASTER_KEY: ${{ secrets.CREDENTIALS_MASTER_KEY }}
         run: |
           if [ -z "$GOOGLE_OAUTH_CLIENT_ID" ]; then
             echo "::error::Missing repository/environment variable GOOGLE_OAUTH_CLIENT_ID"
@@ -115,6 +116,11 @@ jobs:
 
           if [ -z "$GOOGLE_OAUTH_CLIENT_SECRET" ]; then
             echo "::error::Missing repository/environment secret GOOGLE_OAUTH_CLIENT_SECRET"
+            exit 1
+          fi
+
+          if ! [[ "$CREDENTIALS_MASTER_KEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::Missing or invalid repository/environment secret CREDENTIALS_MASTER_KEY (must be 64 hexadecimal characters)"
             exit 1
           fi
 
@@ -161,9 +167,11 @@ jobs:
       - name: Deploy infrastructure with CDK
         env:
           GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          CREDENTIALS_MASTER_KEY: ${{ secrets.CREDENTIALS_MASTER_KEY }}
         run: |
           bunx aws-cdk deploy --all --require-approval never \
-            --parameters AuthStack:GoogleOAuthClientSecret="$GOOGLE_OAUTH_CLIENT_SECRET"
+            --parameters AuthStack:GoogleOAuthClientSecret="$GOOGLE_OAUTH_CLIENT_SECRET" \
+            --parameters ApiStack:CredentialsMasterKey="$CREDENTIALS_MASTER_KEY"
         working-directory: packages/cdk
 
       - name: Get deployment outputs
